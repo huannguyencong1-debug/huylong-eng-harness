@@ -135,14 +135,17 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ---
 
-## 8. Discrete Spacing & Spatially Varying Model Fidelity
+## 8. Discrete Spacing, Sign Fidelity & Spatially Varying Loads
 
 - **Discrete Element / Connector Spacing (Fencepost Check):**
   - Whenever a code or specification enforces a maximum center-to-center spacing `s_max` along a span or length `L` (bolts, tie-down plates, anchors, transverse stirrups, lateral brace points, shear studs), verify actual geometric pitch **`s_actual = L_eff / (N - 1) <= s_max`**, requiring **`N >= max(N_min, ceil(L_eff / s_max) + 1)`** (use `L_eff = L` for end-to-end layouts, or `L_eff = L - 2 * e_end` after subtracting stipulated edge distances while verifying end overhang limits).
   - **Off-by-one trap:** `ceil(L_eff / s_max)` gives the number of **intervals**, NOT **elements** — omitting `+ 1` under-counts by one connector and silently violates `s_actual <= s_max`.
-- **Spatially Varying / Piecewise Load & Stiffness Fidelity:**
-  - Apply stepped/piecewise line loads, localized equipment or architectural screen loads, varying wall/parapet heights, and zoned material or section stiffness properties verbatim as specified.
-  - **No unverified averaging:** NEVER smear piecewise or localized loads into a uniform equivalent average (nor average distinct stiffness regions) unless a direct sensitivity check proves `< 1%` impact on EVERY governing response (support reactions, peak shear, peak moment, chord/collector forces, and maximum drift/deflection).
+- **Spatially Varying / Piecewise Load & Stiffness Fidelity (Quantitative Threshold):**
+  - Probe `min` and `max` load intensity and section/material stiffness along every boundary and segment; whenever **`max / min > 1.10`** or stepped heights, localized equipment, or architectural screen loads exist, **integrate loads piecewise per segment** verbatim as specified.
+  - **No unverified averaging:** NEVER smear piecewise or localized loads into a uniform line average (nor average distinct stiffness zones) unless a direct sensitivity check proves `< 1%` impact on EVERY governing response (support reactions, peak shear, peak moment, chord/collector forces, and maximum drift/deflection).
+- **Data-Driven Sign Convention & Global Equilibrium:**
+  - Verify the sign convention of every input pressure or load table directly against the physical load direction and global static equilibrium (`sum F_x`, `sum F_y`, `sum M`) — especially across **re-entrant corners and non-convex faces**!
+  - NEVER infer pressure or suction signs solely from geometric surface normals without reconciling the actual tabulated/measured data values and confirming net resultant force direction.
 
 ---
 
@@ -165,4 +168,5 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 | Using `phi = 0.70` wind screw factor for seismic deck welds | Unconservative diaphragm shear capacity (`0.55` req'd) | Match AISI S310 Table B1.1 `phi/Omega` to fastener & load |
 | Checking shoring only for post axial buckling | Punches through or cracks occupied slab below | Check existing slab `phi*Mn`, punching, and spreader beams |
 | Using `ceil(L / s_max)` without `+ 1` for discrete connectors | Fencepost error; actual spacing `L/(N-1)` exceeds `s_max` | Enforce `N >= max(N_min, ceil(L_eff/s_max) + 1)` explicitly |
-| Smearing stepped/localized loads or zoned stiffnesses | Underestimates peak shear, reactions, or local drift | Model piecewise loads & stiffness zones verbatim (`< 1%` check) |
+| Smearing stepped/localized loads (`max/min > 1.10`) or stiffnesses | Underestimates peak shear, reactions, or local drift | Integrate piecewise loads & stiffness zones verbatim (`< 1%` check) |
+| Inferring pressure signs from geometry normals on non-convex faces | Reversed force vector; global equilibrium & base shear wrong | Reconcile raw pressure-table signs with `sum F_x`, `sum F_y`, `sum M` |

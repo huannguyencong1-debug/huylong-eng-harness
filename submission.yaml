@@ -7,10 +7,10 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   MAX_OUTPUT_TOKENS: "32000"
   COMPACT_AT_TOKENS: "500000"
-  RECON_EFFORT: "low"
+  RECON_EFFORT: "medium"
   ENGINEER_EFFORT: "medium"
   AUDIT_EFFORT: "high"
-  RECON_MAX_TURNS: "25"
+  RECON_MAX_TURNS: "30"
   ENGINEER_MAX_TURNS: "95"
   AUDITOR_MAX_TURNS: "35"
   FIX_MAX_TURNS: "35"

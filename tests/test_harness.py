@@ -950,10 +950,11 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       result = asyncio.run(serve.solve(session))
 
     self.assertEqual(result, "Optimized cable size cleanly.")
-    self.assertEqual(serve.RECON_EFFORT, "low")
+    self.assertEqual(serve.RECON_EFFORT, "medium")
     self.assertEqual(serve.ENGINEER_EFFORT, "medium")
     self.assertEqual(serve.AUDIT_EFFORT, "high")
-    self.assertEqual(efforts_by_role["RECON"], {"reasoning_effort": "low"})
+    self.assertEqual(serve.RECON_MAX_TURNS, 30)
+    self.assertEqual(efforts_by_role["RECON"], {"reasoning_effort": "medium"})
     self.assertEqual(
         efforts_by_role["ENGINEER"], {"reasoning_effort": "medium"}
     )
@@ -965,7 +966,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
 
     joined_logs = "\n".join(session.logs)
     self.assertIn("phase[RECON]: starting", joined_logs)
-    self.assertIn("effort=low, max_turns=25", joined_logs)
+    self.assertIn("effort=medium, max_turns=30", joined_logs)
     self.assertIn("effort=medium, max_turns=95", joined_logs)
     self.assertIn("effort=high, max_turns=35", joined_logs)
 
@@ -1026,7 +1027,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertEqual(seen["RECON"], {})
     self.assertEqual(seen["ENGINEER"], {"reasoning_effort": "medium"})
     self.assertEqual(seen["AUDITOR-1"], {"reasoning_effort": "high"})
-    self.assertIn("effort=none, max_turns=25", "\n".join(e2e_session.logs))
+    self.assertIn("effort=none, max_turns=30", "\n".join(e2e_session.logs))
 
   def test_drop_effort_latch_stays_disabled_in_engineer_fix(self) -> None:
     session = _FakeSession(time_left_sec=10000.0)
@@ -1327,15 +1328,30 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       self.assertIn("search_knowledge", role_prompt)
       self.assertIn("read_knowledge", role_prompt)
 
-    # Verify the 7 universal engineering principles are encoded cleanly.
+    # Verify the 7 V2.1 + 4 V2.2 universal engineering principles are encoded cleanly.
     self.assertIn("PropertySet", prompts.RECON_SYSTEM)
     self.assertIn("atomic", prompts.RECON_SYSTEM.lower())
+    self.assertIn("max / min > 1.10", prompts.RECON_SYSTEM)
+    self.assertIn("re-entrant corners", prompts.RECON_SYSTEM)
+    self.assertIn("physical values", prompts.RECON_SYSTEM)
+    self.assertIn("parent-section", prompts.RECON_SYSTEM)
+
     self.assertIn("L / (N - 1)", prompts.ENGINEER_SYSTEM)
     self.assertIn("uniform averages", prompts.ENGINEER_SYSTEM)
     self.assertIn("3–5%", prompts.ENGINEER_SYSTEM)
+    self.assertIn("re-entrant corners", prompts.ENGINEER_SYSTEM)
+    self.assertIn("max / min > 1.10", prompts.ENGINEER_SYSTEM)
+    self.assertIn("physical values", prompts.ENGINEER_SYSTEM)
+
     self.assertIn("Zero-Fitting Mandate", prompts.AUDITOR_SYSTEM)
     self.assertIn("L / (N - 1)", prompts.AUDITOR_SYSTEM)
+    self.assertIn("Bidirectional Source-to-Register Audit", prompts.AUDITOR_SYSTEM)
+    self.assertIn("Backward (source -> deliverables)", prompts.AUDITOR_SYSTEM)
+    self.assertIn("max / min > 1.10", prompts.AUDITOR_SYSTEM)
+    self.assertIn("re-entrant corners", prompts.AUDITOR_SYSTEM)
+
     self.assertIn("Pinned critical warnings", prompts.SUMMARY_PROMPT)
+    self.assertIn("max / min > 1.10", prompts.SUMMARY_PROMPT)
 
 
 class TestSubmissionComplianceAndHygiene(unittest.TestCase):
@@ -1433,13 +1449,13 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       self.assertNotIn("${", v)
       self.assertNotIn("\n", v)
 
-    expected_v21_env = {
+    expected_v22_env = {
         "MAX_OUTPUT_TOKENS": "32000",
         "COMPACT_AT_TOKENS": "500000",
-        "RECON_EFFORT": "low",
+        "RECON_EFFORT": "medium",
         "ENGINEER_EFFORT": "medium",
         "AUDIT_EFFORT": "high",
-        "RECON_MAX_TURNS": "25",
+        "RECON_MAX_TURNS": "30",
         "ENGINEER_MAX_TURNS": "95",
         "AUDITOR_MAX_TURNS": "35",
         "FIX_MAX_TURNS": "35",
@@ -1448,7 +1464,7 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
         "AUDIT_TIME_SHARE": "0.22",
     }
     self.assertNotIn("WORK_EFFORT", env)
-    for key, val in expected_v21_env.items():
+    for key, val in expected_v22_env.items():
       self.assertEqual(
           env.get(key), val, f"Expected env.{key}={val!r}, got {env.get(key)!r}"
       )
