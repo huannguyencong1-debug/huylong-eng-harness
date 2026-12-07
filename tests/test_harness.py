@@ -1328,13 +1328,16 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       self.assertIn("search_knowledge", role_prompt)
       self.assertIn("read_knowledge", role_prompt)
 
-    # Verify the 7 V2.1 + 4 V2.2 universal engineering principles are encoded cleanly.
+    # Verify the 7 V2.1 + 4 V2.2 + 3 V2.3 universal engineering principles are encoded cleanly.
     self.assertIn("PropertySet", prompts.RECON_SYSTEM)
     self.assertIn("atomic", prompts.RECON_SYSTEM.lower())
     self.assertIn("max / min > 1.10", prompts.RECON_SYSTEM)
     self.assertIn("re-entrant corners", prompts.RECON_SYSTEM)
     self.assertIn("physical values", prompts.RECON_SYSTEM)
     self.assertIn("parent-section", prompts.RECON_SYSTEM)
+    self.assertIn(
+        "Loaded/Windward-Face Direction Precedence", prompts.RECON_SYSTEM
+    )
 
     self.assertIn("L / (N - 1)", prompts.ENGINEER_SYSTEM)
     self.assertIn("uniform averages", prompts.ENGINEER_SYSTEM)
@@ -1342,6 +1345,15 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertIn("re-entrant corners", prompts.ENGINEER_SYSTEM)
     self.assertIn("max / min > 1.10", prompts.ENGINEER_SYSTEM)
     self.assertIn("physical values", prompts.ENGINEER_SYSTEM)
+    self.assertIn(
+        "Loaded/Windward-Face Direction Precedence", prompts.ENGINEER_SYSTEM
+    )
+    self.assertIn(
+        "Reporting Averages != Solver Inputs", prompts.ENGINEER_SYSTEM
+    )
+    self.assertIn(
+        "No Thousands-Separator Commas in Registers", prompts.ENGINEER_SYSTEM
+    )
 
     self.assertIn("Zero-Fitting Mandate", prompts.AUDITOR_SYSTEM)
     self.assertIn("L / (N - 1)", prompts.AUDITOR_SYSTEM)
@@ -1349,6 +1361,14 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertIn("Backward (source -> deliverables)", prompts.AUDITOR_SYSTEM)
     self.assertIn("max / min > 1.10", prompts.AUDITOR_SYSTEM)
     self.assertIn("re-entrant corners", prompts.AUDITOR_SYSTEM)
+    self.assertIn(
+        "Loaded/Windward-Face Direction Precedence", prompts.AUDITOR_SYSTEM
+    )
+    self.assertIn("Reporting Averages != Solver Inputs", prompts.AUDITOR_SYSTEM)
+    self.assertIn("MUST NOT reply `PASS`", prompts.AUDITOR_SYSTEM)
+    self.assertIn(
+        "No Thousands-Separator Commas in Registers", prompts.AUDITOR_SYSTEM
+    )
 
     self.assertIn("Pinned critical warnings", prompts.SUMMARY_PROMPT)
     self.assertIn("max / min > 1.10", prompts.SUMMARY_PROMPT)
