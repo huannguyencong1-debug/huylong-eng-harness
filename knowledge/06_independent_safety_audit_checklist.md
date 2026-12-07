@@ -40,6 +40,7 @@ Never copy-paste the designer's script to verify itself. Write a clean, minimal,
    - Electrical: `I = S / (sqrt(3)*V_LL)`, `AIC >= I_sc`, `I_eff >= I_req`.
    - Geometry/IFC: independent 3D AABB + mesh clash check returning `0` hard clashes and `0` clearance violations at tightest beam soffits and column grid intersections.
 3. **Unit & margin audit:** Verify every conversion factor and confirm safe numeric margin (flag razor-thin floating-point violations or unverified extrapolations).
+4. **Zero-Fitting / Anti-Confirmation-Bias Mandate:** NEVER tweak your independent audit script, parameter assumptions, or sign conventions to force agreement with the designer's reported numbers. Any discrepancy **`> 2–3%`** between clean-room independent verification and the deliverable MUST be flagged as `[CRITICAL-SAFETY]` or `[CONSISTENCY]` and resolved strictly against the verbatim primary source drawings, specifications, and code clauses.
 
 ---
 
@@ -64,6 +65,7 @@ Reconcile all primary figures across EVERY deliverable file and the final summar
 1. **Line-by-line prompt coverage:** Map every requirement, sub-question, required table, required recommendation, stamp/signature block, and formatting rule against the delivered files. Confirm zero silent omissions.
 2. **External / workspace actions:** Where the assignment requires sending an email, updating an issue tracker, submitting a form, uploading to a shared repository, or invoking a CAD/spreadsheet tool action, verify via read-only inspection that the action actually succeeded with accurate content and attachments.
 3. **Final summary accuracy:** Verify that every key value, deliverable path, and conclusion stated in the final response matches the actual verified files on disk verbatim.
+4. **Schema-Level Citation & Atomic Obligations:** For any compliance register or requirement matrix, verify via script that: (a) every cited clause, standard section, or BIM/IFC schema reference exists verbatim in the authoritative source documents (never mis-cite individual BIM/IFC element instance IDs or GUIDs in place of official PropertySet/schema attribute names or standard clause numbers); and (b) multi-obligation clauses and multi-parameter drawing notes are broken into atomic checkable entries rather than compressed into summaries that drop secondary conditions or numeric threshold benchmarks.
 
 ---
 
@@ -71,7 +73,7 @@ Reconcile all primary figures across EVERY deliverable file and the final summar
 
 When the assignment includes a quantitative optimization objective (minimizing total cost, lifecycle cost, structural weight, cable cross-section, or 3D routing length subject to hard safety constraints):
 1. **Detect over-conservative baselines:** Inspect governing utilization ratios (`DCR`, `FOS / FOS_min`, `%VD / %VD_max`, spare routing detours). If the highest-utilized element sits far below its allowable limit (e.g., `DCR = 0.45` when smaller standard catalog sections satisfy `DCR <= 0.95`, or a 3D pipe route takes unnecessary detours adding substantial length), flag an `[OPTIMIZATION]` opportunity with estimated safe improvement.
-2. **Protect against over-optimization:** Reject any "optimized" candidate that encroaches on a hard constraint (`DCR > 1.0`, `FOS < FOS_min`, clearance `< minimum`, unconstructible non-standard dimension, or ignoring a secondary failure mode such as punching shear, deflection, lower-zone clay settlement, or voltage drop). Maintain a practical **numerical & commercial-rounding safety buffer** (e.g., `0.5–1.0%` headroom or verify exact rounded standard catalog sizes at full IEEE-754 precision) so minor floating-point or solver tolerances never tip a boundary solution into a hard safety failure (`G = 0`).
+2. **Protect against over-optimization (Geometric Spacing & Sensitivity-Aware Buffer):** Reject any "optimized" candidate that encroaches on a hard constraint (`DCR > 1.0`, `FOS < FOS_min`, clearance `< minimum`, unconstructible non-standard dimension, or ignoring a secondary failure mode such as punching shear, deflection, lower-zone clay settlement, or voltage drop). Explicitly verify discrete geometric spacing rules (**`L_eff / (N - 1) <= s_max`**, catching fencepost off-by-one under-counts) and enforce a **sensitivity-aware optimization safety buffer** (`3–5%` headroom on numerically sensitive FEA/CFD/deflection constraints; `>= 1%` headroom plus exact standard catalog rounding checked at full IEEE-754 precision on closed-form analytical constraints) — never trade the hard feasibility gate (`G = 1`) for a tiny marginal cost reduction.
 3. **Verify global trade-offs:** Confirm optimization considered coupled system costs (e.g., smaller cable increases losses or fails voltage drop; cheaper ground improvement fails lower-zone settlement; dry cooler saves water but increases chiller electrical kWh in LCCA).
 
 ---

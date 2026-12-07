@@ -918,6 +918,270 @@ class TestPhaseAgentAndServe(unittest.TestCase):
         ],
     )
 
+  def test_three_tier_reasoning_effort_across_four_phases(self) -> None:
+    session = _FakeSession(
+        time_left_sec=21600.0,
+        instruction="Size feeder and write /app/calc.md.",
+    )
+    efforts_by_role: dict[str, dict] = {}
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      _assert_no_consecutive_user_turns(self, self_agent.messages)
+      role = self_agent.role_name
+      efforts_by_role[role] = dict(self_agent.effort)
+      if role == "RECON":
+        return _make_reply(text="Brief ready.")
+      if role == "ENGINEER":
+        return _make_reply(text="Baseline delivered.")
+      if role == "AUDITOR-1":
+        return _make_reply(text="1. [OPTIMIZATION] Reduce cable size safely.")
+      if role == "ENGINEER-FIX-1":
+        return _make_reply(text="Optimized cable size cleanly.")
+      if role == "AUDITOR-2":
+        return _make_reply(text="PASS")
+      raise AssertionError(f"Unexpected role: {role}")
+
+    with (
+        mock.patch.object(
+            engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")
+        ),
+        mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
+    ):
+      result = asyncio.run(serve.solve(session))
+
+    self.assertEqual(result, "Optimized cable size cleanly.")
+    self.assertEqual(serve.RECON_EFFORT, "low")
+    self.assertEqual(serve.ENGINEER_EFFORT, "medium")
+    self.assertEqual(serve.AUDIT_EFFORT, "high")
+    self.assertEqual(efforts_by_role["RECON"], {"reasoning_effort": "low"})
+    self.assertEqual(
+        efforts_by_role["ENGINEER"], {"reasoning_effort": "medium"}
+    )
+    self.assertEqual(efforts_by_role["AUDITOR-1"], {"reasoning_effort": "high"})
+    self.assertEqual(
+        efforts_by_role["ENGINEER-FIX-1"], {"reasoning_effort": "high"}
+    )
+    self.assertEqual(efforts_by_role["AUDITOR-2"], {"reasoning_effort": "high"})
+
+    joined_logs = "\n".join(session.logs)
+    self.assertIn("phase[RECON]: starting", joined_logs)
+    self.assertIn("effort=low, max_turns=25", joined_logs)
+    self.assertIn("effort=medium, max_turns=95", joined_logs)
+    self.assertIn("effort=high, max_turns=35", joined_logs)
+
+  def test_empty_effort_consistent_in_init_and_set_effort(self) -> None:
+    session = _FakeSession(time_left_sec=10000.0)
+
+    # Omitting reasoning_effort keeps engine.Agent default.
+    default_agent = serve.PhaseAgent(
+        session,
+        role_name="RECON",
+        read_only=True,
+        shared_mcp={},
+        shared_tools=list(engine.TOOLS),
+        mcp_note="",
+        deadline_epoch=time.monotonic() + 600.0,
+    )
+    self.assertEqual(default_agent.effort, {"reasoning_effort": engine.EFFORT})
+
+    # Passing empty string, whitespace, or None clears self.effort consistently.
+    for empty_val in ("", "   ", None):
+      ag = serve.PhaseAgent(
+          session,
+          role_name="RECON",
+          read_only=True,
+          shared_mcp={},
+          shared_tools=list(engine.TOOLS),
+          mcp_note="",
+          deadline_epoch=time.monotonic() + 600.0,
+          reasoning_effort=empty_val,
+      )
+      self.assertEqual(ag.effort, {})
+      ag.set_effort("medium")
+      self.assertEqual(ag.effort, {"reasoning_effort": "medium"})
+      ag.set_effort(empty_val)
+      self.assertEqual(ag.effort, {})
+
+    # Empty RECON_EFFORT inside solve() runs RECON with {} (never falls back to high).
+    e2e_session = _FakeSession(time_left_sec=21600.0)
+    seen: dict[str, dict] = {}
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      seen[self_agent.role_name] = dict(self_agent.effort)
+      if self_agent.role_name == "RECON":
+        return _make_reply(text="Brief.")
+      if self_agent.role_name == "ENGINEER":
+        return _make_reply(text="Delivered.")
+      return _make_reply(text="PASS")
+
+    with (
+        mock.patch.object(serve, "RECON_EFFORT", ""),
+        mock.patch.object(
+            engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")
+        ),
+        mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
+    ):
+      asyncio.run(serve.solve(e2e_session))
+
+    self.assertEqual(seen["RECON"], {})
+    self.assertEqual(seen["ENGINEER"], {"reasoning_effort": "medium"})
+    self.assertEqual(seen["AUDITOR-1"], {"reasoning_effort": "high"})
+    self.assertIn("effort=none, max_turns=25", "\n".join(e2e_session.logs))
+
+  def test_drop_effort_latch_stays_disabled_in_engineer_fix(self) -> None:
+    session = _FakeSession(time_left_sec=10000.0)
+    agent = serve.PhaseAgent(
+        session,
+        role_name="ENGINEER",
+        read_only=False,
+        shared_mcp={},
+        shared_tools=list(engine.TOOLS),
+        mcp_note="",
+        deadline_epoch=time.monotonic() + 3600.0,
+        reasoning_effort="medium",
+    )
+    self.assertEqual(agent.effort, {"reasoning_effort": "medium"})
+    self.assertFalse(agent._effort_dropped)
+
+    dropped = agent.drop_effort("400 unsupported parameter: reasoning_effort")
+    self.assertTrue(dropped)
+    self.assertTrue(agent._effort_dropped)
+    self.assertEqual(agent.effort, {})
+
+    # Promoting to ENGINEER-FIX with AUDIT_EFFORT must NOT re-enable effort.
+    agent.set_effort("high")
+    self.assertEqual(agent.effort, {})
+
+    # End-to-end check inside solve(): once ENGINEER drops effort, AUDITOR and
+    # ENGINEER-FIX stay with empty effort dict.
+    e2e_session = _FakeSession(time_left_sec=21600.0)
+    observed: dict[str, dict] = {}
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      role = self_agent.role_name
+      if role == "ENGINEER":
+        self_agent.drop_effort("400 unknown field reasoning_effort")
+      observed[role] = dict(self_agent.effort)
+      if role == "RECON":
+        return _make_reply(text="Brief.")
+      if role == "ENGINEER":
+        return _make_reply(text="Delivered.")
+      if role == "AUDITOR-1":
+        return _make_reply(text="1. [CONSISTENCY] Align table 2.")
+      if role == "ENGINEER-FIX-1":
+        return _make_reply(text="Aligned table 2.")
+      if role == "AUDITOR-2":
+        return _make_reply(text="PASS")
+      raise AssertionError(f"Unexpected role: {role}")
+
+    with (
+        mock.patch.object(
+            engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")
+        ),
+        mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
+    ):
+      asyncio.run(serve.solve(e2e_session))
+
+    self.assertEqual(observed["ENGINEER"], {})
+    self.assertEqual(observed["AUDITOR-1"], {})
+    self.assertEqual(observed["ENGINEER-FIX-1"], {})
+    self.assertEqual(observed["AUDITOR-2"], {})
+
+  def test_max_turns_soft_warning_and_finish_without_consecutive_users(
+      self,
+  ) -> None:
+    session = _FakeSession(time_left_sec=10000.0)
+    engineer = serve.PhaseAgent(
+        session,
+        role_name="ENGINEER",
+        read_only=False,
+        shared_mcp={},
+        shared_tools=list(engine.TOOLS),
+        mcp_note="",
+        deadline_epoch=time.monotonic() + 3600.0,
+        reasoning_effort="medium",
+    )
+    tool_calls_seen = {"n": 0}
+    finish_prompts: list[str] = []
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      _assert_no_consecutive_user_turns(self, self_agent.messages)
+      if kwargs.get("tool_choice") == "none":
+        finish_prompts.append(self_agent.messages[-1]["content"])
+        return _make_reply(text="Wrapped up cleanly at turn budget.")
+      if self_agent.role_name == "ENGINEER-FIX-1":
+        return _make_reply(text="Applied follow-up fix cleanly.")
+      tool_calls_seen["n"] += 1
+      return _make_reply(
+          calls=[(f"tc_{tool_calls_seen['n']}", "list_knowledge", {})]
+      )
+
+    async def _exercise():
+      with mock.patch.object(serve.PhaseAgent, "complete", _fake_complete):
+        first = await engineer.run_phase(
+            "SYS",
+            "Execute work",
+            update_final_message=True,
+            max_turns=3,
+        )
+        engineer.role_name = "ENGINEER-FIX-1"
+        engineer.set_effort("high")
+        second = await engineer.run_phase(
+            "",
+            "Apply fix item 1",
+            continue_existing=True,
+            update_final_message=True,
+            max_turns=5,
+        )
+        return first, second
+
+    first, second = asyncio.run(_exercise())
+    self.assertEqual(tool_calls_seen["n"], 3)
+    self.assertEqual(first, "Wrapped up cleanly at turn budget.")
+    self.assertEqual(second, "Applied follow-up fix cleanly.")
+    self.assertEqual(session.final_message, "Applied follow-up fix cleanly.")
+    self.assertEqual(len(finish_prompts), 1)
+    self.assertIn("Turn budget (3)", finish_prompts[0])
+    _assert_no_consecutive_user_turns(self, engineer.messages)
+
+    tool_msgs = [
+        m["content"] for m in engineer.messages if m.get("role") == "tool"
+    ]
+    self.assertEqual(len(tool_msgs), 3)
+    self.assertIn("2 tool turn(s) remaining", tool_msgs[0])
+    self.assertIn("1 tool turn(s) remaining", tool_msgs[1])
+    self.assertNotIn("0 tool turn(s) remaining", tool_msgs[2])
+
+    # Non-delivery phase hitting max_turns must NOT overwrite raw final_message.
+    recon = serve.PhaseAgent(
+        session,
+        role_name="RECON",
+        read_only=True,
+        shared_mcp={},
+        shared_tools=list(engine.TOOLS),
+        mcp_note="",
+        deadline_epoch=time.monotonic() + 600.0,
+        reasoning_effort="medium",
+    )
+
+    async def _recon_complete(self_agent: serve.PhaseAgent, **kwargs):
+      _assert_no_consecutive_user_turns(self, self_agent.messages)
+      if kwargs.get("tool_choice") == "none":
+        return _make_reply(text="RECON brief on turn cap")
+      return _make_reply(calls=[("r1", "list_knowledge", {})])
+
+    with mock.patch.object(serve.PhaseAgent, "complete", _recon_complete):
+      brief = asyncio.run(
+          recon.run_phase(
+              "SYS",
+              "Inspect workspace",
+              update_final_message=False,
+              max_turns=1,
+          )
+      )
+    self.assertEqual(brief, "RECON brief on turn cap")
+    self.assertEqual(session.final_message, "Applied follow-up fix cleanly.")
+
   def test_max_tools_128_boundary_with_knowledge_tools(self) -> None:
     def _run_with_mcp_count(count: int) -> tuple[list[dict], str]:
       session = _FakeSession(
@@ -1063,6 +1327,16 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       self.assertIn("search_knowledge", role_prompt)
       self.assertIn("read_knowledge", role_prompt)
 
+    # Verify the 7 universal engineering principles are encoded cleanly.
+    self.assertIn("PropertySet", prompts.RECON_SYSTEM)
+    self.assertIn("atomic", prompts.RECON_SYSTEM.lower())
+    self.assertIn("L / (N - 1)", prompts.ENGINEER_SYSTEM)
+    self.assertIn("uniform averages", prompts.ENGINEER_SYSTEM)
+    self.assertIn("3–5%", prompts.ENGINEER_SYSTEM)
+    self.assertIn("Zero-Fitting Mandate", prompts.AUDITOR_SYSTEM)
+    self.assertIn("L / (N - 1)", prompts.AUDITOR_SYSTEM)
+    self.assertIn("Pinned critical warnings", prompts.SUMMARY_PROMPT)
+
 
 class TestSubmissionComplianceAndHygiene(unittest.TestCase):
   """Tests for submission.yaml schema, hygiene, line endings, and py_compile."""
@@ -1100,9 +1374,10 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
     self.assertRegex(name, r"^[a-z0-9][a-z0-9-]{1,38}$")
 
     model_api = data.get("model_api", "")
-    self.assertTrue(
-        model_api.startswith("google-cloud/"),
-        f"model_api must start with google-cloud/, got {model_api!r}",
+    self.assertEqual(
+        model_api,
+        "google-cloud/gemini-4-neon",
+        f"Expected google-cloud/gemini-4-neon, got {model_api!r}",
     )
 
     serve_cmd = data.get("serve", "")
@@ -1157,6 +1432,26 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       self.assertIsInstance(v, str)
       self.assertNotIn("${", v)
       self.assertNotIn("\n", v)
+
+    expected_v21_env = {
+        "MAX_OUTPUT_TOKENS": "32000",
+        "COMPACT_AT_TOKENS": "500000",
+        "RECON_EFFORT": "low",
+        "ENGINEER_EFFORT": "medium",
+        "AUDIT_EFFORT": "high",
+        "RECON_MAX_TURNS": "25",
+        "ENGINEER_MAX_TURNS": "95",
+        "AUDITOR_MAX_TURNS": "35",
+        "FIX_MAX_TURNS": "35",
+        "MAX_AUDIT_ROUNDS": "2",
+        "PLAN_TIME_SHARE": "0.10",
+        "AUDIT_TIME_SHARE": "0.22",
+    }
+    self.assertNotIn("WORK_EFFORT", env)
+    for key, val in expected_v21_env.items():
+      self.assertEqual(
+          env.get(key), val, f"Expected env.{key}={val!r}, got {env.get(key)!r}"
+      )
 
     ple_kit_root = HARNESS_DIR.parent / "ple-kit"
     if (

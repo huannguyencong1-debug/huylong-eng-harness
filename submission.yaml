@@ -1,12 +1,19 @@
 name: huylong-eng-harness
-model_api: google-cloud/claude-opus-5-5
+model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   MAX_OUTPUT_TOKENS: "32000"
-  COMPACT_AT_TOKENS: "150000"
+  COMPACT_AT_TOKENS: "500000"
+  RECON_EFFORT: "low"
+  ENGINEER_EFFORT: "medium"
+  AUDIT_EFFORT: "high"
+  RECON_MAX_TURNS: "25"
+  ENGINEER_MAX_TURNS: "95"
+  AUDITOR_MAX_TURNS: "35"
+  FIX_MAX_TURNS: "35"
   MAX_AUDIT_ROUNDS: "2"
   PLAN_TIME_SHARE: "0.10"
   AUDIT_TIME_SHARE: "0.22"

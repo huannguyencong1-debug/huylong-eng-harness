@@ -7,16 +7,18 @@ Architecture:
   - Short tasks (<= 10 min, e.g. `kit check` smoke/MCP/cancel tests): single
     fast ENGINEER phase using `engine.Agent(session)` directly.
   - Full engineering tasks (6-hour budget):
-      Phase 1 (RECON, read-only, ~10% time): inspects /app, MCP servers, and
-        local bundled engineering knowledge, producing a Deliverables Manifest,
-        Hard Constraints Register, and Optimization Plan.
-      Phase 2+3 (ENGINEER & OPTIMIZER, full tools + local knowledge, ~68%
-        time): computes via Python scripts, satisfies 100% of hard safety gates
-        first, writes early compliant deliverables, then optimizes objectives.
+      Phase 1 (RECON, read-only, RECON_EFFORT, ~10% time): inspects /app, MCP
+        servers, and local bundled engineering knowledge, producing a
+        Deliverables Manifest, Hard Constraints Register, and Optimization Plan.
+      Phase 2+3 (ENGINEER & OPTIMIZER, full tools + local knowledge,
+        ENGINEER_EFFORT, ~68% time): computes via Python scripts, satisfies
+        100% of hard safety gates first, writes early compliant deliverables,
+        then optimizes objectives.
       Phase 4 (INDEPENDENT AUDITOR, fresh context, read-only + local knowledge,
-        ~22% time, up to MAX_AUDIT_ROUNDS fix loops): audits deliverables on
-        disk against the prompt, checks formats/formulas/units/safety gates,
-        and returns PASS or concrete FIX ITEMS routed back to the Engineer.
+        AUDIT_EFFORT, ~22% time, up to MAX_AUDIT_ROUNDS fix loops at
+        AUDIT_EFFORT): audits deliverables on disk against the prompt, checks
+        formats/formulas/units/safety gates, and returns PASS or concrete FIX
+        ITEMS routed back to the Engineer.
 """
 
 from __future__ import annotations
@@ -38,6 +40,15 @@ PLAN_TIME_SHARE = float(os.environ.get("PLAN_TIME_SHARE", "0.10"))
 AUDIT_TIME_SHARE = float(os.environ.get("AUDIT_TIME_SHARE", "0.22"))
 MAX_AUDIT_ROUNDS = int(os.environ.get("MAX_AUDIT_ROUNDS", "2"))
 MIN_PHASE_SEC = int(os.environ.get("MIN_PHASE_SEC", "180"))
+RECON_EFFORT = os.environ.get("RECON_EFFORT", "low").strip()
+ENGINEER_EFFORT = os.environ.get("ENGINEER_EFFORT", "medium").strip()
+AUDIT_EFFORT = os.environ.get("AUDIT_EFFORT", "high").strip()
+RECON_MAX_TURNS = int(os.environ.get("RECON_MAX_TURNS", "25"))
+ENGINEER_MAX_TURNS = int(os.environ.get("ENGINEER_MAX_TURNS", "95"))
+AUDITOR_MAX_TURNS = int(os.environ.get("AUDITOR_MAX_TURNS", "35"))
+FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "35"))
+TURN_WARN_REMAINING = 5
+_UNSET = object()
 PASS_RE = re.compile(
     r"^\s*[*_`\"']*PASS[*_`\"']*(?:[.!][*_`\"']*)?\s*$",
     re.I,
@@ -251,7 +262,7 @@ class _PhaseSessionProxy:
 
 
 class PhaseAgent(engine.Agent):
-  """Subclass of `engine.Agent` supporting phase budgets and fresh-context runs."""
+  """Subclass of `engine.Agent` with phase budgets, turn caps, and effort levels."""
 
   def __init__(
       self,
@@ -263,18 +274,37 @@ class PhaseAgent(engine.Agent):
       shared_tools: list[dict[str, Any]],
       mcp_note: str,
       deadline_epoch: float | None,
+      reasoning_effort: Any = _UNSET,
   ) -> None:
     self._raw_session = session
     self.role_name = role_name
     self.read_only = read_only
     self.deadline_epoch = deadline_epoch
     self._update_final_message = False
+    self._effort_dropped = False
     super().__init__(_PhaseSessionProxy(session, self))
+    if reasoning_effort is not _UNSET:
+      self.set_effort(reasoning_effort)
     self.mcp = shared_mcp
     self.tools = _filter_tools(
         _with_knowledge_tools(shared_tools), read_only=read_only
     )
     self.mcp_note = mcp_note
+
+  def set_effort(self, level: str | None) -> None:
+    """Sets reasoning effort unless the endpoint previously rejected it."""
+    if self._effort_dropped:
+      self.effort = {}
+      return
+    cleaned = level.strip() if isinstance(level, str) else ""
+    self.effort = {"reasoning_effort": cleaned} if cleaned else {}
+
+  def drop_effort(self, error: str) -> bool:
+    """Latches `_effort_dropped` once the endpoint refuses `reasoning_effort`."""
+    dropped = super().drop_effort(error)
+    if dropped:
+      self._effort_dropped = True
+    return dropped
 
   def _phase_left(self) -> float | None:
     """Returns remaining seconds in the current phase, clamped by the session."""
@@ -413,8 +443,9 @@ class PhaseAgent(engine.Agent):
       *,
       continue_existing: bool = False,
       update_final_message: bool = False,
+      max_turns: int | None = None,
   ) -> str:
-    """Runs or continues a tool-calling loop until completion or phase budget."""
+    """Runs or continues a tool-calling loop until completion, time, or turn budget."""
     self._update_final_message = update_final_message
     if not continue_existing and not update_final_message:
       self.session.final_message = ""
@@ -438,16 +469,27 @@ class PhaseAgent(engine.Agent):
     budget_label = (
         f"{int(left // 60)} min" if left is not None else "unlimited"
     )
+    effort_label = self.effort.get("reasoning_effort") or "none"
+    turns_label = str(max_turns) if max_turns is not None else "unlimited"
     await self.session.log(
-        f"phase[{self.role_name}]: starting (budget ~{budget_label})"
+        f"phase[{self.role_name}]: starting (budget ~{budget_label},"
+        f" effort={effort_label}, max_turns={turns_label})"
     )
 
-    nudges, head = 0, ""
+    nudges, head, tool_turns = 0, "", 0
     while True:
       left = self._phase_left()
       if left is not None and left <= self.finish_margin:
         out = await self.finish(
             f"Time for the {self.role_name} phase is up."
+        )
+        if update_final_message and out:
+          self._raw_session.final_message = out
+        return out
+      if max_turns is not None and tool_turns >= max_turns:
+        out = await self.finish(
+            f"Turn budget ({max_turns}) for the {self.role_name} phase"
+            " reached."
         )
         if update_final_message and out:
           self._raw_session.final_message = out
@@ -493,6 +535,7 @@ class PhaseAgent(engine.Agent):
         continue
 
       nudges, head = 0, ""
+      tool_turns += 1
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
@@ -512,6 +555,13 @@ class PhaseAgent(engine.Agent):
         self.messages[-1]["content"] += (
             f"\n[{self.role_name}: {int(left // 60)} min left in phase]"
         )
+      if max_turns is not None:
+        remaining_turns = max_turns - tool_turns
+        if 0 < remaining_turns <= TURN_WARN_REMAINING:
+          self.messages[-1]["content"] += (
+              f"\n[{self.role_name}: {remaining_turns} tool turn(s) remaining"
+              " in phase — finalize your outputs and conclude cleanly soon]"
+          )
       if (
           max(self.prompt_tokens, self.estimate_prompt_tokens())
           > self.compact_at()
@@ -525,7 +575,10 @@ async def solve(session: taskbridge.Session) -> str:
   total_left = session.time_left()
   print(
       f"huylong-eng-harness: workdir={session.workdir}, model={engine.MODEL},"
-      f" mcp={len(session.mcp_servers)}, budget={total_left}s",
+      f" mcp={len(session.mcp_servers)}, budget={total_left}s,"
+      f" recon_effort={RECON_EFFORT or 'none'},"
+      f" engineer_effort={ENGINEER_EFFORT or 'none'},"
+      f" audit_effort={AUDIT_EFFORT or 'none'}",
       file=sys.stderr,
   )
 
@@ -556,12 +609,15 @@ async def solve(session: taskbridge.Session) -> str:
       shared_tools=shared_tools,
       mcp_note=mcp_note,
       deadline_epoch=recon_deadline,
+      reasoning_effort=RECON_EFFORT,
   )
   brief = await recon.run_phase(
       prompts.RECON_SYSTEM.format(workdir=session.workdir, mcp=mcp_note),
       session.instruction,
       update_final_message=False,
+      max_turns=RECON_MAX_TURNS,
   )
+  effort_dropped = recon._effort_dropped
 
   # Phase 2 & 3: Lead Engineer + Optimizer (full tools)
   eng_left_min = max(1, int((engineer_deadline - time.monotonic()) // 60))
@@ -573,7 +629,11 @@ async def solve(session: taskbridge.Session) -> str:
       shared_tools=shared_tools,
       mcp_note=mcp_note,
       deadline_epoch=engineer_deadline,
+      reasoning_effort=ENGINEER_EFFORT,
   )
+  if effort_dropped:
+    engineer._effort_dropped = True
+    engineer.effort = {}
   engineer_prompt = (
       f"## Original Task Instruction\n{session.instruction}\n\n"
       f"## Phase 1 Engineering Execution Brief\n{brief}\n\n"
@@ -588,7 +648,9 @@ async def solve(session: taskbridge.Session) -> str:
       ),
       engineer_prompt,
       update_final_message=True,
+      max_turns=ENGINEER_MAX_TURNS,
   )
+  effort_dropped = effort_dropped or engineer._effort_dropped
 
   # Phase 4: Independent Fresh-Context Safety & Quality Audit + Fix Loop
   for round_idx in range(1, MAX_AUDIT_ROUNDS + 1):
@@ -610,7 +672,11 @@ async def solve(session: taskbridge.Session) -> str:
         shared_tools=shared_tools,
         mcp_note=mcp_note,
         deadline_epoch=audit_slice,
+        reasoning_effort=AUDIT_EFFORT,
     )
+    if effort_dropped:
+      auditor._effort_dropped = True
+      auditor.effort = {}
     audit_prompt = (
         f"## Original Task Instruction\n{session.instruction}\n\n"
         f"## Phase 1 Execution Brief\n{brief}\n\n"
@@ -622,7 +688,9 @@ async def solve(session: taskbridge.Session) -> str:
         prompts.AUDITOR_SYSTEM.format(workdir=session.workdir, mcp=mcp_note),
         audit_prompt,
         update_final_message=False,
+        max_turns=AUDITOR_MAX_TURNS,
     )
+    effort_dropped = effort_dropped or auditor._effort_dropped
     await session.log(f"phase[AUDITOR-{round_idx}]: {verdict[:400]}")
 
     if _is_pass_verdict(verdict):
@@ -641,6 +709,9 @@ async def solve(session: taskbridge.Session) -> str:
     )
     engineer.role_name = f"ENGINEER-FIX-{round_idx}"
     engineer.deadline_epoch = fix_deadline
+    if effort_dropped:
+      engineer._effort_dropped = True
+    engineer.set_effort(AUDIT_EFFORT)
     fix_prompt = (
         f"An Independent Engineering Auditor inspected your deliverables on "
         f"disk and found the following gaps (Round {round_idx}):\n\n"
@@ -654,7 +725,9 @@ async def solve(session: taskbridge.Session) -> str:
         fix_prompt,
         continue_existing=True,
         update_final_message=True,
+        max_turns=FIX_MAX_TURNS,
     )
+    effort_dropped = effort_dropped or engineer._effort_dropped
 
   return summary or session.final_message or "(completed without summary)"
 

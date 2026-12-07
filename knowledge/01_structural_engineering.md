@@ -6,9 +6,9 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ### Strength Design (LRFD — ASCE 7 Sec. 2.3.1 & 2.3.6)
 1. `1.4 D`
-2. `1.2 D + 1.6 L + 0.5 (Lr or R) + (0.5 S [7-16] or 0.3 S [7-22])`
+2. `1.2 D + 1.6 L + (0.5 Lr or 0.5 R or 0.5 S [7-16] or 0.3 S [7-22])`
 3. `1.2 D + (1.6 Lr or 1.6 R or 1.6 S [7-16] or 1.0 S [7-22]) + (L or 0.5 W)` *(L factor may be 0.5 if Lo <= 100 psf except garages/assembly)*
-4. `1.2 D + 1.0 W + L + 0.5 (Lr or R) + (0.5 S [7-16] or 0.3 S [7-22])`
+4. `1.2 D + 1.0 W + L + (0.5 Lr or 0.5 R or 0.5 S [7-16] or 0.3 S [7-22])`
 5. `0.9 D + 1.0 W` *(critical for uplift, overturning, and tension anchors)*
 6. Seismic basic: `(1.2 + 0.2 SDS) D + rho * QE + L + 0.2 S` *(LRFD Ev = +0.2 SDS D)*
 7. Seismic uplift: `(0.9 - 0.2 SDS) D + rho * QE` *(LRFD Ev = -0.2 SDS D)*
@@ -135,7 +135,18 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ---
 
-## 8. Review-Comment Disposition & Drawing Revision Discipline
+## 8. Discrete Spacing & Spatially Varying Model Fidelity
+
+- **Discrete Element / Connector Spacing (Fencepost Check):**
+  - Whenever a code or specification enforces a maximum center-to-center spacing `s_max` along a span or length `L` (bolts, tie-down plates, anchors, transverse stirrups, lateral brace points, shear studs), verify actual geometric pitch **`s_actual = L_eff / (N - 1) <= s_max`**, requiring **`N >= max(N_min, ceil(L_eff / s_max) + 1)`** (use `L_eff = L` for end-to-end layouts, or `L_eff = L - 2 * e_end` after subtracting stipulated edge distances while verifying end overhang limits).
+  - **Off-by-one trap:** `ceil(L_eff / s_max)` gives the number of **intervals**, NOT **elements** — omitting `+ 1` under-counts by one connector and silently violates `s_actual <= s_max`.
+- **Spatially Varying / Piecewise Load & Stiffness Fidelity:**
+  - Apply stepped/piecewise line loads, localized equipment or architectural screen loads, varying wall/parapet heights, and zoned material or section stiffness properties verbatim as specified.
+  - **No unverified averaging:** NEVER smear piecewise or localized loads into a uniform equivalent average (nor average distinct stiffness regions) unless a direct sensitivity check proves `< 1%` impact on EVERY governing response (support reactions, peak shear, peak moment, chord/collector forces, and maximum drift/deflection).
+
+---
+
+## 9. Review-Comment Disposition & Drawing Revision Discipline
 
 - **Disposition workflow:** Log every review comment in a structured matrix (`ID`, `Sheet/Calc Ref`, `Comment Summary`, `Technical Verification`, `Disposition`, `Action Taken / Cloud Rev`).
 - **Verify before accepting:** Never blindly concede an erroneous comment, and never dismiss a valid safety comment. Re-compute independently with code citations:
@@ -153,3 +164,5 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 | Forgetting ACI 318-19 size-effect `lambda_s` on thick slabs | Overestimates unreinforced shear capacity `Vc` | Always compute `lambda_s = min(sqrt(2/(1+d/10)), 1.0)` |
 | Using `phi = 0.70` wind screw factor for seismic deck welds | Unconservative diaphragm shear capacity (`0.55` req'd) | Match AISI S310 Table B1.1 `phi/Omega` to fastener & load |
 | Checking shoring only for post axial buckling | Punches through or cracks occupied slab below | Check existing slab `phi*Mn`, punching, and spreader beams |
+| Using `ceil(L / s_max)` without `+ 1` for discrete connectors | Fencepost error; actual spacing `L/(N-1)` exceeds `s_max` | Enforce `N >= max(N_min, ceil(L_eff/s_max) + 1)` explicitly |
+| Smearing stepped/localized loads or zoned stiffnesses | Underestimates peak shear, reactions, or local drift | Model piecewise loads & stiffness zones verbatim (`< 1%` check) |

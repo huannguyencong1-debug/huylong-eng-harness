@@ -67,7 +67,7 @@ import re
 from docx import Document
 import pdfplumber
 
-PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|FIXME|XXX|PLACEHOLDER|NaN|inf)\b|\[insert\]", re.I)
+PLACEHOLDER_RE = re.compile(r"\b(?:TBD|TODO|FIXME|XXX|PLACEHOLDER|NaN|inf)\b|\[insert\]", re.I)
 
 def _collect_container_text(container) -> list[str]:
     out = [p.text for p in container.paragraphs]
