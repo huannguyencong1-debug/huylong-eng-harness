@@ -953,7 +953,10 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertEqual(serve.RECON_EFFORT, "medium")
     self.assertEqual(serve.ENGINEER_EFFORT, "medium")
     self.assertEqual(serve.AUDIT_EFFORT, "high")
-    self.assertEqual(serve.RECON_MAX_TURNS, 30)
+    self.assertEqual(serve.RECON_MAX_TURNS, 45)
+    self.assertEqual(serve.ENGINEER_MAX_TURNS, 140)
+    self.assertEqual(serve.AUDITOR_MAX_TURNS, 55)
+    self.assertEqual(serve.FIX_MAX_TURNS, 50)
     self.assertEqual(efforts_by_role["RECON"], {"reasoning_effort": "medium"})
     self.assertEqual(
         efforts_by_role["ENGINEER"], {"reasoning_effort": "medium"}
@@ -966,9 +969,10 @@ class TestPhaseAgentAndServe(unittest.TestCase):
 
     joined_logs = "\n".join(session.logs)
     self.assertIn("phase[RECON]: starting", joined_logs)
-    self.assertIn("effort=medium, max_turns=30", joined_logs)
-    self.assertIn("effort=medium, max_turns=95", joined_logs)
-    self.assertIn("effort=high, max_turns=35", joined_logs)
+    self.assertIn("effort=medium, max_turns=45", joined_logs)
+    self.assertIn("effort=medium, max_turns=140", joined_logs)
+    self.assertIn("effort=high, max_turns=55", joined_logs)
+    self.assertIn("effort=high, max_turns=50", joined_logs)
 
   def test_empty_effort_consistent_in_init_and_set_effort(self) -> None:
     session = _FakeSession(time_left_sec=10000.0)
@@ -1027,7 +1031,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertEqual(seen["RECON"], {})
     self.assertEqual(seen["ENGINEER"], {"reasoning_effort": "medium"})
     self.assertEqual(seen["AUDITOR-1"], {"reasoning_effort": "high"})
-    self.assertIn("effort=none, max_turns=30", "\n".join(e2e_session.logs))
+    self.assertIn("effort=none, max_turns=45", "\n".join(e2e_session.logs))
 
   def test_drop_effort_latch_stays_disabled_in_engineer_fix(self) -> None:
     session = _FakeSession(time_left_sec=10000.0)
@@ -1497,10 +1501,10 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
         "RECON_EFFORT": "medium",
         "ENGINEER_EFFORT": "medium",
         "AUDIT_EFFORT": "high",
-        "RECON_MAX_TURNS": "30",
-        "ENGINEER_MAX_TURNS": "95",
-        "AUDITOR_MAX_TURNS": "35",
-        "FIX_MAX_TURNS": "35",
+        "RECON_MAX_TURNS": "45",
+        "ENGINEER_MAX_TURNS": "140",
+        "AUDITOR_MAX_TURNS": "55",
+        "FIX_MAX_TURNS": "50",
         "MAX_AUDIT_ROUNDS": "2",
         "PLAN_TIME_SHARE": "0.10",
         "AUDIT_TIME_SHARE": "0.22",
