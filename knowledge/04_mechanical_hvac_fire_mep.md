@@ -104,6 +104,9 @@ Follow strict commissioning sequence before placing heat-rejection / chilled-wat
 - **Hard clearance & obstruction rules:**
   - **Electrical working space (NEC 110.26):** clear depth `36–48 in` (`0.9–1.2 m` by voltage/condition), width `>= 30 in` (`760 mm`), height `>= 6.5 ft` (`2.0 m`), plus dedicated vertical zone from floor to `6 ft` above equipment or structural ceiling free of foreign piping/ducts.
   - **Cable tray / busway maintenance clearance:** `>= 12 in` (`300 mm`) clear above open cable trays for cable pulling and heat dissipation; respect manufacturer busway ventilation & plug-in box swing clearances.
+  - **Overhead Clear-Height Envelope & Top-of-Tray Headroom:**
+    - Verify minimum clear height below the outer envelope of **every suspended/overhead component** (insulated mains, fittings, valves, hangers, trays, busways, suspended boxes — never inspect only main straight runs!).
+    - Simultaneously check top-of-tray pulling/stacking headroom **`Z_upper_boundary - Z_tray_top >= required_headroom`** (typically `>= 300 mm` / `12 in`, or project-mandated clearance) up to the **tightest governing upper limiting plane** (structural beam soffit, overlying rack/tier/pipe, or the bottom boundary of the sprinkler deflector exclusion zone).
   - **Sprinkler head clearance zones (NFPA 13):** deflector distance below ceiling/deck (typically `1–12 in` unobstructed), **`>= 18 in` (`450 mm`) vertical clearance** below deflectors to top of racks/trays/equipment, and **obstruction rule**: continuous ducts/cable trays wider than `4 ft` (`1.2 m`) generally require dedicated sprinkler coverage underneath!
   - **Structural grid & soffit audit:** ALWAYS check worst-case clearance underneath **deep girders, transfer beams, drop panels, and cross-bracing**, never only at mid-bay slab soffit!
 - **IFC4 modeling discipline:**

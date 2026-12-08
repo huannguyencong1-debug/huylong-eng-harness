@@ -38,6 +38,9 @@
 - **Dual-zone failure & settlement check (critical!):**
   1. *Upper-zone (improved):* Pier bulging capacity `q_p,ult = sigma_r,lim * Kp,p` (pier friction angle `phi_p ≈ 45–50°`, lateral confining stress from surrounding soil) AND matrix bearing capacity; upper-zone compression `S_upper = q * H_pier / E_comp`.
   2. *Lower-zone (unimproved clay below pier tips!):* Spread footing load down to pier tip elevation (e.g., 2:1 or Boussinesq from equivalent raft at tip) and compute 1D consolidation settlement in the remaining unimproved compressible clay! **Pitfall:** Stopping piers too short leaves excessive lower-zone consolidation settlement.
+- **Ground Improvement Scope Discipline (Settlement vs. Native Bearing Capacity):**
+  - Strictly distinguish the governing purpose of ground improvement (e.g., aggregate piers/stone columns used primarily to reduce settlement) from the native soil bearing-capacity gate (`q_allow,native` computed with full groundwater buoyancy `gamma'`).
+  - NEVER claim composite shear bearing capacity above `q_allow,native` to shrink footing dimensions unless the geotechnical criteria or formal written project directives explicitly authorize composite bearing credit.
 - Compare total cost, schedule, settlement (`<= 25 mm` / `1 in` total, `<= 12 mm` / `0.5 in` differential), and liquefaction/seismic performance across spread footings, RAPs, over-excavation/replacement, and deep piles.
 
 ---
@@ -134,3 +137,4 @@
 | Accepting field dry density above ZAV curve | Physically impossible compaction sign-off (`S > 100%`) | Compute `gamma_zav` for every Proctor/nuclear test |
 | Missing `SY <-> SF` (`9x`) or `CY <-> CF` (`27x`) unit slip | Severe cost estimate error | Enforce unit-suffixed variables and cross-check unit prices |
 | Ignoring clogged principal outlet on emergency spillway | Embankment overtopping failure | Check peak WSE + required freeboard per dam/drainage rules |
+| Crediting unauthorized composite bearing on ground-improved footings | Undersized footings fail native `q_allow,native` gate | Keep `q_net <= q_allow,native` (with GWT) unless written spec permits |

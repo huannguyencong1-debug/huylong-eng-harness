@@ -1354,6 +1354,17 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertIn(
         "No Thousands-Separator Commas in Registers", prompts.ENGINEER_SYSTEM
     )
+    self.assertIn(
+        "Hard Geometric & Schema Invariants Inside Optimizer",
+        prompts.ENGINEER_SYSTEM,
+    )
+    self.assertIn(
+        "No Unverified Credit Beyond Spec Scope", prompts.ENGINEER_SYSTEM
+    )
+    self.assertIn(
+        "Full Overhead Clear-Height & Upper-Boundary Headroom",
+        prompts.ENGINEER_SYSTEM,
+    )
 
     self.assertIn("Zero-Fitting Mandate", prompts.AUDITOR_SYSTEM)
     self.assertIn("L / (N - 1)", prompts.AUDITOR_SYSTEM)
@@ -1368,6 +1379,17 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertIn("MUST NOT reply `PASS`", prompts.AUDITOR_SYSTEM)
     self.assertIn(
         "No Thousands-Separator Commas in Registers", prompts.AUDITOR_SYSTEM
+    )
+    self.assertIn(
+        "Hard Geometric & Schema Invariants Inside Optimizer",
+        prompts.AUDITOR_SYSTEM,
+    )
+    self.assertIn(
+        "No Unverified Credit Beyond Spec Scope", prompts.AUDITOR_SYSTEM
+    )
+    self.assertIn(
+        "Full Overhead Clear-Height & Upper-Boundary Headroom",
+        prompts.AUDITOR_SYSTEM,
     )
 
     self.assertIn("Pinned critical warnings", prompts.SUMMARY_PROMPT)
