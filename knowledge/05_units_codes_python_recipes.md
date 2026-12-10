@@ -63,18 +63,21 @@ def _is_formula(cell) -> bool:
         isinstance(v, str) and v.startswith("=") and cell.data_type != "s"
     )
 
-def _formula_str(cell) -> str:
+def _formula_sig(cell) -> tuple:
+    """Case-preserving exact formula signature (incl. ArrayFormula ref & DataTable r1/r2)."""
     v = cell.value
-    if isinstance(v, ArrayFormula): return str(getattr(v, "text", v)).strip()
-    if isinstance(v, DataTableFormula): return f"DataTable({getattr(v, 'ref', '')})"
-    return str(v).strip()
+    if isinstance(v, ArrayFormula):
+        return ("array", getattr(v, "ref", ""), str(getattr(v, "text", "")))
+    if isinstance(v, DataTableFormula):
+        return ("dt", getattr(v, "ref", ""), getattr(v, "r1", ""), getattr(v, "r2", ""), getattr(v, "dt2D", False))
+    return ("std", str(v))
 
 def recalc_xlsx_inplace(xlsx_path: str) -> None:
-    """Recalculate via isolated LibreOffice, verify exact formula text & ALL cell caches, then replace."""
+    """Recalculate via isolated LibreOffice, verify bidirectional exact formulas & ALL cell caches, then replace."""
     p = Path(xlsx_path).resolve()
     wb_orig = openpyxl.load_workbook(p, data_only=False)
     orig_formulas = {
-        (s, c.coordinate): _formula_str(c)
+        (s, c.coordinate): _formula_sig(c)
         for s in wb_orig.sheetnames if hasattr(wb_orig[s], "iter_rows")
         for row in wb_orig[s].iter_rows() for c in row if _is_formula(c)
     }
@@ -94,14 +97,16 @@ def recalc_xlsx_inplace(xlsx_path: str) -> None:
         wb_f = openpyxl.load_workbook(rec, data_only=False)
         wb_v = openpyxl.load_workbook(rec, data_only=True)
         try:
-            for (s, coord), orig_txt in orig_formulas.items():
-                if s not in wb_f.sheetnames or not _is_formula(wb_f[s][coord]):
-                    raise RuntimeError(f"Formula lost during LibreOffice recalc: {s}!{coord}")
-                if _formula_str(wb_f[s][coord]).upper() != orig_txt.upper():
-                    raise RuntimeError(f"Formula altered at {s}!{coord}: {orig_txt!r} -> {_formula_str(wb_f[s][coord])!r}")
+            new_formulas = {
+                (s, c.coordinate): _formula_sig(c)
+                for s in wb_f.sheetnames if hasattr(wb_f[s], "iter_rows")
+                for row in wb_f[s].iter_rows() for c in row if _is_formula(c)
+            }
+            if new_formulas != orig_formulas:
+                raise RuntimeError("Formula inventory changed during LibreOffice recalc")
+            for (s, coord) in orig_formulas:
                 if wb_v[s][coord].value is None:
                     raise RuntimeError(f"Empty formula cache at {s}!{coord}")
-            # Scan ALL cells across ALL sheets for ANY Excel error (including new/non-orig cells).
             for s in wb_v.sheetnames:
                 if not hasattr(wb_v[s], "iter_rows"): continue
                 for row in wb_v[s].iter_rows():
@@ -270,47 +275,60 @@ def validate_candidate_vars(cand: dict, bounds: dict[str, tuple[float, float]]) 
             errs.append(f"{name}={v} outside finite [{lo}, {hi}]")
     return errs
 
+def _to_dec(v) -> Decimal | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float, Decimal)): return None
+    d = v if isinstance(v, Decimal) else Decimal(str(v))
+    return d if d.is_finite() else None
+
 def hard_safety_violations(
     cand: dict,
     *,
-    fos_min_by_mode: dict[str, float],
+    fos_min_by_mode: dict[str, Decimal | float],
     required_modes: set[str],
     bounds: dict[str, tuple[float, float]],
-    dcr_max: float = 1.0,
+    dcr_max: Decimal = Decimal("1.0"),
 ) -> list[str]:
-    """Return violated hard constraints (empty == finite & compliant, G = 1)."""
+    """Return violated hard constraints using exact Decimal boundary comparisons (empty == G = 1)."""
     errs = validate_candidate_vars(cand, bounds)
     if errs: return errs
     missing_modes = sorted(required_modes - set(fos_min_by_mode.keys()))
     if not required_modes or missing_modes:
         return [f"UNVERIFIED: missing source-governed FOS criteria for {missing_modes or 'all modes'}"]
     for mode in sorted(required_modes):
-        fos_req = fos_min_by_mode[mode]
-        if isinstance(fos_req, bool) or not isinstance(fos_req, (int, float, Decimal)) or not math.isfinite(float(fos_req)) or float(fos_req) <= 0:
-            return [f"UNVERIFIED: invalid FOS threshold for {mode}: {fos_req!r}"]
-        fos = compute_fos(cand, mode)
-        if not math.isfinite(float(fos)) or float(fos) < float(fos_req):
-            errs.append(f"{mode}: FOS={fos!r} < {fos_req} or non-finite")
-    dcr = compute_max_dcr(cand)
-    if not math.isfinite(float(dcr)) or float(dcr) > dcr_max:
-        errs.append(f"DCR={dcr!r} > {dcr_max} or non-finite")
+        req_d = _to_dec(fos_min_by_mode[mode])
+        if req_d is None or req_d <= 0:
+            return [f"UNVERIFIED: invalid FOS threshold for {mode}: {fos_min_by_mode[mode]!r}"]
+        fos_d = _to_dec(compute_fos(cand, mode))
+        if fos_d is None or fos_d < req_d:
+            errs.append(f"{mode}: FOS={fos_d!r} < {req_d} or non-finite")
+    dcr_d = _to_dec(compute_max_dcr(cand))
+    if dcr_d is None or dcr_d > dcr_max:
+        errs.append(f"DCR={dcr_d!r} > {dcr_max} or non-finite")
     return errs
 
 def optimize_and_verify_serialized(candidates, objective_fn, out_json: Path, *, fos_min_by_mode, required_modes, bounds):
     feasible = []
     for cand in candidates:
         if not hard_safety_violations(cand, fos_min_by_mode=fos_min_by_mode, required_modes=required_modes, bounds=bounds):
-            obj = objective_fn(cand)
-            if isinstance(obj, (int, float, Decimal)) and not isinstance(obj, bool) and math.isfinite(float(obj)):
-                feasible.append((float(obj), cand))
+            obj_d = _to_dec(objective_fn(cand))
+            if obj_d is not None:
+                feasible.append((obj_d, cand))
     if not feasible:
         raise ValueError("No feasible finite candidate satisfied all hard safety constraints!")
     best_obj, best_cand = min(feasible, key=lambda t: t[0])
-    out_json.write_text(json.dumps(best_cand, allow_nan=False), encoding="utf-8")
-    reloaded = json.loads(out_json.read_text(encoding="utf-8"))
-    final_errs = hard_safety_violations(reloaded, fos_min_by_mode=fos_min_by_mode, required_modes=required_modes, bounds=bounds)
-    if final_errs:
-        raise ValueError(f"POST-SERIALIZATION SAFETY GATE FAILED: {final_errs}")
+    # Stage to unique temp file preserving exact Decimal precision, re-read & verify BEFORE atomic replace!
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_json.parent), prefix=f".{out_json.stem}_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(best_cand, fh, allow_nan=False, default=str)
+        reloaded = json.loads(Path(tmp_name).read_text(encoding="utf-8"), parse_float=Decimal, parse_int=Decimal)
+        final_errs = hard_safety_violations(reloaded, fos_min_by_mode=fos_min_by_mode, required_modes=required_modes, bounds=bounds)
+        if final_errs:
+            raise ValueError(f"POST-SERIALIZATION SAFETY GATE FAILED: {final_errs}")
+        os.replace(tmp_name, out_json)
+    except Exception:
+        if os.path.exists(tmp_name): os.unlink(tmp_name)
+        raise
     return reloaded, best_obj
 ```
 - **Discrete optimization tip:** Exhaustive evaluation over a finite feasible catalog guarantees the optimum within that set; for branch-and-bound, verify valid lower bounds and optimality gap explicitly.

@@ -1018,20 +1018,22 @@ def resolve_confined(raw_path: str, allowed_root_raw, *, expect: str = "file", a
     return real_p, matched_base, None
 
 def open_confined_rb(real_p: str, base_real: str):
-    # On POSIX walk components from base_real using O_NOFOLLOW to close TOCTOU window.
+    # On POSIX walk components from base_real using O_NOFOLLOW + O_NONBLOCK to close
+    # BOTH symlink TOCTOU and FIFO-open blocking races before fstat(S_ISREG).
     if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
         clo = getattr(os, "O_CLOEXEC", 0)
+        nonblk = getattr(os, "O_NONBLOCK", 0)
         rel = os.path.relpath(real_p, base_real)
         parts = [pt for pt in rel.split(os.sep) if pt and pt != "."]
         if not parts or any(pt == ".." or pt.lower() == "artifacts" for pt in parts):
             raise OSError(f"invalid relative path inside root: {rel!r}")
-        cur_fd = os.open(base_real, os.O_RDONLY | os.O_DIRECTORY | clo)
+        cur_fd = os.open(base_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | clo)
         try:
             for part in parts[:-1]:
                 nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | clo, dir_fd=cur_fd)
                 os.close(cur_fd)
                 cur_fd = nxt
-            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | clo, dir_fd=cur_fd)
+            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | nonblk | clo, dir_fd=cur_fd)
         finally:
             os.close(cur_fd)
         st = os.fstat(file_fd)
@@ -1646,7 +1648,11 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                 emit({"status": "error", "error": "IFC snapshot hash mutated during generator_script execution"})
                 sys.exit(0)
 
-    model = ifcopenshell.open(str(snap_path))
+    try:
+        model = ifcopenshell.open(str(snap_path))
+    except Exception as exc:
+        emit({"status": "error", "ifc_file": real_ifc, "ifc_sha256": ifc_sha, "error": f"ifcopenshell.open failed: {exc}"})
+        sys.exit(0)
     schema_id = str(getattr(model, "schema_identifier", None) or model.schema or "").upper()
     scale = float(ifcopenshell.util.unit.calculate_unit_scale(model))
 
@@ -2083,11 +2089,11 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
             bvh_note += f"collision_err:{exc}; "
 
     # Deep penetrations (> tol_mm) are NEVER silently hidden behind IFC relations.
-    # For verified port/opening interfaces, ONLY exempt pure zero-distance touching contacts!
+    # For verified port/opening interfaces, ONLY exempt explicit `touch` clash_type
+    # (never exempt `collision` merely because IfcOpenShell 0.8.0 reports distance=0!).
     def _is_pure_touch(info: dict) -> bool:
-        ct = str(info.get("clash_type") or "").lower()
-        dm = info.get("distance_mm")
-        return ("touch" in ct) or (dm is not None and abs(float(dm)) <= 0.05)
+        ct = str(info.get("clash_type") or "").strip().lower()
+        return ct in ("touch", "touching", "collision_touch")
 
     pen_design = {k: v for k, v in pen_pairs.items() if k not in interface_touch_pairs}
     pen_on_interfaces = {k: v for k, v in pen_pairs.items() if k in interface_touch_pairs}
@@ -2975,6 +2981,7 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                             sa.get("listed_not_cited")
                             or sa.get("cited_not_listed")
                             or sa.get("prohibited_hits")
+                            or sa.get("invalid_patterns")
                             or sa.get("unresolved_brackets")
                             or sa.get("xref_issues")
                             or sa.get("bad_submittal_codes")

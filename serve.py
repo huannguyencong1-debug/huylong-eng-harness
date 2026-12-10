@@ -902,12 +902,13 @@ class _WorkspaceSnapshot:
 async def _workspace_digest(
     session: taskbridge.Session, scope_dir: str | None = None
 ) -> str:
-  """Content SHA-256 digest of all regular files in `scope_dir` (not just mtime/size)."""
+  """Fail-closed content SHA-256 digest of all regular files in `scope_dir`."""
   wd = scope_dir or session.workdir or "/app"
   cmd = (
-      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import hashlib,os,stat;"
+      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import hashlib,os,stat,sys;"
       f"wd={wd!r};h=hashlib.sha256();excl={{'.git','__pycache__','artifacts'}}\n"
-      "for dp,dns,fns in os.walk(wd):\n"
+      "def _err(e): sys.exit(3)\n"
+      "for dp,dns,fns in os.walk(wd,onerror=_err):\n"
       " dns[:]=sorted(d for d in dns if d not in excl)\n"
       " for f in sorted(fns):\n"
       "  p=os.path.join(dp,f)\n"
@@ -922,7 +923,7 @@ async def _workspace_digest(
       "     if not b: break\n"
       "     fh_h.update(b)\n"
       "   h.update(f'{os.path.relpath(p,wd)}:{st.st_size}:{fh_h.hexdigest()}\\n'.encode())\n"
-      "  except OSError: pass\n"
+      "  except OSError: sys.exit(3)\n"
       "print(h.hexdigest())\""
   )
   try:
@@ -939,7 +940,7 @@ async def _workspace_digest(
 async def _snapshot_workspace_dir(
     session: taskbridge.Session, tag: str
 ) -> _WorkspaceSnapshot | None:
-  """Takes a randomized 0700 snapshot and returns host-held manifest + content digest."""
+  """Takes a fail-closed randomized 0700 snapshot and returns host-held manifest + content digest."""
   wd = session.workdir or "/app"
   snap_dir = f"/tmp/.hl_snap_{tag}_{secrets.token_hex(8)}"
   cmd = (
@@ -948,9 +949,10 @@ async def _snapshot_workspace_dir(
       "shutil.rmtree(dst,ignore_errors=True);"
       "fdir=os.path.join(dst,'files');os.makedirs(fdir,exist_ok=True);os.chmod(dst,0o700);"
       "excl={'.git','__pycache__','artifacts'}\n"
+      "def _err(e): sys.exit(3)\n"
       "def collect(base,cap):\n"
       " items=[]; tot=0\n"
-      " for dp,dns,fns in os.walk(base):\n"
+      " for dp,dns,fns in os.walk(base,onerror=_err):\n"
       "  dns[:]=[d for d in sorted(dns) if d not in excl]\n"
       "  for f in sorted(fns):\n"
       "   p=os.path.join(dp,f)\n"
@@ -958,7 +960,7 @@ async def _snapshot_workspace_dir(
       "   try:\n"
       "    st=os.stat(p)\n"
       "    if not stat.S_ISREG(st.st_mode): continue\n"
-      "   except OSError: continue\n"
+      "   except OSError: sys.exit(3)\n"
       "   tot+=st.st_size\n"
       "   if tot>cap: return None\n"
       "   items.append((p,os.path.relpath(p,base),st.st_size))\n"
@@ -1003,7 +1005,7 @@ async def _snapshot_workspace_dir(
 async def _restore_workspace_dir(
     session: taskbridge.Session, snap: _WorkspaceSnapshot
 ) -> bool:
-  """Restores from host-held manifest and verifies post-restore content digest matches."""
+  """Restores from host-held manifest, verifies post-restore content digest, THEN removes backup."""
   import base64 as _b64  # pylint: disable=import-outside-toplevel
   manifest_b64 = _b64.b64encode(
       json.dumps({"target": snap.target, "rels": list(snap.rels)}).encode("utf-8")
@@ -1023,19 +1025,21 @@ async def _restore_workspace_dir(
       "  p=os.path.join(dp,f); rel=os.path.relpath(p,target)\n"
       "  if rel not in keep:\n"
       "   try: os.unlink(p)\n"
-      "   except OSError: pass\n"
+      "   except OSError: sys.exit(3)\n"
       "for rel in keep:\n"
       " sp=os.path.join(fdir,rel); dp=os.path.join(target,rel)\n"
       " if not os.path.isfile(sp): sys.exit(2)\n"
-      " os.makedirs(os.path.dirname(dp),exist_ok=True); shutil.copy2(sp,dp)\n"
-      "shutil.rmtree(src,ignore_errors=True)\""
+      " os.makedirs(os.path.dirname(dp),exist_ok=True); shutil.copy2(sp,dp)\""
   )
   try:
     res = await asyncio.wait_for(session.exec(cmd, 25), timeout=30.0)
     if res.get("exit_code") != 0:
       return False
     post = await _workspace_digest(session, scope_dir=snap.target)
-    return bool(post) and post == snap.pre_digest
+    if bool(post) and post == snap.pre_digest:
+      await _cleanup_snapshot_dir(session, snap)
+      return True
+    return False
   except Exception:  # pylint: disable=broad-exception-caught
     return False
 
@@ -1449,20 +1453,25 @@ async def solve(session: taskbridge.Session) -> str:
         await session.log(f"phase[AUDITOR-{round_idx}]: PASSED")
         break
 
-      # Keep pending_fix_snap if critical/high blockers still remain until either
-      # a subsequent audit passes OR we commit a non-critical-only verified state.
+      # Keep pending_fix_snap whenever ANY defect blocker remains ([CRITICAL-*],
+      # [MISSING-DELIVERABLE], [HIGH], or [CONSISTENCY]) — only release it on
+      # PASS or pure non-blocking [OPTIMIZATION]-only feedback.
       rem_after = session.time_left()
-      has_high_or_crit = bool(
+      has_defect_blocker = bool(
           verdict_obj.critical_tags
-          or re.search(r"(?m)^\s*(?:\d+[.)]|[-*•])\s*\[HIGH\]", verdict)
+          or re.search(
+              r"(?m)^\s*(?:\d+[.)]|[-*•])\s*(?:[*_`]*)\[(?:HIGH|CONSISTENCY|CRITICAL-[A-Z-]+|MISSING-DELIVERABLE)\]",
+              _strip_code_fences(verdict),
+              re.I,
+          )
       )
       if round_idx == MAX_AUDIT_ROUNDS and not verdict_obj.critical_tags:
-        if not has_high_or_crit and pending_fix_snap is not None:
+        if not has_defect_blocker and pending_fix_snap is not None:
           await _cleanup_snapshot_dir(session, pending_fix_snap)
           pending_fix_snap = None
-        elif has_high_or_crit:
+        elif has_defect_blocker:
           await _rollback_pending_fix(
-              f"AUDITOR-{round_idx} reported residual [HIGH] blocker on prior fix"
+              f"AUDITOR-{round_idx} reported residual defect blocker on prior fix"
           )
         await session.log(
             f"phase[AUDITOR-{round_idx}]: residual non-critical items only;"
@@ -1478,7 +1487,7 @@ async def solve(session: taskbridge.Session) -> str:
             f"phase[AUDITOR-{round_idx}]: remaining time ({rem_after:.0f}s)"
             " insufficient for both fix and mandatory re-verification; stopping cleanly"
         )
-        if has_high_or_crit:
+        if has_defect_blocker:
           await _rollback_pending_fix(
               f"insufficient budget to fix residual blockers after AUDITOR-{round_idx}"
           )
@@ -1496,9 +1505,8 @@ async def solve(session: taskbridge.Session) -> str:
         )
         break
       if pending_fix_snap is not None:
-        # Already have an earlier verified baseline; keep that earlier baseline if
-        # prior round still had blockers, otherwise advance baseline to current state.
-        if not has_high_or_crit:
+        # Preserve the earlier baseline while defect blockers remain unresolved.
+        if not has_defect_blocker:
           await _cleanup_snapshot_dir(session, pending_fix_snap)
           pending_fix_snap = new_snap
           pending_prev_summary = summary or session.final_message
