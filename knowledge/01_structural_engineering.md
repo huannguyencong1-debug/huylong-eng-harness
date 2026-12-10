@@ -34,7 +34,7 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
   - **Pitfall:** ASCE 7-10/16/22 wind speeds `V` are strength-level (MRI 300–1700 yr) so LRFD uses `1.0 W` and ASD uses `0.6 W`. Never apply legacy ASCE 7-05 `1.6 W` to strength-level wind pressures.
 - **Seismic ELF (ASCE 7 Ch. 12):**
   - Base shear `V = Cs * W`, vertical distribution `Cvx = (wx * hx^k) / sum(wi * hi^k)` (`k = 1` for `T <= 0.5 s`, `2` for `T >= 2.5 s`, linear between).
-  - Diaphragm design force (ASCE 7-22 Sec. 12.10.1.1): compute the equation branch `F_px = (sum_i=x..n F_i / sum_i=x..n w_i) * W_px`, bounded **for this equation branch** by `0.2 * SDS * Ie * W_px <= F_px <= 0.4 * SDS * Ie * W_px`, AND also check diaphragm forces obtained from structural analysis plus transfer forces across vertical seismic force-resisting discontinuities (including `Omega_0` where applicable). Distinguish total diaphragm weight `W_px`, diaphragm force `F_px`, and line load `q(s)` (`integral(q ds) == F_px`), and verify LRFD vs. ASD scaling.
+  - Diaphragm design force (ASCE 7-22 Sec. 12.10.1.1): compute the equation branch `F_px = (sum_i=x..n F_i / sum_i=x..n w_i) * W_px` (bounded **for this equation branch** by `0.2*SDS*Ie*W_px <= F_px <= 0.4*SDS*Ie*W_px`), ALSO perform the mandatory structural-analysis diaphragm force check, and **add applicable transfer forces** across vertical SFRS discontinuities to the inertial force per Eq. `(12.10-1)`–`(12.10-3)` (even when the `F_px` branch governs; apply `Omega_0` where required). Distinguish `W_px`, `F_px`, and `q(s)` (`integral q ds == F_px`) and verify LRFD vs. ASD scaling.
 
 ---
 
@@ -100,15 +100,16 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
   - Rectangular stress block (verify steel yields via strain compatibility `epsilon_s >= epsilon_ty` before using `As * fy`): `a = As * fy / (0.85 * f'c * b)`, `c = a / beta_1` (`beta_1 = 0.85` for `f'c <= 4000 psi`, minus `0.05` per `1000 psi` above `4000`, min `0.65`).
   - `Mn = As * fy * (d - a / 2)`. Net tensile strain `epsilon_t = 0.003 * (dt - c) / c`. Tension-controlled (`phi = 0.90`) requires `epsilon_t >= epsilon_ty + 0.003` (`0.005` for Grade 60).
   - Minimum beam reinforcement: `As,min = max(3*sqrt(f'c)/fy, 200/fy) * bw * d` (psi). Minimum slab shrinkage/temp: `0.0018 * Ag` (Grade 60).
-- **One-way shear (ACI 318-19 Sec. 22.5.5.1 & Table 22.5.5.1, inch-pound units, `phi = 0.75`):**
-  - Axial term: use **`min(N_u / (6 * A_g), 0.05 * f'c)`** with `N_u` concurrent with the shear load case (`N_u > 0` compression, `N_u < 0` axial tension reduces `Vc`), and ALWAYS clamp total nominal concrete shear to **`0 <= Vc <= 5 * lambda * sqrt(f'c) * bw * d`** (the upper cap can govern even when `N_u = 0`!).
-  - With `Av >= Av,min`: `Vc = [2 * lambda * sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)] * bw * d` (or `8 * lambda * rho_w^(1/3) * sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)`, psi), clamped to `[0, 5*lambda*sqrt(f'c)*bw*d]`.
-  - With `Av < Av,min` (slabs/joists; check ACI edition footing/mat size-effect exemptions): `Vc = [8 * lambda_s * lambda * rho_w^(1/3) * sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)] * bw * d`, where `lambda_s = min(sqrt(2 / (1 + d/10)), 1.0)` (`d` in inches), clamped to `[0, 5*lambda*sqrt(f'c)*bw*d]`.
-  - Stirrup shear: `Vs = Av * fyt * d / s`, capped at `Vs <= 8 * sqrt(f'c) * bw * d`.
-- **Two-way (punching) shear (ACI 318-19 Sec. 22.6, `phi = 0.75`):**
-  - Critical section `b_0` at `d/2` around column/baseplate perimeter (deduct openings near column per Sec. 22.6.4.3 and adjust geometry for edge/corner columns).
-  - `vc = min(4, 2 + 4/beta, alpha_s * d / b_0 + 2) * lambda_s * lambda * sqrt(f'c)` (psi), where `alpha_s = 40` (interior), `30` (edge), `20` (corner), `beta = c_long / c_short`.
-  - Check biaxial unbalanced moment transfer `v_u = Vu / (b_0 * d) + gamma_vx * Mux * c_x / J_cx + gamma_vy * Muy * c_y / J_cy`!
+- **One-way shear (ACI 318-19 §§22.5.3.1–2, 22.5.5.1, Table 22.5.5.1, inch-pound):**
+  - Strength reduction `phi`: standard `0.75`, EXCEPT **seismic shear `phi = 0.60`** per **§21.2.4.1** where nominal shear strength is below the shear corresponding to flexural overstrength (plus §§21.2.4.2–3 diaphragm/foundation caps).
+  - Concrete strength cap: enforce **`sqrt(f'c) <= 100 psi`** (§22.5.3.1; §22.5.3.2 exception applies ONLY to beams/joists with required min transverse reinforcement).
+  - Axial term: **`min(N_u / (6 * A_g), 0.05 * f'c)`** (`N_u` concurrent with shear, compression positive, tension negative), and clamp total **`0 <= Vc <= 5 * lambda * sqrt(f'c) * bw * d`** (can govern even at `N_u = 0`).
+  - With `Av >= Av,min`: `Vc = [2*lambda*sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)] * bw * d` (or `8*lambda*rho_w^(1/3)*sqrt(f'c) + ...`), clamped to `[0, 5*lambda*sqrt(f'c)*bw*d]`.
+  - With `Av < Av,min` (check ACI edition footing/mat exemptions): `Vc = [8*lambda_s*lambda*rho_w^(1/3)*sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)] * bw * d`, `lambda_s = min(sqrt(2/(1+d/10)), 1.0)` (`d` in.), clamped to `[0, 5*lambda*sqrt(f'c)*bw*d]`.
+  - Stirrup shear: `Vs = Av * fyt * d / s <= 8 * sqrt(f'c) * bw * d`.
+- **Two-way (punching) shear (ACI 318-19 §§22.6.3.1, 22.6.5, `phi = 0.75` or seismic `§21.2.4`):**
+  - Enforce **`sqrt(f'c) <= 100 psi`** (§22.6.3.1). Critical perimeter `b_0` at `d/2` (deduct nearby openings §22.6.4.3; adjust edge/corner columns).
+  - `vc = min(4, 2 + 4/beta, alpha_s * d / b_0 + 2) * lambda_s * lambda * sqrt(f'c)` (psi), `alpha_s = 40/30/20` (int/edge/corner), `beta = c_long / c_short`. Check biaxial unbalanced moment transfer `v_u = Vu/(b_0*d) + gamma_vx*Mux*c_x/J_cx + gamma_vy*Muy*c_y/J_cy`.
 - **Concrete anchors (ACI 318 Ch. 17) & second-order stability:** Check brittle concrete breakout, pullout, side-face blowout, and pryout alongside steel strength (with tension-shear interaction), plus P-Delta second-order amplification (`B_1`/`B_2` or Direct Analysis) and service drift/vibration limits.
 - **SI conversion note:** For stress `v_c = C * sqrt(f'c)` in psi -> MPa, `0.006894757 * C * sqrt(f'c_psi) = 0.083035 * C * sqrt(f'c_MPa)` (`2*sqrt(f'c_psi) -> 0.166*sqrt(f'c_MPa)`). Never substitute MPa directly into US psi constants!
 
@@ -116,7 +117,7 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ## 6. SDI Steel Roof Deck Gravity & Diaphragm Capacity
 
-- **Gravity (SDI RD / AISI S100):** Verify bare deck type (e.g., 1.5" Type B wide-rib, Type F, 3" Type N), catalog base-metal thickness (never infer acceptance thickness from nominal gauge alone), span condition (1-, 2-, or 3-span continuous), superimposed uniform load vs. catalog ASD/LRFD capacity, web crippling at bearing length `N`, construction point load (`200 lb`/ft width), live deflection (`L/240` or `L/360`), and roof ponding per governing edition (**AISC 360-16 Appendix 2** simplified check `Cp + 0.9*Cs <= 0.25` only where its geometric/loading conditions apply; **AISC 360-22 Sec. B3.10** strength & stability ponding analysis whenever roof geometry can impound water).
+- **Gravity (SDI RD / AISI S100):** Verify bare deck type (e.g., 1.5" Type B, Type F, 3" Type N), catalog base-metal thickness (never nominal gauge alone), span condition (1/2/3-span), catalog ASD/LRFD capacity, web crippling at bearing `N`, construction point load (`200 lb`/ft), live deflection (`L/240` or `L/360`), and roof ponding per edition: **AISC 360-16 App. 2 §2.1** requires **BOTH** Eq. `A-2-1` (`Cp + 0.9*Cs <= 0.25`) **AND** Eq. `A-2-2` (`I_d >= 25*S^4/10^6` deck stiffness) within flat-roof rectangular equally-spaced bay limits; **AISC 360-22 §B3.10** requires strength & stability ponding analysis whenever roof geometry can impound water.
 - **Diaphragm (SDI DDM04 / AISI S310-20 w/ S1-22):**
   - For fluted panels where AISI S310 Sec. D2 applies, compute stability strength **`Snb = min(Sno, Snl)`** (combining out-of-plane panel buckling `Sno` AND exterior-support local web buckling `Snl`). Apply `phi` (LRFD) or `Omega` (ASD) to **each limit state individually** (`phi_f*Snf` vs `phi_b*Snb`, or `Snf/Omega_f` vs `Snb/Omega_b`) BEFORE taking the minimum!
   - **Resistance / Safety Factors (AISI S310-20/S1-22 Table B1.1-1 — verify governing edition/catalog):**
@@ -129,7 +130,7 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ## 7. Temporary Frames & Shoring Over Occupied Floors
 
-- **Design loads (ASCE/SEI 37-14 Secs. 4.2, 4.4 & Ch. 6):** Gravity dead load of formwork/equipment + construction live load by duty class (`20–75 psf` plus concentrated wheel/jack loads). For horizontal construction loads (ASCE 37-14 Sec. 4.4), evaluate **separately in each governing direction** the adverse effects of (a) material-handling carts/buggies, (b) equipment lateral reactions, (c) personnel lateral load (`50 lb/person`), and (d) `2%` of total vertical load at the level considered, PLUS check construction wind and seismic load combinations per ASCE 37 Sec. 2.3 / Ch. 6 (never collapse mixed force/line-load terms into one `max()`).
+- **Design loads (ASCE/SEI 37-14 §§2.3.1, 4.2, 4.4 & Ch. 6):** Gravity dead load + construction live load (`20–75 psf` + concentrated wheel/jack loads). For lateral construction loads (§4.4), envelope the **most adverse structural effect** in each direction from: (a) material buggies/carts (**`20%`** of total load for 1 buggy, **`10%`** for `>= 2` buggies), (b) equipment lateral reactions (**`max(computed, rated)`**), (c) personnel (`50 lb/person`), and (d) **`2%` of total vertical load distributed proportional to mass**, PLUS construction wind/seismic combinations per §2.3.1 / Ch. 6.
 - **Load path onto existing structure:**
   - Verify existing slab/beam/column reserve capacity (`phi*Mn`, `phi*Vn`, punching shear under shore baseplates/cribbing, beam torsion/web crippling) across every construction/stripping/reshoring stage—modeling concrete age/strength, shore axial stiffness, and preload rather than assuming rigid `EI` sharing alone.
   - Spread concentrated post loads using sill spreader beams aligned over existing beams or columns whenever possible.

@@ -63,12 +63,18 @@ def _is_formula(cell) -> bool:
         isinstance(v, str) and v.startswith("=") and cell.data_type != "s"
     )
 
+def _formula_str(cell) -> str:
+    v = cell.value
+    if isinstance(v, ArrayFormula): return str(getattr(v, "text", v)).strip()
+    if isinstance(v, DataTableFormula): return f"DataTable({getattr(v, 'ref', '')})"
+    return str(v).strip()
+
 def recalc_xlsx_inplace(xlsx_path: str) -> None:
-    """Recalculate via isolated LibreOffice, verify formula & cache integrity, then atomically replace."""
+    """Recalculate via isolated LibreOffice, verify exact formula text & ALL cell caches, then replace."""
     p = Path(xlsx_path).resolve()
     wb_orig = openpyxl.load_workbook(p, data_only=False)
-    orig_coords = {
-        (s, c.coordinate)
+    orig_formulas = {
+        (s, c.coordinate): _formula_str(c)
         for s in wb_orig.sheetnames if hasattr(wb_orig[s], "iter_rows")
         for row in wb_orig[s].iter_rows() for c in row if _is_formula(c)
     }
@@ -88,14 +94,22 @@ def recalc_xlsx_inplace(xlsx_path: str) -> None:
         wb_f = openpyxl.load_workbook(rec, data_only=False)
         wb_v = openpyxl.load_workbook(rec, data_only=True)
         try:
-            for s, coord in orig_coords:
+            for (s, coord), orig_txt in orig_formulas.items():
                 if s not in wb_f.sheetnames or not _is_formula(wb_f[s][coord]):
                     raise RuntimeError(f"Formula lost during LibreOffice recalc: {s}!{coord}")
-                cv = wb_v[s][coord]
-                if cv.data_type == "e" or cv.value is None or (
-                    isinstance(cv.value, str) and (cv.value.strip() in EXCEL_ERRS or cv.value.startswith("Err:"))
-                ):
-                    raise RuntimeError(f"Broken or empty formula cache at {s}!{coord}: {cv.value!r}")
+                if _formula_str(wb_f[s][coord]).upper() != orig_txt.upper():
+                    raise RuntimeError(f"Formula altered at {s}!{coord}: {orig_txt!r} -> {_formula_str(wb_f[s][coord])!r}")
+                if wb_v[s][coord].value is None:
+                    raise RuntimeError(f"Empty formula cache at {s}!{coord}")
+            # Scan ALL cells across ALL sheets for ANY Excel error (including new/non-orig cells).
+            for s in wb_v.sheetnames:
+                if not hasattr(wb_v[s], "iter_rows"): continue
+                for row in wb_v[s].iter_rows():
+                    for cv in row:
+                        if cv.data_type == "e" or (
+                            isinstance(cv.value, str) and (cv.value.strip() in EXCEL_ERRS or cv.value.startswith("Err:"))
+                        ):
+                            raise RuntimeError(f"Excel error at {s}!{cv.coordinate}: {cv.value!r}")
         finally:
             wb_f.close()
             wb_v.close()
@@ -160,12 +174,24 @@ def extract_pdf_summary(pdf_path: str) -> dict:
 
 ```python
 def evaluate_ifc_audit_report(rep: dict) -> tuple[str, list[str]]:
-    """Enforce strict UNVERIFIED vs FAIL vs PASS semantics on inspect_ifc_3d JSON output."""
-    if rep.get("status") != "ok":
-        if rep.get("status") == "incomplete" or rep.get("geometry_status") != "complete" or not rep.get("datum_complete"):
-            return "UNVERIFIED", [f"incomplete IFC verification: status={rep.get('status')}, geom={rep.get('geometry_status')}, val={rep.get('validation_status')}"]
+    """Enforce unconditional completeness + zero-issue semantics on inspect_ifc_3d JSON output."""
+    if not isinstance(rep, dict) or rep.get("status") == "error":
+        return "UNVERIFIED", [f"IFC audit error: {rep.get('error') if isinstance(rep, dict) else 'invalid report'}"]
+    # Check ALL completeness preconditions unconditionally (never gated on status != 'ok'!).
+    if (
+        rep.get("geometry_status") != "complete"
+        or rep.get("datum_complete") is not True
+        or rep.get("headroom_complete") is not True
+        or rep.get("status") == "incomplete"
+        or rep.get("validation_status") not in ("ok", "errors")
+    ):
+        return "UNVERIFIED", [(
+            f"incomplete IFC verification: status={rep.get('status')}, "
+            f"geom={rep.get('geometry_status')}, val={rep.get('validation_status')}, "
+            f"datum={rep.get('datum_complete')}, headroom={rep.get('headroom_complete')}"
+        )]
     issues = []
-    if rep.get("validation_status") not in ("ok",):
+    if rep.get("validation_status") != "ok":
         issues.append(f"validation_status={rep.get('validation_status')}")
     if not rep.get("has_length_unit_declaration"):
         issues.append("missing LENGTHUNIT declaration")
@@ -175,12 +201,15 @@ def evaluate_ifc_audit_report(rep: dict) -> tuple[str, list[str]]:
         "bvh_penetration_on_interfaces_count", "bvh_touching_collision_count",
         "stacked_headroom_violation_count", "clear_height_band_count",
         "upper_boundary_violation_count", "underfloor_plenum_violation_count",
-        "sprinkler_zone_violation_count",
+        "sprinkler_zone_violation_count", "ambiguous_fire_terminals_count",
     ):
-        if rep.get(k) not in (0, None):
-            issues.append(f"{k}={rep.get(k)}")
-        elif rep.get(k) is None:
+        val = rep.get(k)
+        if val is None:
             return "UNVERIFIED", [f"missing metric {k}"]
+        if val != 0:
+            issues.append(f"{k}={val}")
+    if rep.get("status") != "ok" and not issues:
+        issues.append(f"unexpected non-ok status={rep.get('status')}")
     return ("PASS" if not issues else "FAIL"), issues
 ```
 
@@ -193,12 +222,15 @@ import ezdxf
 from collections import Counter
 
 def audit_dxf(dxf_path: str) -> dict:
+    with open(dxf_path, "rb") as fh:
+        hdr = fh.read(32)
+    enc_fmt = "binary" if hdr.startswith(b"AutoCAD Binary DXF") else "ascii"
     doc = ezdxf.readfile(dxf_path)
     msp = doc.modelspace()
     by_type = Counter(e.dxftype() for e in msp)
     by_layer = Counter(e.dxf.layer for e in msp)
     inserts = [(e.dxf.name, round(e.dxf.xscale, 4), round(e.dxf.yscale, 4)) for e in msp if e.dxftype() == "INSERT"]
-    return {"dxf_version": doc.dxfversion, "insunits": doc.header.get("$INSUNITS"),
+    return {"encoding_format": enc_fmt, "dxf_version": doc.dxfversion, "insunits": doc.header.get("$INSUNITS"),
             "layouts": [l.name for l in doc.layouts], "entity_counts": dict(by_type),
             "layer_counts": dict(by_layer), "block_inserts_sample": inserts[:20]}
 ```
@@ -210,63 +242,76 @@ def audit_dxf(dxf_path: str) -> dict:
 Never rely on `assert` alone (Python `-O` strips `assert`), NEVER hardcode fixed `FOS` thresholds (always pass source-governed `fos_min_by_mode` per failure mode & load combo; mark `UNVERIFIED` if basis is absent!), and ALWAYS validate `math.isfinite()` and domain bounds on **EVERY numeric field of candidate `x`** before computing (so an unread `NaN` variable cannot slip into `G = 1`!):
 
 ```python
-import math
+import json, math
+from decimal import Decimal
+from pathlib import Path
 from scipy.optimize import minimize, differential_evolution
 
+def _walk_finite(obj, path: str, errs: list[str]) -> None:
+    if isinstance(obj, bool): return
+    if isinstance(obj, Decimal):
+        if not obj.is_finite(): errs.append(f"non-finite Decimal at {path}={obj!r}")
+    elif isinstance(obj, (int, float)):
+        if not math.isfinite(float(obj)): errs.append(f"non-finite number at {path}={obj!r}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items(): _walk_finite(v, f"{path}.{k}", errs)
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj): _walk_finite(v, f"{path}[{i}]", errs)
+
 def validate_candidate_vars(cand: dict, bounds: dict[str, tuple[float, float]]) -> list[str]:
-    """Validate finiteness and domain bounds for EVERY numeric decision variable."""
-    errs = []
-    for name, val in cand.items():
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            if not math.isfinite(float(val)):
-                errs.append(f"non-finite candidate var {name}={val!r}")
+    """Recursively validate finiteness (incl. Decimal/nested) and domain bounds on EVERY variable."""
+    errs: list[str] = []
+    _walk_finite(cand, "cand", errs)
     for name, (lo, hi) in bounds.items():
         v = cand.get(name)
-        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
-            errs.append(f"missing/non-finite required var {name}={v!r}")
-        elif not (lo <= float(v) <= hi):
-            errs.append(f"{name}={v} outside [{lo}, {hi}]")
+        if isinstance(v, bool) or not isinstance(v, (int, float, Decimal)):
+            errs.append(f"missing/invalid required var {name}={v!r}")
+        elif not math.isfinite(float(v)) or not (lo <= float(v) <= hi):
+            errs.append(f"{name}={v} outside finite [{lo}, {hi}]")
     return errs
 
 def hard_safety_violations(
     cand: dict,
     *,
     fos_min_by_mode: dict[str, float],
+    required_modes: set[str],
     bounds: dict[str, tuple[float, float]],
     dcr_max: float = 1.0,
 ) -> list[str]:
-    """Return violated hard constraints (empty == finite & compliant, G = 1).
-    `fos_min_by_mode` MUST come from governing spec/code (e.g., {'bearing_static': ..., 'sliding': ...}).
-    """
+    """Return violated hard constraints (empty == finite & compliant, G = 1)."""
     errs = validate_candidate_vars(cand, bounds)
-    if errs:
-        return errs
-    if not fos_min_by_mode:
-        return ["UNVERIFIED: missing source-governed FOS criteria by failure mode"]
-    for mode, fos_req in fos_min_by_mode.items():
+    if errs: return errs
+    missing_modes = sorted(required_modes - set(fos_min_by_mode.keys()))
+    if not required_modes or missing_modes:
+        return [f"UNVERIFIED: missing source-governed FOS criteria for {missing_modes or 'all modes'}"]
+    for mode in sorted(required_modes):
+        fos_req = fos_min_by_mode[mode]
+        if isinstance(fos_req, bool) or not isinstance(fos_req, (int, float, Decimal)) or not math.isfinite(float(fos_req)) or float(fos_req) <= 0:
+            return [f"UNVERIFIED: invalid FOS threshold for {mode}: {fos_req!r}"]
         fos = compute_fos(cand, mode)
-        if not math.isfinite(fos) or fos < fos_req:
+        if not math.isfinite(float(fos)) or float(fos) < float(fos_req):
             errs.append(f"{mode}: FOS={fos!r} < {fos_req} or non-finite")
     dcr = compute_max_dcr(cand)
-    if not math.isfinite(dcr) or dcr > dcr_max:
+    if not math.isfinite(float(dcr)) or float(dcr) > dcr_max:
         errs.append(f"DCR={dcr!r} > {dcr_max} or non-finite")
     return errs
 
-def optimize_catalog_safely(candidates, objective_fn, *, fos_min_by_mode, bounds):
+def optimize_and_verify_serialized(candidates, objective_fn, out_json: Path, *, fos_min_by_mode, required_modes, bounds):
     feasible = []
     for cand in candidates:
-        if not hard_safety_violations(cand, fos_min_by_mode=fos_min_by_mode, bounds=bounds):
+        if not hard_safety_violations(cand, fos_min_by_mode=fos_min_by_mode, required_modes=required_modes, bounds=bounds):
             obj = objective_fn(cand)
-            if isinstance(obj, (int, float)) and not isinstance(obj, bool) and math.isfinite(float(obj)):
+            if isinstance(obj, (int, float, Decimal)) and not isinstance(obj, bool) and math.isfinite(float(obj)):
                 feasible.append((float(obj), cand))
     if not feasible:
         raise ValueError("No feasible finite candidate satisfied all hard safety constraints!")
     best_obj, best_cand = min(feasible, key=lambda t: t[0])
-    # After serializing/rounding best_cand to disk, RE-READ serialized values and re-run ALL gates!
-    final_errs = hard_safety_violations(best_cand, fos_min_by_mode=fos_min_by_mode, bounds=bounds)
+    out_json.write_text(json.dumps(best_cand, allow_nan=False), encoding="utf-8")
+    reloaded = json.loads(out_json.read_text(encoding="utf-8"))
+    final_errs = hard_safety_violations(reloaded, fos_min_by_mode=fos_min_by_mode, required_modes=required_modes, bounds=bounds)
     if final_errs:
-        raise ValueError(f"SAFETY GATE FAILED: {final_errs}")
-    return best_cand, best_obj
+        raise ValueError(f"POST-SERIALIZATION SAFETY GATE FAILED: {final_errs}")
+    return reloaded, best_obj
 ```
 - **Discrete optimization tip:** Exhaustive evaluation over a finite feasible catalog guarantees the optimum within that set; for branch-and-bound, verify valid lower bounds and optimality gap explicitly.
 - **Continuous optimization tip:** Use `scipy.optimize.minimize` (SLSQP/COBYLA) from multiple feasible starting points or `scipy.optimize.differential_evolution(...)` (standalone function, NOT a `minimize` method!), check `res.success` AND `all(math.isfinite(v) for v in res.x)` AND `math.isfinite(res.fun)`, round to constructible increments, serialize deliverables, and **re-read the serialized values from disk** to re-run ALL applicable gates (marking `G = 1` only after that post-serialization pass!).

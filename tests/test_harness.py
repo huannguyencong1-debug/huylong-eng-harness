@@ -236,6 +236,18 @@ class _FakeSession:
 
   async def exec(self, command: str, timeout_sec: int = 120) -> dict:
     self.exec_calls.append((command, timeout_sec))
+    if "'rels':rels,'digest':" in command:
+      return {
+          "exit_code": 0,
+          "output": json.dumps({
+              "target": self.workdir,
+              "rels": [],
+              "digest": "a" * 64,
+          }),
+          "timed_out": False,
+      }
+    if "print(h.hexdigest())" in command:
+      return {"exit_code": 0, "output": "a" * 64, "timed_out": False}
     return {"exit_code": 0, "output": "ok", "timed_out": False}
 
   async def read_file(self, path: str) -> bytes:
@@ -2000,8 +2012,9 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
     for attr in ("_XLSX_LIVE_SCRIPT", "_IFC_3D_SCRIPT", "_CORPUS_SCAN_SCRIPT"):
       src = getattr(audit_tools, attr)
       _ast.parse(src, filename=attr)
+      compile(src, attr, "exec")
 
-    # Also AST-verify engine.Agent._render_in_container embedded Python payload
+    # Also AST- and compile()-verify engine.Agent._render_in_container embedded Python payload
     eng_tree = _ast.parse((HARNESS_DIR / "engine.py").read_text(encoding="utf-8"))
     payloads = []
     for node in _ast.walk(eng_tree):
@@ -2016,6 +2029,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
             payloads.append(sub.value.value)
     self.assertEqual(len(payloads), 1)
     _ast.parse(payloads[0], filename="_render_in_container.payload")
+    compile(payloads[0], "_render_in_container.payload", "exec")
 
     with tempfile.TemporaryDirectory() as tmp:
       tp = pathlib.Path(tmp)
@@ -2119,7 +2133,9 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
     self.assertEqual(len(v_crit.critical_tags), 1)
 
   def test_v31_read_only_allows_open_document_and_blocks_generator_script(self) -> None:
-    self.assertTrue(serve._is_tool_permitted("docs__open_document", read_only=True))
+    self.assertTrue(serve._is_tool_permitted("docs__read_document", read_only=True))
+    self.assertFalse(serve._is_tool_permitted("docs__open_document", read_only=True))
+    self.assertFalse(serve._is_tool_permitted("docs__export_data", read_only=True))
     self.assertFalse(serve._is_tool_permitted("docs__neutral_tool", read_only=True))
     self.assertFalse(serve._is_tool_permitted("docs__write_doc", read_only=True))
     session = _FakeSession(time_left_sec=3600.0)
@@ -2364,6 +2380,61 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
       parsed_out = json.loads(raw_out)
       self.assertEqual(parsed_out["status"], "issues_found")
       self.assertTrue(parsed_out.get("output_truncated_to_summary"))
+
+  def test_v33_nonfinite_emit_anchored_pass_filtered_catalog_and_fail_closed(self) -> None:
+    # 1. emit() sanitizes NaN/Inf cleanly without crashing
+    ns_emit: dict = {}
+    exec(audit_tools._COMMON_PAYLOAD_HELPERS, ns_emit)
+    buf = io.StringIO()
+    with mock.patch.object(sys, "stdout", buf):
+      ns_emit["emit"]({"status": "issues_found", "bad_f": float("nan"), "inf_f": float("inf")})
+    out_nf = json.loads(buf.getvalue())
+    self.assertTrue(out_nf.get("non_finite_values_sanitized"))
+    self.assertEqual(out_nf["bad_f"], "nan")
+
+    # 2. PASS must be on final non-empty line, never buried mid-report
+    self.assertFalse(serve._is_pass_verdict("VERDICT: PASS\nHowever, check X still failed."))
+    self.assertTrue(serve._is_pass_verdict("Audit summary ok.\n\nVERDICT: PASS"))
+
+    # 3. Read-only MCP catalog strips mutating MCP tools from prompt note
+    class _Srv:
+      def __init__(self, name):
+        self.name = name
+
+    shared_mcp = {
+        "cad__get_layers": (_Srv("cad"), {"name": "get_layers"}),
+        "cad__write_layer": (_Srv("cad"), {"name": "write_layer"}),
+    }
+    ro_note = serve._filter_mcp_note_for_read_only(shared_mcp, "catalog: cad__get_layers, cad__write_layer")
+    self.assertIn("cad__get_layers", ro_note)
+    self.assertNotIn("cad__write_layer", ro_note)
+
+    # 4. CSI Mode 3 distinguishes empty SUBMITTALS parse from verified check
+    csi_empty_sub = audit_tools.audit_csi_spec_paragraphs(
+        ["1.1 REFERENCES", "UL 67", "1.2 SUBMITTALS", "Submit product data.", "2.1 PRODUCTS", "Per UL 67."],
+        expected_submittal_codes={"G, AE"},
+    )
+    self.assertEqual(csi_empty_sub["submittal_check_status"], "no_submittal_items_parsed")
+
+    # 5. Fail-closed Auditor integrity: if snapshot fails, PASS is rejected as INCONCLUSIVE
+    session = _FakeSession(time_left_sec=21600.0)
+
+    async def _fail_snap_exec(cmd: str, timeout_sec: int = 120):
+      return {"exit_code": 1, "output": "snap fail", "timed_out": False}
+
+    session.exec = _fail_snap_exec  # type: ignore[method-assign]
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      if self_agent.role_name == "RECON":
+        return _make_reply(text="Brief")
+      if self_agent.role_name == "ENGINEER":
+        return _make_reply(text="Delivered")
+      return _make_reply(text="VERDICT: PASS")
+
+    with mock.patch.object(serve.PhaseAgent, "complete", _fake_complete):
+      asyncio.run(serve.solve(session))
+    self.assertTrue(any("status=INCONCLUSIVE" in lg for lg in session.logs))
+    self.assertFalse(any("AUDITOR-1]: PASSED" in lg for lg in session.logs))
 
 
 if __name__ == "__main__":

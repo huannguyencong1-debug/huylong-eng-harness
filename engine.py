@@ -1493,8 +1493,13 @@ class Agent:
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
+    return self.finalize_mcp_registration()
+
+  def finalize_mcp_registration(self) -> str:
+    """Registers currently connected `self.mcp` tools into `self.tools` and returns prompt note."""
     if not self.mcp:
       return ""
+    existing = {t["function"]["name"] for t in self.tools}
     functions = [
         {
             "type": "function",
@@ -1512,6 +1517,7 @@ class Agent:
             },
         }
         for name, (_, t) in self.mcp.items()
+        if name not in existing
     ]
     if (
         len(json.dumps(functions)) <= DIRECT_MCP_CHARS
@@ -1519,7 +1525,9 @@ class Agent:
     ):
       self.tools += functions
       return MCP_DIRECT
-    self.tools += MCP_TOOLS
+    for mt in MCP_TOOLS:
+      if mt["function"]["name"] not in existing:
+        self.tools.append(mt)
     servers: dict[str, list[str]] = {}
     for name, (server, _) in self.mcp.items():
       servers.setdefault(server.name, []).append(name)
@@ -1614,7 +1622,7 @@ class Agent:
     while True:
       # Respect shared Retry-After floor across retries and phases (C1 #7).
       not_before_wait = self.caps.retry_not_before - time.monotonic()
-      if not_before_wait > 0.1:
+      if not_before_wait > 0.0:
         left_pre = self.session.time_left()
         if left_pre is not None and left_pre - not_before_wait < reserve + 10:
           raise OutOfTime(
@@ -1653,10 +1661,12 @@ class Agent:
       except (openai.APIError, StreamCut) + _TRANSPORT_ERRORS as exc:
         failure = exc
       else:
-        # Telemetry is isolated and bounded so reporting glitches/hangs never
-        # replay an already-completed inference turn (H1, #6).
+        # Telemetry is isolated and bounded by remaining deadline so reporting
+        # glitches/hangs never replay an already-completed inference turn (H1, #6).
         try:
-          await asyncio.wait_for(self.record(reply), timeout=15.0)
+          left_rec = self.session.time_left()
+          rec_to = 15.0 if left_rec is None else max(1.0, min(15.0, left_rec - reserve))
+          await asyncio.wait_for(self.record(reply), timeout=rec_to)
         except (taskbridge.Cancelled, asyncio.CancelledError):
           raise
         except Exception as rec_exc:  # pylint: disable=broad-exception-caught
@@ -1698,10 +1708,41 @@ class Agent:
       )
       await asyncio.sleep(wait)
 
+  def _recompress_last_unread_image(self) -> bool:
+    """Downscales/JPEG-compresses the last remaining unread image before dropping it."""
+    if _PILImage is None:
+      return False
+    pos = self._active_image_positions(include_unread=True)
+    if len(pos) != 1:
+      return False
+    mi, pi = pos[0][0], pos[0][1]
+    part = self.messages[mi]["content"][pi]
+    url = (part.get("image_url") or {}).get("url") or ""
+    if not url.startswith("data:image/") or ";base64," not in url:
+      return False
+    try:
+      raw_b = base64.b64decode(url.split(";base64,", 1)[1], validate=True)
+      with _PILImage.open(io.BytesIO(raw_b)) as im:
+        rgb = im.convert("RGB")
+        if max(rgb.size) > 768:
+          rgb.thumbnail((768, 768), _PILImage.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=65, optimize=True)
+        new_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+      if len(new_url) < len(url) * 0.85:
+        part["image_url"]["url"] = new_url
+        return True
+    except Exception:  # pylint: disable=broad-exception-caught
+      return False
+    return False
+
   async def remedy(self, error: str, *, status_code: int = 400) -> bool:
     """Adjusts request parameters for the next call after a bad request."""
     if status_code == 413 or PAYLOAD_TOO_LARGE.search(error):
       if self.evict_images(include_unread=False) > 0:
+        return True
+      # Try shrinking/compressing the final remaining unread image before dropping it.
+      if self._recompress_last_unread_image():
         return True
       # Evict one oldest unread image at a time rather than wiping all fresh evidence (H3).
       if self.evict_one_unread_image():
@@ -2878,10 +2919,12 @@ except Exception as exc:
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts or evicted_imgs)
 
-    # Strip images in the temporary summary prefix, enforce byte cap, and keep role alternation
+    # Strip images in the temporary summary prefix, enforce byte cap, and NEVER
+    # drop unsummarized turns between an early cap break and `cut`!
     prefix = []
     prefix_chars = 0
-    for m in self.messages[:cut]:
+    summarized_end = 0
+    for idx_m, m in enumerate(self.messages[:cut]):
       item = (
           {**m, "content": _content_as_text(m["content"])}
           if isinstance(m.get("content"), list)
@@ -2890,12 +2933,27 @@ except Exception as exc:
       c = item.get("content")
       if isinstance(c, str) and len(c) > 20_000 and prefix_chars > MAX_COMPACT_SUMMARY_CHARS // 2:
         item["content"] = clip(c, 4000)
-      prefix_chars += len(str(item.get("content") or ""))
-      if prefix_chars > MAX_COMPACT_SUMMARY_CHARS and len(prefix) > 4:
+      add_chars = len(str(item.get("content") or ""))
+      if prefix_chars + add_chars > MAX_COMPACT_SUMMARY_CHARS and len(prefix) > 4:
         break
+      prefix_chars += add_chars
       prefix.append(item)
+      summarized_end = idx_m + 1
+    actual_cut = summarized_end
+    while actual_cut > 3 and self.messages[actual_cut]["role"] in ("tool", "user"):
+      actual_cut -= 1
+    if actual_cut < 6:
+      return bool(cuts or evicted_imgs)
+    prefix = prefix[:actual_cut]
     if prefix and prefix[-1].get("role") == "user":
       prefix.append({"role": "assistant", "content": "(acknowledged)"})
+    # Respect shared Retry-After floor before sending compaction summary request.
+    nb_wait = self.caps.retry_not_before - time.monotonic()
+    if nb_wait > 0.0:
+      left_c = self.session.time_left()
+      if left_c is not None and left_c - nb_wait < self.finish_margin + 15:
+        return bool(cuts or evicted_imgs)
+      await asyncio.sleep(nb_wait)
     before_tokens = self.estimate_prompt_tokens()
     try:
       notes = await self.stream(
@@ -2910,19 +2968,26 @@ except Exception as exc:
         StreamCut,
         asyncio.TimeoutError,
     ) as exc:
+      ra_c = _parse_retry_after(exc)
+      if ra_c is not None and math.isfinite(ra_c) and ra_c > 0:
+        self.caps.retry_not_before = max(
+            self.caps.retry_not_before, time.monotonic() + ra_c + 0.5
+        )
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return bool(cuts or evicted_imgs)
     try:
-      await self.report(notes)
+      left_r = self.session.time_left()
+      rep_to = 15.0 if left_r is None else max(1.0, min(15.0, left_r - self.finish_margin))
+      await asyncio.wait_for(self.report(notes), timeout=rep_to)
     except (taskbridge.Cancelled, asyncio.CancelledError):
       raise
     except Exception:  # pylint: disable=broad-exception-caught
       pass
-    if notes.finish is None:
+    if notes.finish in (None, "content_filter"):
       await self.session.log(
-          "context: the notes were cut short, so the turns are kept"
+          f"context: notes unusable (finish={notes.finish!r}), keeping original turns"
       )
       return bool(cuts or evicted_imgs)
     text = visible(notes.text)
@@ -2947,7 +3012,7 @@ except Exception as exc:
             + text
         ),
     })
-    candidate_messages = self.messages[:2] + bridge + self.messages[cut:]
+    candidate_messages = self.messages[:2] + bridge + self.messages[actual_cut:]
     cand_tokens = sum(_estimate_message_tokens(m) for m in candidate_messages) + (
         len(json.dumps(self.tools, ensure_ascii=False)) // 4 if self.tools else 0
     )
@@ -2957,7 +3022,9 @@ except Exception as exc:
       )
       return bool(cuts or evicted_imgs)
     self.messages = candidate_messages
-    await self.session.log(f"context: replaced {cut - 2} messages with notes")
+    # Prune _sent_msg_ids to live messages so Python object ID reuse can never misclassify unread turns.
+    self._sent_msg_ids &= {id(m) for m in self.messages}
+    await self.session.log(f"context: replaced {actual_cut - 2} messages with notes")
     self.prompt_tokens = cand_tokens
     return True
 

@@ -79,7 +79,7 @@ Evaluate ONLY the probes whose underlying claims apply to the task (mark irrelev
 
 Output format (STRICT):
 - First provide a complete **Audit Evidence Summary** (listing every applicable tool/probe executed, exact final target file on disk, and `PASS` / `FAIL` / `N/A (reason)` / `UNVERIFIED` status; no artificial line cap).
-- If EVERY applicable required gate is `PASS` with zero `FAIL`/`UNVERIFIED` required gates, zero blockers, and no verified unexploited safe optimization gain, end with the final line:
+- If EVERY applicable required deliverable/memo gate is `PASS` with zero `FAIL`/`UNVERIFIED` required gates, zero deliverable defects (noting that verified **project blockers** properly documented and held `OPEN` inside a Mode B `HOLD` memo are NOT memo defects), and no verified unexploited safe optimization gain, end with the final line:
   `VERDICT: PASS`
 - Otherwise (including ANY `FAIL` or `UNVERIFIED` required gate), end with `VERDICT: FIX` followed by a numbered list of concrete **FIX ITEMS** starting with exact severity tags (`[CRITICAL-SAFETY]`, `[CRITICAL-FORENSIC]`, `[MISSING-DELIVERABLE]`, `[HIGH]`, `[CONSISTENCY]`, `[OPTIMIZATION]`), giving exact file paths, failing/unverified evidence, and exact required fixes."""
 

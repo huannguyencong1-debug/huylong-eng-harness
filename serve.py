@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from typing import Any
@@ -213,7 +214,6 @@ _READ_ONLY_MCP_VERBS = (
     "describe",
     "inspect",
     "view",
-    "open",
     "show",
     "query",
     "count",
@@ -223,7 +223,6 @@ _READ_ONLY_MCP_VERBS = (
     "schema",
     "fetch",
     "lookup",
-    "export",
     "extract",
     "parse",
     "preview",
@@ -248,19 +247,48 @@ def _strip_code_fences(text: str) -> str:
 
 
 def _is_pass_verdict(text: str) -> bool:
-  """Returns True iff `text` is a valid PASS verdict outside fenced code blocks."""
+  """Returns True iff `text` ends with a valid PASS verdict outside fenced code blocks."""
   if not isinstance(text, str) or not text.strip():
     return False
-  cleaned = _strip_code_fences(text)
+  cleaned = _strip_code_fences(text).strip()
+  if not cleaned:
+    return False
   if PASS_RE.fullmatch(cleaned):
     return True
+  non_empty = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+  if not non_empty:
+    return False
+  last_ln = non_empty[-1]
   if (
-      STRUCTURED_PASS_LINE_RE.search(cleaned)
+      STRUCTURED_PASS_LINE_RE.fullmatch(last_ln)
       and not ANY_FIX_ITEM_RE.search(cleaned)
       and not STRUCTURED_FIX_LINE_RE.search(cleaned)
   ):
     return True
   return False
+
+
+def _filter_mcp_note_for_read_only(
+    shared_mcp: dict[str, tuple[Any, dict[str, Any]]], mcp_note: str
+) -> str:
+  """Builds a read-only MCP prompt note advertising ONLY permitted read-only MCP tools."""
+  if not shared_mcp or not mcp_note:
+    return ""
+  allowed = [
+      (name, server)
+      for name, (server, _) in shared_mcp.items()
+      if _is_tool_permitted(name, read_only=True)
+  ]
+  if not allowed:
+    return ""
+  if mcp_note == engine.MCP_DIRECT:
+    return engine.MCP_DIRECT
+  servers: dict[str, list[str]] = {}
+  for name, server in allowed:
+    servers.setdefault(server.name, []).append(name)
+  return engine.MCP_CATALOG.format(
+      catalog="\n".join(f"{s}: {', '.join(names)}" for s, names in servers.items())
+  )
 
 
 def _parse_audit_verdict(
@@ -858,13 +886,64 @@ def _cooldown_sec(
   return base
 
 
-async def _snapshot_workspace_dir(
-    session: taskbridge.Session, snap_dir: str
-) -> bool:
-  """Takes an isolated pre-edit snapshot (full workdir <=120MB, else output/) with manifest."""
-  wd = session.workdir or "/app"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass
+class _WorkspaceSnapshot:
+  """Host-held snapshot manifest (never trusts container-side manifest files)."""
+
+  snap_dir: str
+  target: str
+  rels: tuple[str, ...]
+  pre_digest: str
+
+
+async def _workspace_digest(
+    session: taskbridge.Session, scope_dir: str | None = None
+) -> str:
+  """Content SHA-256 digest of all regular files in `scope_dir` (not just mtime/size)."""
+  wd = scope_dir or session.workdir or "/app"
   cmd = (
-      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import json,os,shutil,sys;"
+      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import hashlib,os,stat;"
+      f"wd={wd!r};h=hashlib.sha256();excl={{'.git','__pycache__','artifacts'}}\n"
+      "for dp,dns,fns in os.walk(wd):\n"
+      " dns[:]=sorted(d for d in dns if d not in excl)\n"
+      " for f in sorted(fns):\n"
+      "  p=os.path.join(dp,f)\n"
+      "  if os.path.islink(p): continue\n"
+      "  try:\n"
+      "   st=os.stat(p)\n"
+      "   if not stat.S_ISREG(st.st_mode): continue\n"
+      "   fh_h=hashlib.sha256()\n"
+      "   with open(p,'rb') as fh:\n"
+      "    while True:\n"
+      "     b=fh.read(65536)\n"
+      "     if not b: break\n"
+      "     fh_h.update(b)\n"
+      "   h.update(f'{os.path.relpath(p,wd)}:{st.st_size}:{fh_h.hexdigest()}\\n'.encode())\n"
+      "  except OSError: pass\n"
+      "print(h.hexdigest())\""
+  )
+  try:
+    res = await asyncio.wait_for(session.exec(cmd, 20), timeout=25.0)
+    if res.get("exit_code") != 0:
+      return ""
+    lines = [ln.strip() for ln in (res.get("output") or "").splitlines() if ln.strip()]
+    cand = lines[-1] if lines else ""
+    return cand if _HEX64_RE.fullmatch(cand) else ""
+  except Exception:  # pylint: disable=broad-exception-caught
+    return ""
+
+
+async def _snapshot_workspace_dir(
+    session: taskbridge.Session, tag: str
+) -> _WorkspaceSnapshot | None:
+  """Takes a randomized 0700 snapshot and returns host-held manifest + content digest."""
+  wd = session.workdir or "/app"
+  snap_dir = f"/tmp/.hl_snap_{tag}_{secrets.token_hex(8)}"
+  cmd = (
+      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import hashlib,json,os,shutil,stat,sys;"
       f"wd={wd!r};dst={snap_dir!r};"
       "shutil.rmtree(dst,ignore_errors=True);"
       "fdir=os.path.join(dst,'files');os.makedirs(fdir,exist_ok=True);os.chmod(dst,0o700);"
@@ -876,38 +955,65 @@ async def _snapshot_workspace_dir(
       "  for f in sorted(fns):\n"
       "   p=os.path.join(dp,f)\n"
       "   if os.path.islink(p): continue\n"
-      "   try: sz=os.path.getsize(p)\n"
+      "   try:\n"
+      "    st=os.stat(p)\n"
+      "    if not stat.S_ISREG(st.st_mode): continue\n"
       "   except OSError: continue\n"
-      "   tot+=sz\n"
+      "   tot+=st.st_size\n"
       "   if tot>cap: return None\n"
-      "   items.append((p,os.path.relpath(p,base)))\n"
+      "   items.append((p,os.path.relpath(p,base),st.st_size))\n"
       " return items\n"
       "target=wd; items=collect(wd,120_000_000)\n"
       "if items is None:\n"
       " outd=os.path.join(wd,'output')\n"
       " if os.path.isdir(outd): target=outd; items=collect(outd,120_000_000)\n"
       "if items is None: sys.exit(2)\n"
-      "rels=[]\n"
-      "for p,rel in items:\n"
-      " tp=os.path.join(fdir,rel); os.makedirs(os.path.dirname(tp),exist_ok=True); shutil.copy2(p,tp); rels.append(rel)\n"
-      "open(os.path.join(dst,'manifest.json'),'w').write(json.dumps({'target':target,'rels':rels}))\""
+      "h=hashlib.sha256(); rels=[]\n"
+      "for p,rel,sz in items:\n"
+      " tp=os.path.join(fdir,rel); os.makedirs(os.path.dirname(tp),exist_ok=True)\n"
+      " fh_h=hashlib.sha256()\n"
+      " with open(p,'rb') as s_fh, open(tp,'wb') as d_fh:\n"
+      "  while True:\n"
+      "   b=s_fh.read(65536)\n"
+      "   if not b: break\n"
+      "   d_fh.write(b); fh_h.update(b)\n"
+      " h.update(f'{rel}:{sz}:{fh_h.hexdigest()}\\n'.encode()); rels.append(rel)\n"
+      "print(json.dumps({'target':target,'rels':rels,'digest':h.hexdigest()}))\""
   )
   try:
     res = await asyncio.wait_for(session.exec(cmd, 25), timeout=30.0)
-    return res.get("exit_code") == 0
+    if res.get("exit_code") != 0:
+      return None
+    lines = [ln.strip() for ln in (res.get("output") or "").splitlines() if ln.strip()]
+    if not lines:
+      return None
+    data = json.loads(lines[-1])
+    target = str(data["target"])
+    rels = tuple(str(r) for r in data["rels"])
+    digest = str(data["digest"])
+    if not target or not _HEX64_RE.fullmatch(digest):
+      return None
+    return _WorkspaceSnapshot(
+        snap_dir=snap_dir, target=target, rels=rels, pre_digest=digest
+    )
   except Exception:  # pylint: disable=broad-exception-caught
-    return False
+    return None
 
 
 async def _restore_workspace_dir(
-    session: taskbridge.Session, snap_dir: str
+    session: taskbridge.Session, snap: _WorkspaceSnapshot
 ) -> bool:
-  """Restores exact snapshot state (deleting stray new files created after snapshot)."""
+  """Restores from host-held manifest and verifies post-restore content digest matches."""
+  import base64 as _b64  # pylint: disable=import-outside-toplevel
+  manifest_b64 = _b64.b64encode(
+      json.dumps({"target": snap.target, "rels": list(snap.rels)}).encode("utf-8")
+  ).decode("ascii")
   cmd = (
-      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import json,os,shutil,sys;"
-      f"src={snap_dir!r};mp=os.path.join(src,'manifest.json')\n"
-      "if not os.path.isfile(mp): sys.exit(1)\n"
-      "m=json.loads(open(mp).read()); target=m['target']; keep=set(m['rels']); fdir=os.path.join(src,'files')\n"
+      "PYTHONDONTWRITEBYTECODE=1 python3 -c \""
+      f"import base64,json,os,shutil,sys;src={snap.snap_dir!r};"
+      f"m=json.loads(base64.b64decode({manifest_b64!r}).decode());"
+      "target=m['target']; keep=set(m['rels']); fdir=os.path.join(src,'files')\n"
+      "if not os.path.isdir(fdir): sys.exit(1)\n"
       "excl={'.git','__pycache__','artifacts'}\n"
       "for dp,dns,fns in os.walk(target,topdown=False):\n"
       " dns[:]=[d for d in dns if d not in excl]\n"
@@ -920,44 +1026,29 @@ async def _restore_workspace_dir(
       "   except OSError: pass\n"
       "for rel in keep:\n"
       " sp=os.path.join(fdir,rel); dp=os.path.join(target,rel)\n"
-      " if os.path.isfile(sp): os.makedirs(os.path.dirname(dp),exist_ok=True); shutil.copy2(sp,dp)\n"
+      " if not os.path.isfile(sp): sys.exit(2)\n"
+      " os.makedirs(os.path.dirname(dp),exist_ok=True); shutil.copy2(sp,dp)\n"
       "shutil.rmtree(src,ignore_errors=True)\""
   )
   try:
     res = await asyncio.wait_for(session.exec(cmd, 25), timeout=30.0)
-    return res.get("exit_code") == 0
+    if res.get("exit_code") != 0:
+      return False
+    post = await _workspace_digest(session, scope_dir=snap.target)
+    return bool(post) and post == snap.pre_digest
   except Exception:  # pylint: disable=broad-exception-caught
     return False
 
 
 async def _cleanup_snapshot_dir(
-    session: taskbridge.Session, snap_dir: str
+    session: taskbridge.Session, snap: _WorkspaceSnapshot | None
 ) -> None:
+  if snap is None:
+    return
   try:
-    await asyncio.wait_for(session.exec(f"rm -rf -- {snap_dir}", 5), timeout=10.0)
+    await asyncio.wait_for(session.exec(f"rm -rf -- {snap.snap_dir}", 5), timeout=10.0)
   except Exception:  # pylint: disable=broad-exception-caught
     pass
-
-
-async def _workspace_digest(session: taskbridge.Session) -> str:
-  """Lightweight mtime+size digest of workdir to detect accidental Auditor writes (#1)."""
-  wd = session.workdir or "/app"
-  cmd = (
-      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import hashlib,os;"
-      f"wd={wd!r};h=hashlib.sha256()\n"
-      "for dp,dns,fns in os.walk(wd):\n"
-      " dns[:]=sorted(d for d in dns if d not in ('.git','__pycache__','artifacts'))\n"
-      " for f in sorted(fns):\n"
-      "  p=os.path.join(dp,f)\n"
-      "  try: st=os.stat(p); h.update(f'{os.path.relpath(p,wd)}:{st.st_size}:{st.st_mtime_ns}\\n'.encode())\n"
-      "  except OSError: pass\n"
-      "print(h.hexdigest())\""
-  )
-  try:
-    res = await asyncio.wait_for(session.exec(cmd, 15), timeout=20.0)
-    return (res.get("output") or "").strip().splitlines()[-1] if res.get("exit_code") == 0 else ""
-  except Exception:  # pylint: disable=broad-exception-caught
-    return ""
 
 
 def _step_down_effort(level: str) -> str:
@@ -986,13 +1077,14 @@ async def solve(session: taskbridge.Session) -> str:
   try:
     mcp_note = await asyncio.wait_for(bootstrap.connect_mcp(), timeout=mcp_to)
   except asyncio.TimeoutError:
+    mcp_note = bootstrap.finalize_mcp_registration()
     await session.log(
         f"bootstrap: connect_mcp timed out after {mcp_to:.0f}s; continuing with"
         f" {len(bootstrap.mcp)} connected MCP tool(s)"
     )
-    mcp_note = ""
   shared_mcp = bootstrap.mcp
   shared_tools = bootstrap.tools
+  ro_mcp_note = _filter_mcp_note_for_read_only(shared_mcp, mcp_note)
 
   # Fast single-phase mode for short smoke/MCP/cancel checks using shared stack
   if total_left is not None and total_left <= SHORT_TASK_SEC:
@@ -1024,21 +1116,22 @@ async def solve(session: taskbridge.Session) -> str:
   audit_reserve = max(MIN_PHASE_SEC * 2, total_sec * AUDIT_TIME_SHARE)
   engineer_deadline = now + max(MIN_PHASE_SEC, total_sec - audit_reserve)
 
-  # Phase 1: Read-only Reconnaissance & Specification Brief
+  # Phase 1: Read-only Reconnaissance & Specification Brief (snapshot-protected)
+  recon_snap = await _snapshot_workspace_dir(session, "recon")
   recon = PhaseAgent(
       session,
       role_name="RECON",
       read_only=True,
       shared_mcp=shared_mcp,
       shared_tools=shared_tools,
-      mcp_note=mcp_note,
+      mcp_note=ro_mcp_note,
       deadline_epoch=recon_deadline,
       reasoning_effort=RECON_EFFORT,
       caps=caps,
   )
   try:
     brief = await recon.run_phase(
-        prompts.RECON_SYSTEM.format(workdir=session.workdir, mcp=mcp_note),
+        prompts.RECON_SYSTEM.format(workdir=session.workdir, mcp=ro_mcp_note),
         session.instruction,
         update_final_message=False,
         max_turns=RECON_MAX_TURNS,
@@ -1050,6 +1143,16 @@ async def solve(session: taskbridge.Session) -> str:
     )
     brief = ""
   finally:
+    if recon_snap is not None:
+      post_recon_dig = await _workspace_digest(session, scope_dir=recon_snap.target)
+      if not post_recon_dig or post_recon_dig != recon_snap.pre_digest:
+        r_ok = await _restore_workspace_dir(session, recon_snap)
+        await session.log(
+            f"phase[RECON]: WARNING workspace digest changed during read-only RECON;"
+            f" restored={r_ok}"
+        )
+      else:
+        await _cleanup_snapshot_dir(session, recon_snap)
     # Free RECON history & image payloads from 4 GB container RAM (M8).
     recon.messages.clear()
     recon._pending_images.clear()
@@ -1148,364 +1251,408 @@ async def solve(session: taskbridge.Session) -> str:
   # subsequent verification cannot confirm the edited state, rollback restores
   # the last verified snapshot cleanly (#1, #2).
   auditor: PhaseAgent | None = None
-  pending_fix_snap: str | None = None
+  pending_fix_snap: _WorkspaceSnapshot | None = None
   pending_prev_summary: str = ""
 
   async def _rollback_pending_fix(reason: str) -> None:
     nonlocal pending_fix_snap, summary
-    if pending_fix_snap:
+    if pending_fix_snap is not None:
       restored = await _restore_workspace_dir(session, pending_fix_snap)
       await session.log(
           f"phase[ROLLBACK]: {reason}; snapshot_restored={restored}"
       )
       pending_fix_snap = None
-      if pending_prev_summary:
+      if restored and pending_prev_summary:
         summary = pending_prev_summary
         session.final_message = summary
-
-  for round_idx in range(1, MAX_AUDIT_ROUNDS + 1):
-    rem = session.time_left()
-    if rem is not None and rem < MIN_PHASE_SEC * 2:
-      await session.log(
-          f"phase[AUDITOR]: skipped round {round_idx} (remaining {rem:.0f}s)"
-      )
-      await _rollback_pending_fix(
-          f"round {round_idx} verification skipped due to low remaining budget"
-      )
-      break
-
-    audit_slice = (
-        None if rem is None else time.monotonic() + min(rem * 0.45, 1800.0)
-    )
-    reuse_auditor = (
-        auditor is not None
-        and round_idx > 1
-        and auditor.prompt_tokens <= AUDITOR_REUSE_MAX_TOKENS
-    )
-    fresh_audit_prompt = (
-        f"## Original Task Instruction\n{session.instruction}\n\n"
-        f"## Phase 1 Execution Brief\n{brief}\n\n"
-        f"## Lead Engineer Delivery Summary (Round {round_idx})\n{summary}\n\n"
-        "Independently audit every deliverable directly against raw source"
-        " files on disk now (a polished summary or passing arithmetic is NOT"
-        " sufficient without running applicable deterministic tools and"
-        " adversarial probes). End with `VERDICT: PASS` only if all checked"
-        " deliverables hold, or `VERDICT: FIX` followed by numbered concrete"
-        " FIX ITEMS."
-    )
-    if reuse_auditor and auditor is not None:
-      auditor.role_name = f"AUDITOR-{round_idx}"
-      auditor.deadline_epoch = audit_slice
-      auditor.set_effort(AUDIT_EFFORT)
-      audit_prompt = (
-          f"## Updated Lead Engineer Delivery Summary (Round {round_idx})\n"
-          f"{summary}\n\n"
-          "Re-verify every prior fix item directly on disk (re-running"
-          " inspect_xlsx_live / inspect_ifc_3d / scan_corpus_obligations /"
-          " view_image as applicable) and confirm no regressions were"
-          " introduced. End with `VERDICT: PASS` if all deliverables hold, or"
-          " `VERDICT: FIX` followed by any remaining concrete FIX ITEMS."
-      )
-      audit_sys = ""
-    else:
-      auditor = PhaseAgent(
-          session,
-          role_name=f"AUDITOR-{round_idx}",
-          read_only=True,
-          shared_mcp=shared_mcp,
-          shared_tools=shared_tools,
-          mcp_note=mcp_note,
-          deadline_epoch=audit_slice,
-          reasoning_effort=AUDIT_EFFORT,
-          caps=caps,
-      )
-      audit_prompt = fresh_audit_prompt
-      audit_sys = prompts.AUDITOR_SYSTEM.format(
-          workdir=session.workdir, mcp=mcp_note
-      )
-
-    audit_max_turns = (
-        min(AUDITOR_MAX_TURNS, 30) if round_idx == MAX_AUDIT_ROUNDS else AUDITOR_MAX_TURNS
-    )
-    audit_snap = f"/tmp/_hl_aud_snap_r{round_idx}"
-    have_aud_snap = await _snapshot_workspace_dir(session, audit_snap)
-    pre_audit_digest = await _workspace_digest(session)
-    verdict = ""
-    audit_degraded = False
-    try:
-      verdict = await auditor.run_phase(
-          audit_sys,
-          audit_prompt,
-          continue_existing=reuse_auditor,
-          update_final_message=False,
-          max_turns=audit_max_turns,
-      )
-    except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
-      rem_a = None if audit_slice is None else max(0.0, audit_slice - time.monotonic())
-      wait = _cooldown_sec(rem_a, cap=60.0, caps=caps)
-      if (
-          engine.is_transient_error(exc)
-          and (rem_a is None or rem_a - wait >= MIN_PHASE_SEC)
-      ):
-        await session.log(
-            f"phase[AUDITOR-{round_idx}]: transient error ({type(exc).__name__});"
-            f" cooling down {wait:.0f}s and retrying fresh within phase deadline"
+      elif not restored:
+        summary = (
+            (summary or pending_prev_summary or session.final_message)
+            + f"\n\n[WARNING: rollback failed after {reason}; disk workspace may"
+            " retain unverified edits.]"
         )
-        await asyncio.sleep(wait)
+        session.final_message = summary
+
+  try:
+    for round_idx in range(1, MAX_AUDIT_ROUNDS + 1):
+      rem = session.time_left()
+      if rem is not None and rem < MIN_PHASE_SEC * 2:
+        await session.log(
+            f"phase[AUDITOR]: skipped round {round_idx} (remaining {rem:.0f}s)"
+        )
+        await _rollback_pending_fix(
+            f"round {round_idx} verification skipped due to low remaining budget"
+        )
+        break
+
+      audit_slice = (
+          None if rem is None else time.monotonic() + min(rem * 0.45, 1800.0)
+      )
+      reuse_auditor = (
+          auditor is not None
+          and round_idx > 1
+          and auditor.prompt_tokens <= AUDITOR_REUSE_MAX_TOKENS
+      )
+      fresh_audit_prompt = (
+          f"## Original Task Instruction\n{session.instruction}\n\n"
+          f"## Phase 1 Execution Brief\n{brief}\n\n"
+          f"## Lead Engineer Delivery Summary (Round {round_idx})\n{summary}\n\n"
+          "Independently audit every deliverable directly against raw source"
+          " files on disk now (a polished summary or passing arithmetic is NOT"
+          " sufficient without running applicable deterministic tools and"
+          " adversarial probes). End with `VERDICT: PASS` only if all checked"
+          " deliverables hold, or `VERDICT: FIX` followed by numbered concrete"
+          " FIX ITEMS."
+      )
+      if reuse_auditor and auditor is not None:
+        auditor.role_name = f"AUDITOR-{round_idx}"
+        auditor.deadline_epoch = audit_slice
+        auditor.set_effort(AUDIT_EFFORT)
+        audit_prompt = (
+            f"## Updated Lead Engineer Delivery Summary (Round {round_idx})\n"
+            f"{summary}\n\n"
+            "Re-verify every prior fix item directly on disk (re-running"
+            " inspect_xlsx_live / inspect_ifc_3d / scan_corpus_obligations /"
+            " view_image as applicable) and confirm no regressions were"
+            " introduced. End with `VERDICT: PASS` if all deliverables hold, or"
+            " `VERDICT: FIX` followed by any remaining concrete FIX ITEMS."
+        )
+        audit_sys = ""
+      else:
         auditor = PhaseAgent(
             session,
             role_name=f"AUDITOR-{round_idx}",
             read_only=True,
             shared_mcp=shared_mcp,
             shared_tools=shared_tools,
-            mcp_note=mcp_note,
+            mcp_note=ro_mcp_note,
             deadline_epoch=audit_slice,
-            reasoning_effort=_step_down_effort(AUDIT_EFFORT),
+            reasoning_effort=AUDIT_EFFORT,
             caps=caps,
         )
+        audit_prompt = fresh_audit_prompt
+        audit_sys = prompts.AUDITOR_SYSTEM.format(
+            workdir=session.workdir, mcp=ro_mcp_note
+        )
+
+      audit_max_turns = (
+          min(AUDITOR_MAX_TURNS, 30) if round_idx == MAX_AUDIT_ROUNDS else AUDITOR_MAX_TURNS
+      )
+      aud_snap = await _snapshot_workspace_dir(session, f"aud_r{round_idx}")
+      verdict = ""
+      audit_degraded = False
+      aud_integrity_ok = False
+      try:
         try:
           verdict = await auditor.run_phase(
-              prompts.AUDITOR_SYSTEM.format(
-                  workdir=session.workdir, mcp=mcp_note
-              ),
-              fresh_audit_prompt,
-              continue_existing=False,
+              audit_sys,
+              audit_prompt,
+              continue_existing=reuse_auditor,
               update_final_message=False,
               max_turns=audit_max_turns,
           )
-        except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
-          await session.log(
-              f"phase[AUDITOR-{round_idx}]: degraded after retry"
-              f" ({type(exc2).__name__}); preserving verified deliverables"
-          )
-          audit_degraded = True
-      else:
-        await session.log(
-            f"phase[AUDITOR-{round_idx}]: degraded ({type(exc).__name__});"
-            " preserving verified deliverables"
-        )
-        audit_degraded = True
-    post_audit_digest = await _workspace_digest(session)
-    auditor_mutated = bool(
-        pre_audit_digest and post_audit_digest and pre_audit_digest != post_audit_digest
-    )
-    if auditor_mutated:
-      restored_aud = have_aud_snap and await _restore_workspace_dir(session, audit_snap)
-      await session.log(
-          f"phase[AUDITOR-{round_idx}]: WARNING [AUDITOR-MUTATION-DETECTED]"
-          f" workspace digest changed during read-only audit; restored={restored_aud}"
-      )
-    elif have_aud_snap:
-      await _cleanup_snapshot_dir(session, audit_snap)
-
-    if audit_degraded:
-      await _rollback_pending_fix(
-          f"AUDITOR-{round_idx} degraded before verifying prior fix"
-      )
-      break
-
-    verdict_obj = _parse_audit_verdict(
-        verdict,
-        completed=auditor._last_phase_clean_finish and not auditor_mutated,
-        round_num=round_idx,
-    )
-    await session.log(
-        f"phase[AUDITOR-{round_idx}]: status={verdict_obj.status}"
-        f" completed={verdict_obj.completed} crits={len(verdict_obj.critical_tags)}"
-        f" preview={verdict[:300]}"
-    )
-
-    if verdict_obj.status == "INCONCLUSIVE":
-      await session.log(
-          f"phase[AUDITOR-{round_idx}]: inconclusive/incomplete verdict;"
-          " skipping blind fix to protect verified deliverables"
-      )
-      await _rollback_pending_fix(
-          f"AUDITOR-{round_idx} returned INCONCLUSIVE on prior fix"
-      )
-      break
-
-    # Current disk state has now been independently audited (PASS or concrete FIX).
-    if pending_fix_snap:
-      await _cleanup_snapshot_dir(session, pending_fix_snap)
-      pending_fix_snap = None
-
-    if verdict_obj.status == "PASS":
-      await session.log(f"phase[AUDITOR-{round_idx}]: PASSED")
-      break
-
-    # Final verification round only triggers an emergency fix for explicit
-    # critical blockers AND only if enough budget remains to re-verify (H11).
-    rem_after = session.time_left()
-    if round_idx == MAX_AUDIT_ROUNDS and not verdict_obj.critical_tags:
-      await session.log(
-          f"phase[AUDITOR-{round_idx}]: residual non-critical items only;"
-          " concluding cleanly without unverified final edit"
-      )
-      break
-
-    fix_budget = _compute_fix_budget(
-        rem_after, round_idx, MAX_AUDIT_ROUNDS, MIN_PHASE_SEC
-    )
-    if fix_budget is not None and fix_budget <= 0:
-      await session.log(
-          f"phase[AUDITOR-{round_idx}]: remaining time ({rem_after:.0f}s)"
-          " insufficient for both fix and mandatory re-verification; stopping cleanly"
-      )
-      break
-
-    fix_deadline = (
-        None if fix_budget is None else time.monotonic() + fix_budget
-    )
-    engineer.role_name = f"ENGINEER-FIX-{round_idx}"
-    engineer.deadline_epoch = fix_deadline
-    engineer.set_effort(AUDIT_EFFORT)
-    fix_prompt = (
-        f"An Independent Engineering Auditor inspected your deliverables on"
-        f" disk and found the following gaps (Round {round_idx}):\n\n"
-        f"{verdict}\n\n"
-        "Address every valid issue using code verification and the"
-        " deterministic audit tools (inspect_xlsx_live / inspect_ifc_3d /"
-        " scan_corpus_obligations / view_image), re-check all hard safety and"
-        " forensic constraints, and return an updated concise delivery summary."
-    )
-
-    prev_summary = summary
-    prev_msg_len = len(engineer.messages)
-    fix_succeeded = False
-    snap_dir = f"/tmp/_hl_prefix_snap_r{round_idx}"
-    have_snap = await _snapshot_workspace_dir(session, snap_dir)
-    if have_snap:
-      pending_fix_snap = snap_dir
-      pending_prev_summary = prev_summary or session.final_message
-    try:
-      updated = await engineer.run_phase(
-          "",
-          fix_prompt,
-          continue_existing=True,
-          update_final_message=True,
-          max_turns=FIX_MAX_TURNS,
-      )
-      if updated and updated.strip():
-        summary = updated
-        fix_succeeded = True
-    except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
-      rem_f = None if fix_deadline is None else max(0.0, fix_deadline - time.monotonic())
-      wait = _cooldown_sec(rem_f, cap=90.0, caps=caps)
-      if (
-          engine.is_transient_error(exc)
-          and (rem_f is None or rem_f - wait >= MIN_PHASE_SEC)
-      ):
-        if engineer._last_phase_tool_turns == 0:
-          del engineer.messages[prev_msg_len:]
-        await session.log(
-            f"phase[ENGINEER-FIX-{round_idx}]: transient error"
-            f" ({type(exc).__name__}); cooling down {wait:.0f}s and retrying"
-            " within original fix deadline"
-        )
-        await asyncio.sleep(wait)
-        engineer.set_effort(_step_down_effort(AUDIT_EFFORT))
-        try:
-          updated = await engineer.run_phase(
-              "",
-              fix_prompt
-              if engineer._last_phase_tool_turns == 0
-              else "Continue resolving the remaining Round audit items and"
-              " return an updated delivery summary.",
-              continue_existing=True,
-              update_final_message=True,
-              max_turns=FIX_MAX_TURNS,
-          )
-          if updated and updated.strip():
-            summary = updated
-            fix_succeeded = True
-        except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
-          await session.log(
-              f"phase[ENGINEER-FIX-{round_idx}]: degraded after retry"
-              f" ({type(exc2).__name__}); rolling back partial fix"
-          )
-          await _rollback_pending_fix(
-              f"ENGINEER-FIX-{round_idx} failed after retry"
-          )
-          if not have_snap and engineer._last_phase_mutated:
-            summary = (
-                (prev_summary or session.final_message)
-                + f"\n\n[Note: Round {round_idx} fix phase modified workspace"
-                " files before a transient API interruption; verify final disk"
-                " artifacts.]"
+        except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
+          rem_a = None if audit_slice is None else max(0.0, audit_slice - time.monotonic())
+          wait = _cooldown_sec(rem_a, cap=60.0, caps=caps)
+          if (
+              engine.is_transient_error(exc)
+              and (rem_a is None or rem_a - wait >= MIN_PHASE_SEC)
+          ):
+            await session.log(
+                f"phase[AUDITOR-{round_idx}]: transient error ({type(exc).__name__});"
+                f" cooling down {wait:.0f}s and retrying fresh within phase deadline"
             )
-            session.final_message = summary
-          break
-      else:
-        await session.log(
-            f"phase[ENGINEER-FIX-{round_idx}]: degraded ({type(exc).__name__});"
-            " rolling back partial fix"
-        )
-        await _rollback_pending_fix(f"ENGINEER-FIX-{round_idx} failed")
-        if not have_snap and engineer._last_phase_mutated:
-          summary = (
-              (prev_summary or session.final_message)
-              + f"\n\n[Note: Round {round_idx} fix phase modified workspace"
-              " files before an API error; verify final disk artifacts.]"
+            await asyncio.sleep(wait)
+            auditor = PhaseAgent(
+                session,
+                role_name=f"AUDITOR-{round_idx}",
+                read_only=True,
+                shared_mcp=shared_mcp,
+                shared_tools=shared_tools,
+                mcp_note=ro_mcp_note,
+                deadline_epoch=audit_slice,
+                reasoning_effort=_step_down_effort(AUDIT_EFFORT),
+                caps=caps,
+            )
+            try:
+              verdict = await auditor.run_phase(
+                  prompts.AUDITOR_SYSTEM.format(
+                      workdir=session.workdir, mcp=ro_mcp_note
+                  ),
+                  fresh_audit_prompt,
+                  continue_existing=False,
+                  update_final_message=False,
+                  max_turns=audit_max_turns,
+              )
+            except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
+              await session.log(
+                  f"phase[AUDITOR-{round_idx}]: degraded after retry"
+                  f" ({type(exc2).__name__}); preserving verified deliverables"
+              )
+              audit_degraded = True
+          else:
+            await session.log(
+                f"phase[AUDITOR-{round_idx}]: degraded ({type(exc).__name__});"
+                " preserving verified deliverables"
+            )
+            audit_degraded = True
+      finally:
+        if aud_snap is not None:
+          post_dig = await _workspace_digest(session, scope_dir=aud_snap.target)
+          if post_dig and post_dig == aud_snap.pre_digest:
+            aud_integrity_ok = True
+            await _cleanup_snapshot_dir(session, aud_snap)
+          else:
+            restored_aud = await _restore_workspace_dir(session, aud_snap)
+            await session.log(
+                f"phase[AUDITOR-{round_idx}]: WARNING [AUDITOR-INTEGRITY-FAILED]"
+                f" pre/post content digest mismatch or unreadable; restored={restored_aud}"
+            )
+        else:
+          await session.log(
+              f"phase[AUDITOR-{round_idx}]: WARNING [AUDITOR-SNAPSHOT-FAILED]"
+              " unable to verify read-only workspace integrity; PASS disallowed"
           )
-          session.final_message = summary
+
+      if audit_degraded:
+        await _rollback_pending_fix(
+            f"AUDITOR-{round_idx} degraded before verifying prior fix"
+        )
         break
 
-    if not fix_succeeded:
-      await _rollback_pending_fix(
-          f"ENGINEER-FIX-{round_idx} produced no delivery summary"
+      # Fail closed: PASS requires BOTH clean finish AND verified content-hash integrity!
+      verdict_obj = _parse_audit_verdict(
+          verdict,
+          completed=auditor._last_phase_clean_finish and aud_integrity_ok,
+          round_num=round_idx,
       )
-      break
+      await session.log(
+          f"phase[AUDITOR-{round_idx}]: status={verdict_obj.status}"
+          f" completed={verdict_obj.completed} integrity_ok={aud_integrity_ok}"
+          f" crits={len(verdict_obj.critical_tags)} preview={verdict[:300]}"
+      )
 
-    # Mandatory fast post-fix verification + rollback if unverified/regressed (#2, H11).
-    if round_idx == MAX_AUDIT_ROUNDS and fix_succeeded:
-      rem_recheck = session.time_left()
-      recheck_passed = False
-      if rem_recheck is None or rem_recheck >= MIN_PHASE_SEC:
-        auditor.role_name = f"AUDITOR-{round_idx}-RECHECK"
-        auditor.deadline_epoch = (
-            None
-            if rem_recheck is None
-            else time.monotonic() + min(rem_recheck - DONE_RESERVE_SEC, 600.0)
+      if verdict_obj.status == "INCONCLUSIVE":
+        await session.log(
+            f"phase[AUDITOR-{round_idx}]: inconclusive/incomplete verdict;"
+            " skipping blind fix to protect verified deliverables"
         )
-        rc_pre_digest = await _workspace_digest(session)
-        try:
-          recheck_verdict = await auditor.run_phase(
-              "",
-              f"## Post-Emergency-Fix Delivery Summary\n{summary}\n\n"
-              "Run deterministic re-verification on the modified deliverables"
-              " to confirm the critical blocker is resolved with zero"
-              " regressions. End with `VERDICT: PASS` or `VERDICT: FIX`.",
-              continue_existing=True,
-              update_final_message=False,
-              max_turns=min(15, AUDITOR_MAX_TURNS),
-          )
-          rc_post_digest = await _workspace_digest(session)
-          rc_mutated = bool(
-              rc_pre_digest and rc_post_digest and rc_pre_digest != rc_post_digest
-          )
-          rc_obj = _parse_audit_verdict(
-              recheck_verdict,
-              completed=auditor._last_phase_clean_finish and not rc_mutated,
-              round_num=round_idx,
-          )
-          recheck_passed = rc_obj.status == "PASS"
-          await session.log(
-              f"phase[AUDITOR-{round_idx}-RECHECK]: status={rc_obj.status}"
-              f" mutated={rc_mutated} preview={recheck_verdict[:300]}"
-          )
-        except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as rc_exc:
-          await session.log(
-              f"phase[AUDITOR-{round_idx}-RECHECK]: degraded"
-              f" ({type(rc_exc).__name__})"
-          )
-      if not recheck_passed:
         await _rollback_pending_fix(
-            f"AUDITOR-{round_idx}-RECHECK did not confirm PASS"
+            f"AUDITOR-{round_idx} returned INCONCLUSIVE on prior fix"
         )
-      elif pending_fix_snap:
-        await _cleanup_snapshot_dir(session, pending_fix_snap)
-        pending_fix_snap = None
+        break
+
+      if verdict_obj.status == "PASS":
+        if pending_fix_snap is not None:
+          await _cleanup_snapshot_dir(session, pending_fix_snap)
+          pending_fix_snap = None
+        await session.log(f"phase[AUDITOR-{round_idx}]: PASSED")
+        break
+
+      # Keep pending_fix_snap if critical/high blockers still remain until either
+      # a subsequent audit passes OR we commit a non-critical-only verified state.
+      rem_after = session.time_left()
+      has_high_or_crit = bool(
+          verdict_obj.critical_tags
+          or re.search(r"(?m)^\s*(?:\d+[.)]|[-*•])\s*\[HIGH\]", verdict)
+      )
+      if round_idx == MAX_AUDIT_ROUNDS and not verdict_obj.critical_tags:
+        if not has_high_or_crit and pending_fix_snap is not None:
+          await _cleanup_snapshot_dir(session, pending_fix_snap)
+          pending_fix_snap = None
+        elif has_high_or_crit:
+          await _rollback_pending_fix(
+              f"AUDITOR-{round_idx} reported residual [HIGH] blocker on prior fix"
+          )
+        await session.log(
+            f"phase[AUDITOR-{round_idx}]: residual non-critical items only;"
+            " concluding cleanly without unverified final edit"
+        )
+        break
+
+      fix_budget = _compute_fix_budget(
+          rem_after, round_idx, MAX_AUDIT_ROUNDS, MIN_PHASE_SEC
+      )
+      if fix_budget is not None and fix_budget <= 0:
+        await session.log(
+            f"phase[AUDITOR-{round_idx}]: remaining time ({rem_after:.0f}s)"
+            " insufficient for both fix and mandatory re-verification; stopping cleanly"
+        )
+        if has_high_or_crit:
+          await _rollback_pending_fix(
+              f"insufficient budget to fix residual blockers after AUDITOR-{round_idx}"
+          )
+        elif pending_fix_snap is not None:
+          await _cleanup_snapshot_dir(session, pending_fix_snap)
+          pending_fix_snap = None
+        break
+
+      # Before editing in ENGINEER-FIX, require a valid snapshot so rollback is guaranteed.
+      new_snap = await _snapshot_workspace_dir(session, f"fix_r{round_idx}")
+      if new_snap is None:
+        await session.log(
+            f"phase[ENGINEER-FIX-{round_idx}]: snapshot failed; refusing unguarded"
+            " workspace mutation"
+        )
+        break
+      if pending_fix_snap is not None:
+        # Already have an earlier verified baseline; keep that earlier baseline if
+        # prior round still had blockers, otherwise advance baseline to current state.
+        if not has_high_or_crit:
+          await _cleanup_snapshot_dir(session, pending_fix_snap)
+          pending_fix_snap = new_snap
+          pending_prev_summary = summary or session.final_message
+        else:
+          await _cleanup_snapshot_dir(session, new_snap)
+      else:
+        pending_fix_snap = new_snap
+        pending_prev_summary = summary or session.final_message
+
+      fix_deadline = (
+          None if fix_budget is None else time.monotonic() + fix_budget
+      )
+      engineer.role_name = f"ENGINEER-FIX-{round_idx}"
+      engineer.deadline_epoch = fix_deadline
+      engineer.set_effort(AUDIT_EFFORT)
+      fix_prompt = (
+          f"An Independent Engineering Auditor inspected your deliverables on"
+          f" disk and found the following gaps (Round {round_idx}):\n\n"
+          f"{verdict}\n\n"
+          "Address every valid issue using code verification and the"
+          " deterministic audit tools (inspect_xlsx_live / inspect_ifc_3d /"
+          " scan_corpus_obligations / view_image), re-check all hard safety and"
+          " forensic constraints, and return an updated concise delivery summary."
+      )
+
+      prev_msg_len = len(engineer.messages)
+      fix_succeeded = False
+      try:
+        updated = await engineer.run_phase(
+            "",
+            fix_prompt,
+            continue_existing=True,
+            update_final_message=True,
+            max_turns=FIX_MAX_TURNS,
+        )
+        if updated and updated.strip() and engineer._last_phase_clean_finish:
+          summary = updated
+          fix_succeeded = True
+      except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
+        rem_f = None if fix_deadline is None else max(0.0, fix_deadline - time.monotonic())
+        wait = _cooldown_sec(rem_f, cap=90.0, caps=caps)
+        if (
+            engine.is_transient_error(exc)
+            and (rem_f is None or rem_f - wait >= MIN_PHASE_SEC)
+        ):
+          if engineer._last_phase_tool_turns == 0:
+            del engineer.messages[prev_msg_len:]
+          await session.log(
+              f"phase[ENGINEER-FIX-{round_idx}]: transient error"
+              f" ({type(exc).__name__}); cooling down {wait:.0f}s and retrying"
+              " within original fix deadline"
+          )
+          await asyncio.sleep(wait)
+          engineer.set_effort(_step_down_effort(AUDIT_EFFORT))
+          try:
+            updated = await engineer.run_phase(
+                "",
+                fix_prompt
+                if engineer._last_phase_tool_turns == 0
+                else "Continue resolving the remaining Round audit items and"
+                " return an updated delivery summary.",
+                continue_existing=True,
+                update_final_message=True,
+                max_turns=FIX_MAX_TURNS,
+            )
+            if updated and updated.strip() and engineer._last_phase_clean_finish:
+              summary = updated
+              fix_succeeded = True
+          except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
+            await session.log(
+                f"phase[ENGINEER-FIX-{round_idx}]: degraded after retry"
+                f" ({type(exc2).__name__}); rolling back partial fix"
+            )
+            await _rollback_pending_fix(
+                f"ENGINEER-FIX-{round_idx} failed after retry"
+            )
+            break
+        else:
+          await session.log(
+              f"phase[ENGINEER-FIX-{round_idx}]: degraded ({type(exc).__name__});"
+              " rolling back partial fix"
+          )
+          await _rollback_pending_fix(f"ENGINEER-FIX-{round_idx} failed")
+          break
+
+      if not fix_succeeded:
+        await _rollback_pending_fix(
+            f"ENGINEER-FIX-{round_idx} did not finish cleanly"
+        )
+        break
+
+      # Mandatory fast post-fix verification + rollback if unverified/regressed (#2, H11).
+      if round_idx == MAX_AUDIT_ROUNDS and fix_succeeded:
+        rem_recheck = session.time_left()
+        recheck_passed = False
+        if rem_recheck is None or rem_recheck >= MIN_PHASE_SEC:
+          auditor.role_name = f"AUDITOR-{round_idx}-RECHECK"
+          auditor.deadline_epoch = (
+              None
+              if rem_recheck is None
+              else time.monotonic() + min(rem_recheck - DONE_RESERVE_SEC, 600.0)
+          )
+          rc_snap = await _snapshot_workspace_dir(session, f"recheck_r{round_idx}")
+          rc_integrity_ok = False
+          recheck_verdict = ""
+          rc_degraded = False
+          try:
+            try:
+              recheck_verdict = await auditor.run_phase(
+                  "",
+                  f"## Post-Emergency-Fix Delivery Summary\n{summary}\n\n"
+                  "Run deterministic re-verification on the modified deliverables"
+                  " to confirm the critical blocker is resolved with zero"
+                  " regressions. End with `VERDICT: PASS` or `VERDICT: FIX`.",
+                  continue_existing=True,
+                  update_final_message=False,
+                  max_turns=min(15, AUDITOR_MAX_TURNS),
+              )
+            except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as rc_exc:
+              await session.log(
+                  f"phase[AUDITOR-{round_idx}-RECHECK]: degraded"
+                  f" ({type(rc_exc).__name__})"
+              )
+              rc_degraded = True
+          finally:
+            if rc_snap is not None:
+              rc_post = await _workspace_digest(session, scope_dir=rc_snap.target)
+              if rc_post and rc_post == rc_snap.pre_digest:
+                rc_integrity_ok = True
+                await _cleanup_snapshot_dir(session, rc_snap)
+              else:
+                await _restore_workspace_dir(session, rc_snap)
+          if not rc_degraded:
+            rc_obj = _parse_audit_verdict(
+                recheck_verdict,
+                completed=auditor._last_phase_clean_finish and rc_integrity_ok,
+                round_num=round_idx,
+            )
+            recheck_passed = rc_obj.status == "PASS"
+            await session.log(
+                f"phase[AUDITOR-{round_idx}-RECHECK]: status={rc_obj.status}"
+                f" integrity_ok={rc_integrity_ok} preview={recheck_verdict[:300]}"
+            )
+        if not recheck_passed:
+          await _rollback_pending_fix(
+              f"AUDITOR-{round_idx}-RECHECK did not confirm PASS"
+          )
+        elif pending_fix_snap is not None:
+          await _cleanup_snapshot_dir(session, pending_fix_snap)
+          pending_fix_snap = None
+  finally:
+    # Guarantee no unverified pending fix snapshot is ever abandoned on cancellation/error.
+    if pending_fix_snap is not None:
+      await _rollback_pending_fix("audit loop exited with unverified pending fix")
 
   return summary or session.final_message or "(completed without summary)"
 
