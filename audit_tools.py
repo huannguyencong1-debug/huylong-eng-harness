@@ -5,23 +5,29 @@
 
 All three tools (`inspect_xlsx_live`, `inspect_ifc_3d`, `scan_corpus_obligations`)
 are domain-general, offline, workspace-confined, and read-only on deliverable
-paths: temporary recalculation happens exclusively inside isolated per-step
-subdirectories under `/tmp/`, and every embedded script enforces a strict 80 KiB
-compact JSON output cap so container stdout limits never corrupt JSON payloads.
+paths: temporary snapshots and recalculation happen exclusively inside private
+`0700` per-step subdirectories under `/tmp/`, and every embedded script uses a
+shared structured JSON emitter that guarantees valid UTF-8 JSON within 80 KiB
+(never slicing raw JSON strings).
 
-Pure-Python core functions (`audit_register_rows`, `audit_csi_spec_paragraphs`)
-are exposed at module level so unit tests can exercise them directly.
+Pure-Python core functions (`read_docx_body_paras`, `audit_register_rows`,
+`audit_csi_spec_paragraphs`) are defined once at module level and shared into
+the container payload so local tests and container runs never drift.
 """
 
 from __future__ import annotations
 
 import base64
 from decimal import Decimal, InvalidOperation
+import inspect
 import json
 import math
+from pathlib import Path
 import posixpath
 import re
 from typing import Any
+import xml.etree.ElementTree as ET
+import zipfile
 
 import engine
 
@@ -29,17 +35,19 @@ AUDIT_TOOLS = [
     engine.tool(
         "inspect_xlsx_live",
         "Deterministically audit an Excel (.xlsx) workbook using headless"
-        " LibreOffice recalculation on an isolated /tmp copy: inventories"
+        " LibreOffice recalculation on an isolated /tmp snapshot: inventories"
         " original formulas (including ArrayFormula/DataTableFormula) before"
-        " conversion, checks uncached disk formulas, lost formulas after"
-        " recalculation, cell error types (#REF!, #DIV/0!, #VALUE!, #NAME?,"
-        " #N/A, #NUM!, #SPILL!, Err:*), hardcoded values in total/calculated"
-        " rows/columns, and runs bounded per-input-sheet perturbation to verify"
-        " live propagation. Strictly read-only on target file.",
+        " conversion, checks uncached disk formulas, lost formulas (including"
+        " disappeared sheets), cell error types (#REF!, #DIV/0!, #VALUE!,"
+        " #NAME?, #N/A, #NUM!, #SPILL!, Err:*), hardcoded values in"
+        " total/calculated rows/columns, runs an unperturbed stability control"
+        " to filter volatile formulas, and runs bounded per-input-sheet"
+        " perturbation to verify live propagation. Strictly read-only on"
+        " target file.",
         ["path"],
         path={
             "type": "string",
-            "description": "Path to the .xlsx workbook inside the container.",
+            "description": "Path to the .xlsx workbook inside the workspace.",
         },
         require_live_formulas={
             "type": "boolean",
@@ -51,20 +59,22 @@ AUDIT_TOOLS = [
     ),
     engine.tool(
         "inspect_ifc_3d",
-        "Deterministically audit an IFC 3D model on disk: checks allowlisted"
-        " schema/EXPRESS rules from an isolated /tmp working directory, project"
-        " length units, full 2D profile curve vertices (OuterCurve, InnerCurves,"
-        " IndexedPolyCurve), complete geometry coverage (expected Body vs"
-        " meshed elements), dual BVH mesh clashes (penetration > tol AND"
-        " touching contacts via allow_touching=True with intentional IFC"
-        " port/opening connections separated), spatial-indexed stacked-run"
-        " vertical clearance, FFL-relative clear-height & plenum checks, and"
+        "Deterministically audit an IFC 3D model from a private /tmp snapshot"
+        " hashed from the exact copied bytes: verifies bundled EXPRESS rules"
+        " inside installed ifcopenshell before running EXPRESS validation from"
+        " a private empty temp dir, checks project length units, full 2D"
+        " profile curves (including IfcCompositeCurve and IfcTrimmedCurve),"
+        " complete finite triangle mesh coverage, dual BVH mesh clashes"
+        " (deep penetrations > tol plus surface/touching contacts via"
+        " allow_touching=True with verified port/opening touching interfaces"
+        " separated), global-and-local stacked-run vertical clearance,"
+        " per-storey world FFL clear-height & plenum checks, and IFC4/IFC2X3"
         " sprinkler obstruction clearance. Note: generator_script re-execution"
         " is permitted only in Engineer mode (blocked in read-only Auditor).",
         ["ifc_path"],
         ifc_path={
             "type": "string",
-            "description": "Path to the delivered .ifc file to audit on disk.",
+            "description": "Path to the delivered .ifc file inside the workspace.",
         },
         generator_script={
             "type": "string",
@@ -91,14 +101,15 @@ AUDIT_TOOLS = [
         clear_height_min_mm={
             "type": "number",
             "description": (
-                "Minimum overhead clear height above FFL in mm (default 2600)."
+                "Minimum overhead clear height above storey FFL in mm"
+                " (default 2600)."
             ),
         },
         ffl_mm={
             "type": "number",
             "description": (
-                "Optional Finished Floor Level elevation in mm (default 0.0,"
-                " or lowest IfcBuildingStorey elevation when omitted)."
+                "Optional uniform Finished Floor Level elevation in mm"
+                " (when omitted, resolves per-storey world Z datum)."
             ),
         },
         stack_headroom_min_mm={
@@ -134,15 +145,16 @@ AUDIT_TOOLS = [
     engine.tool(
         "scan_corpus_obligations",
         "Read-only workspace corpus crawler and compliance auditor. Mode 1"
-        " (default): inventories project files (PDF, DOCX, XLSX, CSV, EML, TXT,"
-        " MD, SEC, JSON, XML, IFC PropertySets, DXF notes/paperspace), reports"
-        " extraction status per file and inventory completeness, classifies"
-        " ACTIVE vs ARCHIVE_SUPERSEDED/TEMPLATE/LIBRARY, and indexes"
-        " obligations. Mode 2 (register_path given): audits constraint register"
-        " coverage and precision against corpus documents (excluding the"
-        " register itself from evidence). Mode 3 (spec_docx_path given): audits"
-        " CSI MasterFormat .docx reference parity, prohibited patterns, TOC"
-        " cross-references, submittal codes, and XML formatting.",
+        " (default): inventories project files (PDF with per-page OCR check,"
+        " DOCX, XLSX, CSV, EML, TXT, MD, SEC, JSON, XML, IFC PropertySets,"
+        " DXF notes/paperspace), reports inventory & extraction completeness"
+        " per file, classifies ACTIVE vs ARCHIVE_SUPERSEDED/TEMPLATE/LIBRARY,"
+        " and indexes obligations. Mode 2 (register_path given): audits"
+        " constraint register verified coverage and precision against active"
+        " corpus documents (excluding the register itself). Mode 3"
+        " (spec_docx_path given): audits CSI MasterFormat .docx reference"
+        " parity (incl. ISO/IEC), prohibited patterns, TOC cross-references,"
+        " submittal approval codes, and OOXML body structure.",
         [],
         root_dir={
             "type": "string",
@@ -180,6 +192,14 @@ AUDIT_TOOLS = [
                 " spec_docx_path (Mode 3; merged with mandatory defaults)."
             ),
         },
+        expected_submittal_codes={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Optional list of permitted submittal approval codes (e.g."
+                " ['G, AE', 'G, RO', 'FIO']) for Mode 3 SUBMITTALS audit."
+            ),
+        },
         max_numbers_per_row={
             "type": "integer",
             "description": (
@@ -191,7 +211,7 @@ AUDIT_TOOLS = [
 ]
 AUDIT_TOOL_NAMES = frozenset(t["function"]["name"] for t in AUDIT_TOOLS)
 
-# Pure-Python regexes shared by local unit tests and container payloads.
+# Pure-Python regexes shared identically by module tests and container Mode 2/3.
 THOUSANDS_COMMA_RE = re.compile(r"(?<!\w)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\w)")
 NUMERIC_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[-−]?\d+(?:\.\d+)?")
 FUSED_HYPHEN_NUM_RE = re.compile(
@@ -211,14 +231,15 @@ COUNT_ONLY_RE = re.compile(
 PLACEHOLDER_RE = re.compile(
     r"\b(?:TBD|TODO|FIXME|XXX|PLACEHOLDER)\b", re.I
 )
-# Require at least one digit in the standard designation so generic org names
-# like "ASTM INTERNATIONAL" are never captured as standard citations.
+# Require >=1 digit in standard designation; support multi-body prefixes (ISO/IEC, ANSI/ASHRAE, etc.)
+# and optional edition suffixes (:2022) without trailing punctuation.
 STD_REF_RE = re.compile(
-    r"\b(?:ANSI/(?:IES|IEEE|NEMA|NFPA|UL|ASME|ASHRAE|TIA)|"
+    r"\b(?:ANSI/(?:IES|IEEE|NEMA|NFPA|UL|ASME|ASHRAE|TIA|AISC|AWWA)|"
+    r"ISO/IEC|BS/EN|EN/ISO|IEEE/ANSI|ACI/ASME|"
     r"AEIC|ANSI|ASHRAE|ASME|ASTM|AWS|CSA|EIA|FCC|ICEA|IEC|IEEE|IES|ISO|"
     r"MSS|NEMA|NETA|NFPA|SSPC|TIA|UFM|UFC|UL)"
-    r"\s+(?=[A-Z0-9.\-–—/\s]*\d)"
-    r"[A-Z0-9]+(?:[.\-–—/][A-Z0-9]+)*(?:\s+\d+(?:[.\-–—/][A-Z0-9]+)*)?\b"
+    r"\s+(?=[A-Z0-9.\-–—/:\s]*\d)"
+    r"[A-Z0-9]+(?:[.\-–—/:][A-Z0-9]+)*(?:\s+\d+(?:[.\-–—/:][A-Z0-9]+)*)?\b"
 )
 CSI_XREF_RE = re.compile(
     r"\bSection\s+(\d{2}\s+\d{2}\s+\d{2}(?:\.\d{2})?)(?:\s+([A-Z0-9][A-Z0-9\s/\-,&()]+?))?"
@@ -236,6 +257,11 @@ DEFAULT_PROHIBITED_SPEC_PATTERNS = [
     r"\*{3,}",
 ]
 
+_OOXML_W_NAMESPACES = (
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "http://purl.oclc.org/ooxml/wordprocessingml/main",
+)
+
 _FORBIDDEN_ROOT_PREFIXES = (
     "/etc",
     "/proc",
@@ -246,23 +272,37 @@ _FORBIDDEN_ROOT_PREFIXES = (
 )
 
 
-def _is_forbidden_path(path: str, workdir: str | None = None) -> bool:
-  """Rejects sensitive system paths, harness internals, and escapes outside workdir."""
+def _is_forbidden_path(
+    path: str,
+    workdir: str | None = None,
+    *,
+    allow_tmp_work: bool = False,
+) -> bool:
+  """Rejects sensitive system paths, artifacts dirs, and escapes outside workdir."""
+  if not path or not isinstance(path, str):
+    return True
   norm = posixpath.normpath(path.replace("\\", "/"))
   for pref in _FORBIDDEN_ROOT_PREFIXES:
     if norm == pref or norm.startswith(pref + "/"):
       return True
-  parts = [p for p in norm.split("/") if p]
-  if "artifacts" in parts and (not workdir or not norm.startswith(posixpath.normpath(workdir.replace("\\", "/")))):
+  # Reject ANY path containing an 'artifacts' segment unconditionally.
+  parts = [p.lower() for p in norm.split("/") if p]
+  if "artifacts" in parts:
     return True
-  if workdir:
-    w_norm = posixpath.normpath(workdir.replace("\\", "/"))
-    if w_norm != "/":
-      in_work = norm == w_norm or norm.startswith(w_norm + "/")
-      in_tmp = norm == "/tmp" or norm.startswith("/tmp/")
-      if not (in_work or in_tmp):
-        return True
-  return False
+  # Fail closed unless a valid non-root absolute workdir is supplied.
+  if not workdir or not isinstance(workdir, str):
+    return True
+  w_norm = posixpath.normpath(workdir.replace("\\", "/"))
+  is_abs_w = bool(re.match(r"^(?:/|[A-Za-z]:/)", w_norm))
+  is_fs_root = w_norm == "/" or bool(re.match(r"^[A-Za-z]:/?$", w_norm))
+  if not is_abs_w or is_fs_root:
+    return True
+  if norm == w_norm or norm.startswith(w_norm + "/"):
+    return False
+  # Only Engineer generator_script may live under /tmp/work; target inputs never may.
+  if allow_tmp_work and (norm == "/tmp/work" or norm.startswith("/tmp/work/")):
+    return False
+  return True
 
 
 def _reject_bool_number(
@@ -300,7 +340,10 @@ def _extract_signed_decimals(text: str) -> set[Decimal]:
   """Extracts exact signed Decimal numbers from text (handling commas/unicode minus)."""
   out: set[Decimal] = set()
   cleaned = text.replace("\u2212", "-")
-  for m in re.finditer(r"(?<![A-Za-z0-9_])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?", cleaned):
+  for m in re.finditer(
+      r"(?<![A-Za-z0-9_])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?",
+      cleaned,
+  ):
     raw = m.group(0).replace(",", "")
     try:
       out.add(Decimal(raw).normalize())
@@ -316,6 +359,47 @@ def _safe_str(val: Any) -> str:
   return str(val).strip()
 
 
+def read_docx_body_paras(p: Path) -> tuple[list[str], str]:
+  """Extracts paragraphs strictly from OOXML w:document/w:body with OPC checks."""
+  paras: list[str] = []
+  try:
+    with zipfile.ZipFile(p) as zf:
+      names = set(zf.namelist())
+      if "[Content_Types].xml" not in names:
+        return [], "corrupt:missing_content_types"
+      if "word/document.xml" not in names:
+        return [], "corrupt:missing_document_xml"
+      raw_xml = zf.read("word/document.xml")
+      rt = ET.fromstring(raw_xml)
+      m_ns = re.match(r"^\{([^}]+)\}document$", rt.tag)
+      if not m_ns or m_ns.group(1) not in _OOXML_W_NAMESPACES:
+        return [], "corrupt:invalid_ooxml_root"
+      ns = m_ns.group(1)
+      body = rt.find(f"{{{ns}}}body")
+      if body is None:
+        return [], "corrupt:missing_w_body"
+      p_tag = f"{{{ns}}}p"
+      t_tag = f"{{{ns}}}t"
+      tab_tag = f"{{{ns}}}tab"
+      br_tag = f"{{{ns}}}br"
+      cr_tag = f"{{{ns}}}cr"
+      for pel in body.iter(p_tag):
+        chunks: list[str] = []
+        for el in pel.iter():
+          if el.tag == t_tag and el.text:
+            chunks.append(el.text)
+          elif el.tag == tab_tag:
+            chunks.append("\t")
+          elif el.tag == br_tag or el.tag == cr_tag:
+            chunks.append("\n")
+        txt = "".join(chunks).strip()
+        if txt:
+          paras.append(txt)
+    return paras, ("ok" if paras else "empty")
+  except Exception as exc:
+    return [], f"corrupt:{type(exc).__name__}"
+
+
 def audit_register_rows(
     rows: list[dict[str, Any]],
     active_docs: dict[str, str],
@@ -323,9 +407,17 @@ def audit_register_rows(
     row_cap_warn: int = 380,
     max_numbers_per_row: int = 8,
     max_numbers_in_value: int = 6,
+    incomplete_active_docs: set[str] | None = None,
+    coverage_denominator_docs: set[str] | None = None,
 ) -> dict[str, Any]:
-  """Pure-Python bidirectional precision & recall audit on register rows."""
+  """Pure-Python bidirectional precision & verified-recall audit on register rows."""
   superseded_docs = superseded_docs or {}
+  incomplete_set = set(incomplete_active_docs or ())
+  denom_set = (
+      set(coverage_denominator_docs) & set(active_docs.keys())
+      if coverage_denominator_docs is not None
+      else set(active_docs.keys())
+  )
 
   def _norm_key(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
@@ -339,24 +431,27 @@ def audit_register_rows(
       for rel in superseded_docs
   }
 
-  def _best_doc_match(
+  def _best_doc_matches(
       doc_field: str, mapping: dict[str, tuple[str, str]]
-  ) -> tuple[str | None, float]:
+  ) -> tuple[list[str], float]:
     dn = _norm_key(doc_field)
     if not dn:
-      return None, 0.0
+      return [], 0.0
     d_tokens = [t for t in dn.split() if len(t) >= 2]
-    best, best_score = None, 0.0
+    best_rels: list[str] = []
+    best_score = 0.0
     for rel, (base_k, full_k) in mapping.items():
       stem_k = re.sub(
           r"\s+(pdf|docx|xlsx|csv|txt|md|eml|ifc|dxf|json|xml|sec)$",
           "",
           base_k,
       )
-      if dn == base_k or dn == stem_k or dn == full_k:
-        score = 2.0 + len(stem_k) / 1000.0
+      if dn == full_k:
+        score = 3.0 + len(full_k) / 10000.0
+      elif dn == base_k or dn == stem_k:
+        score = 2.0 + len(stem_k) / 10000.0
       elif len(dn) >= 4 and (dn in full_k or stem_k in dn):
-        score = 1.0 + len(stem_k) / 1000.0
+        score = 1.0 + len(stem_k) / 10000.0
       else:
         f_tokens = set(full_k.split())
         if not d_tokens:
@@ -365,13 +460,22 @@ def audit_register_rows(
         score = overlap / max(len(d_tokens), 1)
         if score < 0.6:
           continue
-      if score > best_score:
-        best, best_score = rel, score
-    return best, best_score
+      if score > best_score + 1e-9:
+        best_rels = [rel]
+        best_score = score
+      elif abs(score - best_score) <= 1e-9:
+        best_rels.append(rel)
+    return sorted(best_rels), best_score
 
-  cited_active: set[str] = set()
+  raw_cited_active: set[str] = set()
+  verified_cited_active: set[str] = set()
   findings: list[dict[str, Any]] = []
   non_empty_rows = 0
+
+  next_clause_re = re.compile(
+      r"\n\s*(?:(?:Section|Clause|Article|Table|Part)\s+[A-Z0-9]|§\s*\d|\d+\.\d+(?:\.\d+)?\s+[A-Za-z])",
+      re.I,
+  )
 
   for idx, row in enumerate(rows, 1):
     rnum = row.get("row_num", idx)
@@ -387,26 +491,52 @@ def audit_register_rows(
       continue
     non_empty_rows += 1
 
-    # 1. Resolve simultaneously across active AND archive so exact archive
-    #    citations are never masked by a weaker fuzzy active match (H24).
-    ma, sa = _best_doc_match(doc_s, active_keys)
-    ms, ss = _best_doc_match(doc_s, sup_keys)
-    matched_active, matched_sup = None, None
-    if ms and ss > sa:
-      matched_sup = ms
-    elif ma:
-      matched_active = ma
-    elif ms:
-      matched_sup = ms
+    if not doc_s or not clause_s:
+      findings.append({
+          "row": rnum,
+          "code": "MISSING_DOCUMENT_OR_CLAUSE",
+          "detail": f"missing required citation field (doc={doc_s!r}, clause={clause_s!r})",
+      })
 
-    if matched_sup:
+    # 1. Path-first resolution across active AND archive with ambiguity detection.
+    ma_list, sa = _best_doc_matches(doc_s, active_keys)
+    ms_list, ss = _best_doc_matches(doc_s, sup_keys)
+    matched_active: str | None = None
+    matched_sup: str | None = None
+    ambiguous_cands: list[str] = []
+
+    if ms_list and ss > sa + 1e-9:
+      matched_sup = ms_list[0]
+    elif ms_list and ma_list and abs(ss - sa) <= 1e-9:
+      ambiguous_cands = ma_list + ms_list
+    elif len(ma_list) > 1:
+      ambiguous_cands = ma_list
+    elif len(ma_list) == 1:
+      matched_active = ma_list[0]
+    elif ms_list:
+      matched_sup = ms_list[0]
+
+    is_exact_doc = bool(matched_active and sa >= 2.0)
+    if ambiguous_cands:
+      findings.append({
+          "row": rnum,
+          "code": "AMBIGUOUS_DOC_MATCH",
+          "detail": f"document={doc_s!r} tied across {ambiguous_cands[:4]}; use relative path",
+      })
+    elif matched_sup:
       findings.append({
           "row": rnum,
           "code": "SUPERSEDED_OR_NON_GOVERNING_DOC",
           "detail": f"document={doc_s!r} matches archived/superseded {matched_sup}",
       })
     elif matched_active:
-      cited_active.add(matched_active)
+      raw_cited_active.add(matched_active)
+      if not is_exact_doc:
+        findings.append({
+            "row": rnum,
+            "code": "FUZZY_DOC_MATCH",
+            "detail": f"document={doc_s!r} only fuzzy-matched {matched_active}; cite exact filename/path",
+        })
     elif doc_s:
       findings.append({
           "row": rnum,
@@ -434,7 +564,8 @@ def audit_register_rows(
       })
 
     # 3. GUID / STEP instance ID cited as clause
-    if GUID_OR_ID_RE.search(clause_s):
+    is_guid_clause = bool(GUID_OR_ID_RE.search(clause_s))
+    if is_guid_clause:
       findings.append({
           "row": rnum,
           "code": "INSTANCE_ID_OR_GUID_AS_CLAUSE",
@@ -489,8 +620,10 @@ def audit_register_rows(
           "detail": f"placeholder text: {ph[:4]}",
       })
 
-    # 9-10. Boundary-safe clause lookup & signed-Decimal value check (H25)
-    if matched_active and clause_s:
+    # 9-10. Clause-bounded lookup & ALL signed-Decimal value verification
+    row_clause_ok = False
+    row_value_ok = True
+    if matched_active and clause_s and not is_guid_clause:
       doc_txt = active_docs[matched_active]
       if doc_txt:
         c_tokens = re.findall(
@@ -520,32 +653,54 @@ def audit_register_rows(
               "code": "CLAUSE_NOT_FOUND",
               "detail": f"clause tokens {missing_toks[:3]} not found in {matched_active}",
           })
-        elif found_positions and val_nums:
-          fpos = found_positions[0]
-          window = doc_txt[max(0, fpos - 600) : fpos + 1800]
-          win_decs = _extract_signed_decimals(window)
-          missing_vals: list[str] = []
-          checked = 0
-          for num_str in val_nums[:4]:
-            raw_clean = num_str.replace("\u2212", "-")
-            try:
-              dv = Decimal(raw_clean).normalize()
-            except InvalidOperation:
-              continue
-            if dv in (Decimal("0"), Decimal("1"), Decimal("2")):
-              continue
-            checked += 1
-            if dv not in win_decs:
-              missing_vals.append(num_str)
-          if checked > 0 and len(missing_vals) == checked:
-            findings.append({
-                "row": rnum,
-                "code": "CROSS_CLAUSE_VALUE_MISMATCH",
-                "detail": (
-                    f"signed values {missing_vals[:3]} not near clause"
-                    f" {clause_s[:40]!r} in {matched_active}"
-                ),
-            })
+        elif found_positions:
+          row_clause_ok = True
+          if val_nums:
+            fpos = found_positions[0]
+            end_limit = min(len(doc_txt), fpos + 1500)
+            m_next = next_clause_re.search(doc_txt, pos=min(len(doc_txt), fpos + 160), endpos=end_limit)
+            win_end = m_next.start() if m_next else end_limit
+            window = doc_txt[max(0, fpos - 200) : win_end]
+            win_decs = _extract_signed_decimals(window)
+            missing_vals: list[str] = []
+            for num_str in val_nums[:8]:
+              raw_clean = num_str.replace("\u2212", "-")
+              try:
+                dv = Decimal(raw_clean).normalize()
+              except InvalidOperation:
+                continue
+              # Verify signed decimals, zeros, decimals, and integers >= 3.
+              is_small_plain_int = (
+                  raw_clean in ("1", "2")
+                  and "." not in raw_clean
+                  and not raw_clean.startswith("-")
+              )
+              if is_small_plain_int:
+                continue
+              if dv not in win_decs:
+                missing_vals.append(num_str)
+            if missing_vals:
+              row_value_ok = False
+              findings.append({
+                  "row": rnum,
+                  "code": "CROSS_CLAUSE_VALUE_MISMATCH",
+                  "detail": (
+                      f"signed values {missing_vals[:4]} not near clause"
+                      f" {clause_s[:40]!r} in {matched_active}"
+                  ),
+              })
+        else:
+          # Freeform clause header (e.g. 'General Notes') without numeric token
+          row_clause_ok = (clause_s.lower() in doc_txt.lower())
+
+    if (
+        matched_active
+        and is_exact_doc
+        and row_clause_ok
+        and row_value_ok
+        and matched_active not in incomplete_set
+    ):
+      verified_cited_active.add(matched_active)
 
   if non_empty_rows > row_cap_warn:
     findings.append({
@@ -554,10 +709,11 @@ def audit_register_rows(
         "detail": f"{non_empty_rows} rows exceeds configured cap warning ({row_cap_warn})",
     })
 
-  zero_citation = sorted(set(active_docs.keys()) - cited_active)
-  total_active = len(active_docs)
+  verified_in_denom = verified_cited_active & denom_set
+  zero_citation = sorted(denom_set - verified_in_denom)
+  total_active = len(denom_set)
   cov_pct = (
-      round(100.0 * len(cited_active) / total_active, 1)
+      round(100.0 * len(verified_in_denom) / total_active, 1)
       if total_active > 0
       else None
   )
@@ -569,10 +725,12 @@ def audit_register_rows(
       "rows_read": len(rows),
       "rows_audited": non_empty_rows,
       "active_files_total": total_active,
-      "active_files_cited": len(cited_active),
+      "active_files_cited": len(verified_in_denom),
+      "raw_cited_active_files": len(raw_cited_active & denom_set),
       "active_file_coverage_pct": cov_pct,
       "zero_citation_active_files": zero_citation[:40],
       "zero_citation_omitted_count": max(0, len(zero_citation) - 40),
+      "unverified_incomplete_active_files": sorted(incomplete_set & denom_set)[:40],
       "precision_issue_count": len(findings),
       "precision_counts_by_code": counts_by_code,
       "precision_findings": findings[:40],
@@ -610,7 +768,6 @@ def audit_csi_spec_paragraphs(
   listed = {_norm_std_ref(m.group(0)) for m in STD_REF_RE.finditer("\n".join(ref_chunks))}
   cited = {_norm_std_ref(m.group(0)) for m in STD_REF_RE.finditer("\n".join(body_chunks))}
 
-  # Always merge mandatory defaults with any caller-supplied patterns (M37).
   pats = list(DEFAULT_PROHIBITED_SPEC_PATTERNS)
   if prohibited_patterns:
     for p in prohibited_patterns:
@@ -637,7 +794,10 @@ def audit_csi_spec_paragraphs(
   norm_toc = {_norm_sec_num(k): str(v).strip().upper() for k, v in (project_toc or {}).items()}
   xref_issues: list[str] = []
   div_prefix = ""
-  m_div = re.search(r"(?:^|[^0-9])(\d{2})[\s_-]?\d{2}[\s_-]?\d{2}(?:[^0-9]|$)", posixpath.basename(filename))
+  m_div = re.search(
+      r"(?:^|[^0-9])(\d{2})[\s_-]?\d{2}[\s_-]?\d{2}(?:[^0-9]|$)",
+      posixpath.basename(filename),
+  )
   if m_div:
     div_prefix = m_div.group(1)
   for m in CSI_XREF_RE.finditer(full):
@@ -659,7 +819,9 @@ def audit_csi_spec_paragraphs(
   ]
   sub_text = "\n".join(sub_chunks)
   bad_sub_codes: list[str] = []
+  submittal_status = "not_configured"
   if expected_submittal_codes:
+    submittal_status = "checked" if sub_chunks else "missing_submittals_article"
     for ln in sub_text.splitlines():
       s_ln = ln.strip()
       if ";" in s_ln and not re.match(r"^SD-\d+\b", s_ln):
@@ -677,7 +839,9 @@ def audit_csi_spec_paragraphs(
       "prohibited_hits": prohibited_hits,
       "invalid_patterns": invalid_patterns,
       "unresolved_brackets": BRACKET_RE.findall(full)[:20],
+      "xref_check_status": "checked" if norm_toc else "not_configured",
       "xref_issues": sorted(set(xref_issues))[:20],
+      "submittal_check_status": submittal_status,
       "bad_submittal_codes": bad_sub_codes[:20],
       "fused_word_glitches": FUSED_WORD_RE.findall(full)[:15],
       "dangling_colons": [p[:100] for p in paragraphs if p.endswith(":.")][:10],
@@ -686,54 +850,184 @@ def audit_csi_spec_paragraphs(
 
 
 # ---------------------------------------------------------------------------
-# Container-side Python payloads (executed from /tmp, 80 KiB bounded JSON)
+# Shared container-side confinement, snapshot & bulletproof JSON emitter
 # ---------------------------------------------------------------------------
 
-_XLSX_LIVE_SCRIPT = r"""
-import json, math, os, re, shutil, subprocess, sys, tempfile, time
+_COMMON_PAYLOAD_HELPERS = r"""from __future__ import annotations
+import hashlib, json, os, posixpath, re, stat, sys
 from pathlib import Path
 
+_FORBIDDEN_PREFS = ("/etc", "/proc", "/sys", "/dev", "/root", "/opt/harness")
+
+def _json_bytes(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+def emit(obj, max_bytes: int = 80000) -> None:
+    enc = _json_bytes(obj)
+    if len(enc) + 1 <= max_bytes:
+        print(enc.decode("utf-8"))
+        return
+    cur = dict(obj)
+    cur["output_truncated_samples"] = True
+    omitted = {}
+    for cap in (20, 10, 5, 2, 0):
+        for k, v in list(cur.items()):
+            if isinstance(v, list) and len(v) > cap:
+                omitted[k] = max(omitted.get(k, 0), len(v) - cap)
+                cur[k] = v[:cap]
+            elif isinstance(v, dict):
+                if k in ("z_envelope_by_group", "sheet_propagation", "bvh_touching_by_class_pair") and len(v) > cap:
+                    omitted[k] = max(omitted.get(k, 0), len(v) - cap)
+                    cur[k] = dict(list(v.items())[:cap])
+                elif k in ("register_audit", "spec_audit"):
+                    sub = dict(v)
+                    for sk, sv in list(sub.items()):
+                        if isinstance(sv, list) and len(sv) > cap:
+                            omitted[f"{k}.{sk}"] = max(omitted.get(f"{k}.{sk}", 0), len(sv) - cap)
+                            sub[sk] = sv[:cap]
+                    cur[k] = sub
+        cur["truncated_sample_omissions"] = omitted
+        enc = _json_bytes(cur)
+        if len(enc) + 1 <= max_bytes:
+            print(enc.decode("utf-8"))
+            return
+    # Guaranteed-valid compact summary fallback (never slices raw JSON text).
+    summary = {
+        "status": cur.get("status", "error"),
+        "output_truncated_to_summary": True,
+    }
+    for k, v in cur.items():
+        if k in summary:
+            continue
+        if isinstance(v, (bool, int, float)) or v is None:
+            cand = dict(summary)
+            cand[k] = v
+            if len(_json_bytes(cand)) + 1 <= max_bytes - 256:
+                summary = cand
+        elif isinstance(v, str):
+            cand = dict(summary)
+            cand[k] = v[:120]
+            if len(_json_bytes(cand)) + 1 <= max_bytes - 256:
+                summary = cand
+    print(_json_bytes(summary).decode("utf-8"))
+
+def _has_artifacts_part(p: str) -> bool:
+    norm = posixpath.normpath(p.replace("\\", "/"))
+    return "artifacts" in [seg.lower() for seg in norm.split("/") if seg]
+
+def _is_forbidden_sys(p: str) -> bool:
+    norm = posixpath.normpath(p.replace("\\", "/"))
+    return any(norm == pr or norm.startswith(pr + "/") for pr in _FORBIDDEN_PREFS)
+
+def resolve_confined(raw_path: str, allowed_root_raw, *, expect: str = "file", allow_tmp_work: bool = False):
+    if not isinstance(allowed_root_raw, str) or not allowed_root_raw.strip():
+        return None, None, "allowed_root is required for workspace confinement"
+    if not os.path.isabs(allowed_root_raw):
+        return None, None, f"allowed_root must be absolute: {allowed_root_raw!r}"
+    root_real = os.path.realpath(allowed_root_raw)
+    if os.path.dirname(root_real) == root_real:
+        return None, None, f"allowed_root cannot be filesystem root: {allowed_root_raw!r}"
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, None, "empty target path"
+    if _has_artifacts_part(raw_path) or _is_forbidden_sys(raw_path):
+        return None, None, f"restricted path rejected: {raw_path!r}"
+    cand = raw_path if os.path.isabs(raw_path) else os.path.join(root_real, raw_path)
+    real_p = os.path.realpath(cand)
+    if _has_artifacts_part(real_p) or _is_forbidden_sys(real_p):
+        return None, None, f"resolved path enters restricted area: {raw_path!r}"
+    bases = [root_real]
+    if allow_tmp_work:
+        bases.append(os.path.realpath("/tmp/work"))
+    matched_base = None
+    for b in bases:
+        try:
+            if os.path.commonpath([b, real_p]) == b:
+                matched_base = b
+                break
+        except ValueError:
+            continue
+    if matched_base is None:
+        return None, None, f"path outside allowed workspace root: {raw_path!r}"
+    try:
+        st = os.stat(real_p)
+    except OSError:
+        return None, None, f"path not found: {raw_path!r}"
+    if expect == "file" and not stat.S_ISREG(st.st_mode):
+        return None, None, f"expected regular file: {raw_path!r}"
+    if expect == "dir" and not stat.S_ISDIR(st.st_mode):
+        return None, None, f"expected directory: {raw_path!r}"
+    return real_p, matched_base, None
+
+def open_confined_rb(real_p: str, base_real: str):
+    # On POSIX walk components from base_real using O_NOFOLLOW to close TOCTOU window.
+    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+        clo = getattr(os, "O_CLOEXEC", 0)
+        rel = os.path.relpath(real_p, base_real)
+        parts = [pt for pt in rel.split(os.sep) if pt and pt != "."]
+        if not parts or any(pt == ".." or pt.lower() == "artifacts" for pt in parts):
+            raise OSError(f"invalid relative path inside root: {rel!r}")
+        cur_fd = os.open(base_real, os.O_RDONLY | os.O_DIRECTORY | clo)
+        try:
+            for part in parts[:-1]:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | clo, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | clo, dir_fd=cur_fd)
+        finally:
+            os.close(cur_fd)
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(file_fd)
+            raise OSError("target is not a regular file")
+        return os.fdopen(file_fd, "rb")
+    return open(real_p, "rb")
+
+def snapshot_confined_file(raw_path: str, allowed_root_raw, dst_path: Path, *, hash_ifc_header_norm: bool = False):
+    real_p, base_real, err = resolve_confined(raw_path, allowed_root_raw, expect="file")
+    if err:
+        return None, None, None, None, err
+    h_raw = hashlib.sha256()
+    h_norm = hashlib.sha256() if hash_ifc_header_norm else None
+    total = 0
+    in_hdr = True
+    try:
+        with open_confined_rb(real_p, base_real) as src_fh, open(dst_path, "wb") as dst_fh:
+            if hash_ifc_header_norm:
+                for line in src_fh:
+                    dst_fh.write(line)
+                    h_raw.update(line)
+                    total += len(line)
+                    if in_hdr and line.startswith(b"DATA;"):
+                        in_hdr = False
+                    if in_hdr and line.lstrip().startswith(b"FILE_NAME("):
+                        continue
+                    h_norm.update(line)
+            else:
+                while True:
+                    chunk = src_fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst_fh.write(chunk)
+                    h_raw.update(chunk)
+                    total += len(chunk)
+    except OSError as exc:
+        return None, None, None, None, f"safe snapshot failed: {exc}"
+    return real_p, h_raw.hexdigest(), (h_norm.hexdigest() if h_norm else None), total, None
+"""
+
+# ---------------------------------------------------------------------------
+# Container-side Python payloads (executed from private /tmp dir, <= 80 KiB JSON)
+# ---------------------------------------------------------------------------
+
+_XLSX_LIVE_SCRIPT = _COMMON_PAYLOAD_HELPERS + r"""
+import math, shutil, subprocess, tempfile, time
+
 cfg = json.loads(sys.argv[1])
-allowed_root = os.path.realpath(cfg.get("allowed_root") or "/")
+allowed_root_raw = cfg.get("allowed_root")
 src_raw = cfg["path"]
-src = Path(os.path.realpath(src_raw))
 req_live = bool(cfg.get("require_live_formulas", True))
 budget_sec = float(cfg.get("budget_sec", 150.0))
 deadline = time.monotonic() + max(20.0, budget_sec)
-
-def emit(obj, max_bytes=80000):
-    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(s.encode("utf-8")) <= max_bytes:
-        print(s)
-        return
-    obj = dict(obj)
-    obj["output_truncated_samples"] = True
-    for k in ("excel_errors", "hardcoded_total_suspects", "lost_formulas_after_recalc"):
-        if isinstance(obj.get(k), list) and len(obj[k]) > 8:
-            obj[k] = obj[k][:8]
-    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(s.encode("utf-8")) > max_bytes and isinstance(obj.get("sheet_propagation"), dict):
-        obj["sheet_propagation"] = {k: {"propagates": v.get("propagates")} for k, v in obj["sheet_propagation"].items()}
-        s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    print(s[:max_bytes])
-
-def in_root(p_real: str) -> bool:
-    if cfg.get("allowed_root") in (None, "", "/"):
-        return True
-    for base in (allowed_root, os.path.realpath("/tmp")):
-        try:
-            if os.path.commonpath([base, p_real]) == base:
-                return True
-        except ValueError:
-            continue
-    return False
-
-if not in_root(str(src)):
-    emit({"status": "error", "error": f"path outside allowed workspace root: {src_raw}"})
-    sys.exit(0)
-if not src.exists() or not src.is_file():
-    emit({"status": "error", "error": f"file not found: {src_raw}"})
-    sys.exit(0)
 
 try:
     import openpyxl
@@ -758,6 +1052,7 @@ RATE_QTY_RE = re.compile(
     re.I,
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
+NONDET_VOLATILE_RE = re.compile(r"\b(?:RAND|RANDBETWEEN|NOW|TODAY)\s*\(", re.I)
 
 def is_formula_cell(cell) -> bool:
     v = cell.value
@@ -818,47 +1113,67 @@ def snap_workbook(wb_f, wb_v, orig_formula_coords=None):
                     vals[(s, cf.coordinate)] = cv.value
     return vals, errs
 
-# 1. Inventory formulas from ORIGINAL workbook on disk BEFORE LibreOffice (H13).
-try:
-    wb_of = openpyxl.load_workbook(src, data_only=False)
-    wb_ov = openpyxl.load_workbook(src, data_only=True)
-except Exception as exc:
-    emit({"status": "error", "error": f"openpyxl load failed: {exc}"})
-    sys.exit(0)
-
-orig_formulas = {}
-disk_uncached = 0
-chartsheets = []
-for s in wb_of.sheetnames:
-    ws_f, ws_v = wb_of[s], wb_ov[s]
-    if not hasattr(ws_f, "iter_rows"):
-        chartsheets.append(s)
-        continue
-    for row_f, row_v in zip(ws_f.iter_rows(), ws_v.iter_rows()):
-        for cf, cv in zip(row_f, row_v):
-            if is_formula_cell(cf):
-                orig_formulas[(s, cf.coordinate)] = formula_text(cf)
-                if cv.value is None:
-                    disk_uncached += 1
-
-lo_avail = shutil.which("libreoffice") is not None
-lo_status = "ok" if lo_avail else "missing"
-errors, hardcoded, lost_formulas = [], [], []
-sheet_prop = {}
-untested_sheets = []
-any_prop = False
-dead_sheets = []
-timed_out = False
+def vals_differ(bv, pv) -> bool:
+    if isinstance(bv, (int, float)) and isinstance(pv, (int, float)) and not isinstance(bv, bool) and not isinstance(pv, bool):
+        if math.isfinite(float(bv)) and math.isfinite(float(pv)):
+            return abs(float(pv) - float(bv)) > max(1e-6, 1e-6 * abs(float(bv)))
+        return bv != pv
+    return bv != pv and not (bv is None and pv is None)
 
 with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_xlsx_") as tmp:
+    os.chmod(tmp, 0o700)
     tmp_p = Path(tmp)
+    snap_xlsx = tmp_p / "delivered.xlsx"
+    real_src, src_sha, _, _, snap_err = snapshot_confined_file(src_raw, allowed_root_raw, snap_xlsx)
+    if snap_err:
+        emit({"status": "error", "error": snap_err})
+        sys.exit(0)
+
+    try:
+        wb_of = openpyxl.load_workbook(snap_xlsx, data_only=False)
+        wb_ov = openpyxl.load_workbook(snap_xlsx, data_only=True)
+    except Exception as exc:
+        emit({"status": "error", "error": f"openpyxl load failed: {exc}"})
+        sys.exit(0)
+
+    orig_formulas = {}
+    nondet_volatile_coords = set()
+    disk_uncached = 0
+    chartsheets = []
+    for s in wb_of.sheetnames:
+        ws_f, ws_v = wb_of[s], wb_ov[s]
+        if not hasattr(ws_f, "iter_rows"):
+            chartsheets.append(s)
+            continue
+        for row_f, row_v in zip(ws_f.iter_rows(), ws_v.iter_rows()):
+            for cf, cv in zip(row_f, row_v):
+                if is_formula_cell(cf):
+                    ftxt = formula_text(cf)
+                    orig_formulas[(s, cf.coordinate)] = ftxt
+                    if NONDET_VOLATILE_RE.search(ftxt):
+                        nondet_volatile_coords.add((s, cf.coordinate))
+                    if cv.value is None:
+                        disk_uncached += 1
+
+    lo_avail = shutil.which("libreoffice") is not None
+    lo_status = "ok" if lo_avail else "missing"
+    errors, hardcoded, lost_formulas = [], [], []
+    sheet_prop = {}
+    untested_sheets = []
+    truncated_col_sheets = []
+    skipped_input_counts = {"header_skipped": 0, "capped_per_sheet": 0}
+    unstable_coords = set()
+    any_prop = False
+    dead_sheets = []
+    non_prop_sheets = []
+    timed_out = False
+
     wb_f, wb_v = wb_of, wb_ov
     if lo_avail:
         bdir = tmp_p / "base"
         bdir.mkdir()
-        bcopy = bdir / src.name
+        bcopy = bdir / "delivered.xlsx"
         try:
-            # Save baseline through openpyxl too so round-trip matches perturb path (M27).
             wb_of.save(bcopy)
             rec_base, st = recalc_lo(bcopy, bdir / "out")
             lo_status = st
@@ -872,23 +1187,47 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_xlsx_") as tmp:
             errors.append(f"Temp I/O error: {exc}")
             lo_avail = False
 
-    # Detect any original formula lost during LibreOffice recalculation (H13).
+    # Detect ANY original formula lost during LibreOffice recalculation — INCLUDING disappeared sheets!
     if lo_avail:
         for (s, coord), ftxt in orig_formulas.items():
-            if s in wb_f.sheetnames and hasattr(wb_f[s], "iter_rows"):
-                if not is_formula_cell(wb_f[s][coord]):
-                    lost_formulas.append(f"{s}!{coord} ({ftxt[:60]})")
+            if s not in wb_f.sheetnames or not hasattr(wb_f[s], "iter_rows"):
+                lost_formulas.append(f"{s}!{coord} (sheet_missing; was {ftxt[:50]})")
+            elif not is_formula_cell(wb_f[s][coord]):
+                lost_formulas.append(f"{s}!{coord} ({ftxt[:60]})")
 
     base_snap, base_errs = snap_workbook(wb_f, wb_v, set(orig_formulas.keys()))
     errors.extend(base_errs)
+
+    # Unperturbed control recalc to identify unstable/volatile cells that shift with zero input changes.
+    if orig_formulas and req_live and lo_avail and (deadline - time.monotonic() > 28.0):
+        cdir = tmp_p / "ctrl"
+        cdir.mkdir()
+        ccopy = cdir / "delivered.xlsx"
+        try:
+            wb_of.save(ccopy)
+            rec_ctrl, cst = recalc_lo(ccopy, cdir / "out")
+            if rec_ctrl is not None:
+                wb_cf = openpyxl.load_workbook(rec_ctrl, data_only=False)
+                wb_cv = openpyxl.load_workbook(rec_ctrl, data_only=True)
+                csnap, _ = snap_workbook(wb_cf, wb_cv, set(orig_formulas.keys()))
+                wb_cf.close()
+                wb_cv.close()
+                for k, bv in base_snap.items():
+                    if k in csnap and vals_differ(bv, csnap[k]):
+                        unstable_coords.add(k)
+        except Exception:
+            pass
+        finally:
+            shutil.rmtree(cdir, ignore_errors=True)
 
     inputs_by_sheet = {}
     for s in wb_of.sheetnames:
         ws_of = wb_of[s]
         if not hasattr(ws_of, "iter_rows"):
             continue
+        if (ws_of.max_column or 0) > 200:
+            truncated_col_sheets.append(s)
         ws_v = wb_v[s] if s in wb_v.sheetnames else wb_ov[s]
-        # Scan up to first 3 rows for column headers
         hdrs = {}
         for hr in range(1, min(4, ws_of.max_row + 1)):
             for c in range(1, min(ws_of.max_column + 1, 200)):
@@ -908,13 +1247,19 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_xlsx_") as tmp:
                         errors.append(f"{s}!{coord}: None after recalc")
                     continue
                 fv = cf.value
-                if r_idx >= 2 and isinstance(fv, (int, float)) and not isinstance(fv, bool) and math.isfinite(float(fv)):
+                if isinstance(fv, (int, float)) and not isinstance(fv, bool) and math.isfinite(float(fv)):
                     hdr = hdrs.get(cf.column, "")
                     if is_tot or CALC_COL_RE.search(hdr):
-                        hardcoded.append(f"{s}!{coord} (hdr={hdr[:30]!r}, val={fv})")
-                    elif not SKIP_INPUT_RE.search(hdr) and fv != 0:
+                        if r_idx >= 2:
+                            hardcoded.append(f"{s}!{coord} (hdr={hdr[:30]!r}, val={fv})")
+                    elif SKIP_INPUT_RE.search(hdr):
+                        skipped_input_counts["header_skipped"] += 1
+                    else:
+                        # Include numeric 0 and row-1 numeric parameter cells!
                         s_inputs.append((cf.row, cf.column, fv))
         if s_inputs:
+            if len(s_inputs) > 12:
+                skipped_input_counts["capped_per_sheet"] += len(s_inputs) - 12
             inputs_by_sheet[s] = s_inputs[:12]
 
     ordered_sheets = sorted(
@@ -925,6 +1270,8 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_xlsx_") as tmp:
     if len(ordered_sheets) > max_sheets:
         untested_sheets.extend(ordered_sheets[max_sheets:])
         ordered_sheets = ordered_sheets[:max_sheets]
+
+    volatile_excl = unstable_coords | nondet_volatile_coords
 
     if orig_formulas and req_live and lo_avail:
         for idx, s in enumerate(ordered_sheets):
@@ -937,12 +1284,12 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_xlsx_") as tmp:
             shutil.rmtree(pdir, ignore_errors=True)
             pdir.mkdir()
             try:
-                pfile = pdir / src.name
-                wb_p = openpyxl.load_workbook(src, data_only=False)
+                pfile = pdir / "delivered.xlsx"
+                wb_p = openpyxl.load_workbook(snap_xlsx, data_only=False)
                 ws_p = wb_p[s]
                 for r, c, orig in cells:
                     if isinstance(orig, int) and not isinstance(orig, bool):
-                        step = max(1, int(round(abs(orig) * 0.1)))
+                        step = max(1, int(round(abs(orig) * 0.1))) if orig != 0 else 1
                         ws_p.cell(r, c).value = orig + (step if orig >= 0 else -step)
                     else:
                         fval = float(orig)
@@ -964,25 +1311,28 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_xlsx_") as tmp:
                 wb_pv.close()
                 new_errs = [e for e in perrs if e not in base_errs]
                 changed_same, changed_cross = 0, 0
+                missing_coords, skipped_vol = 0, 0
                 for (sh, co), bv in base_snap.items():
-                    pv = psnap.get((sh, co))
-                    diff = False
-                    if isinstance(bv, (int, float)) and isinstance(pv, (int, float)):
-                        if math.isfinite(bv) and math.isfinite(pv):
-                            diff = abs(pv - bv) > max(1e-6, 1e-6 * abs(bv))
-                    elif bv != pv and not (bv is None and pv is None):
-                        diff = True
-                    if diff:
+                    if (sh, co) in volatile_excl:
+                        skipped_vol += 1
+                        continue
+                    if (sh, co) not in psnap:
+                        missing_coords += 1
+                        continue
+                    pv = psnap[(sh, co)]
+                    if vals_differ(bv, pv):
                         if sh == s:
                             changed_same += 1
                         else:
                             changed_cross += 1
                 total_changed = changed_same + changed_cross
-                ok_prop = total_changed > 0 and len(new_errs) == 0
+                ok_prop = (total_changed > 0 and len(new_errs) == 0 and missing_coords == 0)
                 sheet_prop[s] = {
                     "perturbed_inputs": len(cells),
                     "changed_same_sheet": changed_same,
                     "changed_cross_sheet": changed_cross,
+                    "skipped_volatile_or_unstable": skipped_vol,
+                    "missing_coords_on_perturb": missing_coords,
                     "new_errors_on_perturb": len(new_errs),
                     "propagates": ok_prop,
                 }
@@ -994,48 +1344,77 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_xlsx_") as tmp:
                 sheet_prop[s] = {"error": str(exc)[:150], "propagates": False}
             finally:
                 shutil.rmtree(pdir, ignore_errors=True)
+        non_prop_sheets = sorted(s for s, info in sheet_prop.items() if not info.get("propagates"))
         dead_sheets = [
-            s for s, info in sheet_prop.items()
-            if not info.get("propagates") and (RATE_QTY_RE.search(s) or SUMMARY_SHEET_RE.search(s))
+            s for s in non_prop_sheets
+            if RATE_QTY_RE.search(s) or SUMMARY_SHEET_RE.search(s)
         ]
 
-wb_of.close()
-wb_ov.close()
+    sheets_list = list(wb_of.sheetnames)
+    wb_of.close()
+    wb_ov.close()
 
-out = {
-    "status": "timed_out" if timed_out else ("ok" if not errors else "issues_found"),
-    "file": str(src),
-    "sheets": wb_of.sheetnames,
-    "chartsheets": chartsheets,
-    "libreoffice_status": lo_status,
-    "libreoffice_recalculated": lo_avail,
-    "has_formulas": len(orig_formulas) > 0,
-    "formula_count": len(orig_formulas),
-    "lost_formulas_after_recalc_count": len(lost_formulas),
-    "lost_formulas_after_recalc": lost_formulas[:15],
-    "disk_uncached_formulas": disk_uncached,
-    "excel_error_count": len(errors),
-    "excel_errors": errors[:25],
-    "hardcoded_total_count": len(hardcoded),
-    "hardcoded_total_suspects": hardcoded[:25],
-    "propagates": (any_prop and len(dead_sheets) == 0 and len(lost_formulas) == 0) if (req_live and lo_avail and orig_formulas) else None,
-    "dead_input_sheets": dead_sheets,
-    "untested_sheets": sorted(set(untested_sheets)),
-    "sheet_propagation": sheet_prop,
-}
-emit(out)
+    is_complete = (
+        not timed_out
+        and (
+            not req_live
+            or (lo_avail and len(untested_sheets) == 0 and len(truncated_col_sheets) == 0)
+        )
+    )
+    has_issues = (
+        len(errors) > 0
+        or len(lost_formulas) > 0
+        or (req_live and len(orig_formulas) == 0)
+        or (req_live and lo_avail and len(orig_formulas) > 0 and (not any_prop or len(dead_sheets) > 0))
+    )
+    if timed_out:
+        final_status = "timed_out"
+    elif has_issues:
+        final_status = "issues_found"
+    elif not is_complete:
+        final_status = "incomplete"
+    else:
+        final_status = "ok"
+
+    out = {
+        "status": final_status,
+        "file": real_src,
+        "sha256": src_sha,
+        "sheets": sheets_list,
+        "chartsheets": chartsheets,
+        "libreoffice_status": lo_status,
+        "libreoffice_recalculated": lo_avail,
+        "has_formulas": len(orig_formulas) > 0,
+        "formula_count": len(orig_formulas),
+        "volatile_or_unstable_formula_count": len(volatile_excl),
+        "lost_formulas_after_recalc_count": len(lost_formulas),
+        "lost_formulas_after_recalc": lost_formulas[:15],
+        "disk_uncached_formulas": disk_uncached,
+        "excel_error_count": len(errors),
+        "excel_errors": errors[:25],
+        "hardcoded_total_count": len(hardcoded),
+        "hardcoded_total_suspects": hardcoded[:25],
+        "propagates": (
+            any_prop and len(dead_sheets) == 0 and len(lost_formulas) == 0
+        ) if (req_live and lo_avail and orig_formulas) else None,
+        "dead_input_sheets": dead_sheets,
+        "non_propagating_sheets": non_prop_sheets,
+        "untested_sheets": sorted(set(untested_sheets)),
+        "truncated_column_sheets": truncated_col_sheets,
+        "skipped_input_counts": skipped_input_counts,
+        "sheet_propagation": sheet_prop,
+    }
+    emit(out)
 """
 
-_IFC_3D_SCRIPT = r"""
-import hashlib, json, math, os, shutil, subprocess, sys, tempfile, time
+_IFC_3D_SCRIPT = _COMMON_PAYLOAD_HELPERS + r"""
+import math, shutil, subprocess, tempfile, time
 from collections import defaultdict
-from pathlib import Path
 
 cfg = json.loads(sys.argv[1])
-allowed_root = os.path.realpath(cfg.get("allowed_root") or "/")
+allowed_root_raw = cfg.get("allowed_root")
 read_only = bool(cfg.get("read_only", False))
 ifc_raw = cfg["ifc_path"]
-ifc_path = Path(os.path.realpath(ifc_raw))
 gen_script = cfg.get("generator_script")
 check_det = bool(cfg.get("check_determinism", False))
 tol_mm = float(cfg.get("clash_tolerance_mm", 2.0))
@@ -1048,47 +1427,8 @@ script_to = int(cfg.get("script_timeout_sec", 120))
 budget_sec = float(cfg.get("budget_sec", 240.0))
 deadline = time.monotonic() + max(30.0, budget_sec)
 
-def emit(obj, max_bytes=80000):
-    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(s.encode("utf-8")) <= max_bytes:
-        print(s)
-        return
-    obj = dict(obj)
-    obj["output_truncated_samples"] = True
-    for k in (
-        "bvh_penetration_clashes", "bvh_touching_examples",
-        "stacked_headroom_violations", "clear_height_band_elements",
-        "upper_boundary_violations", "underfloor_plenum_violations",
-        "sprinkler_zone_violations",
-    ):
-        if isinstance(obj.get(k), list) and len(obj[k]) > 8:
-            obj[k] = obj[k][:8]
-    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(s.encode("utf-8")) > max_bytes and isinstance(obj.get("z_envelope_by_group"), dict):
-        items = list(obj["z_envelope_by_group"].items())[:25]
-        obj["z_envelope_by_group"] = dict(items)
-        s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    print(s[:max_bytes])
-
-def in_root(p_real: str) -> bool:
-    if cfg.get("allowed_root") in (None, "", "/"):
-        return True
-    for base in (allowed_root, os.path.realpath("/tmp")):
-        try:
-            if os.path.commonpath([base, p_real]) == base:
-                return True
-        except ValueError:
-            continue
-    return False
-
 if read_only and gen_script:
     emit({"status": "error", "error": "generator_script is disabled in read-only Auditor mode; audit ifc_path directly."})
-    sys.exit(0)
-if not in_root(str(ifc_path)):
-    emit({"status": "error", "error": f"ifc_path outside allowed workspace root: {ifc_raw}"})
-    sys.exit(0)
-if not ifc_path.exists() or not ifc_path.is_file():
-    emit({"status": "error", "error": f"IFC file not found: {ifc_raw}"})
     sys.exit(0)
 
 try:
@@ -1099,6 +1439,15 @@ try:
 except ImportError as exc:
     emit({"status": "error", "error": f"IFC stack unavailable: {exc}"})
     sys.exit(0)
+
+try:
+    import ifcopenshell.util.placement as _ifc_placement
+except Exception:
+    _ifc_placement = None
+try:
+    import ifcopenshell.util.element as _ifc_element
+except Exception:
+    _ifc_element = None
 
 MEP_DIST = {
     "IfcCableCarrierSegment", "IfcCableSegment", "IfcPipeSegment", "IfcDuctSegment",
@@ -1129,561 +1478,853 @@ def stream_header_norm_sha256(p: Path) -> str:
             h.update(raw_ln)
     return h.hexdigest()
 
-report = {
-    "ifc_file": str(ifc_path),
-    "ifc_sha256": stream_sha256(ifc_path),
-}
-
-# Engineer-only optional determinism comparison (NEVER skips auditing ifc_path! H12).
-if gen_script and not read_only:
-    gpath = Path(os.path.realpath(gen_script))
-    if not in_root(str(gpath)) or not gpath.exists():
-        report["generator"] = {"error": f"generator_script not accessible: {gen_script}"}
-    else:
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_ifcgen_") as gtmp:
-            gtmp_p = Path(gtmp)
-            out1 = gtmp_p / "gen_run1.ifc"
-            rem1 = max(10, int(min(script_to, max(10.0, deadline - time.monotonic() - 40.0))))
-            t0 = time.monotonic()
-            try:
-                r1 = subprocess.run(
-                    [sys.executable, str(gpath), str(out1)],
-                    capture_output=True, text=True, timeout=rem1,
-                    env={**os.environ, "PYTHONHASHSEED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
-                )
-                dt1 = round(time.monotonic() - t0, 2)
-                g_ok = r1.returncode == 0 and out1.exists() and out1.stat().st_size > 0
-                report["generator"] = {
-                    "script": str(gpath),
-                    "exit_code": r1.returncode,
-                    "seconds": dt1,
-                    "matches_delivered_sha256": (g_ok and stream_sha256(out1) == report["ifc_sha256"]),
-                    "matches_delivered_excl_filename": (g_ok and stream_header_norm_sha256(out1) == stream_header_norm_sha256(ifc_path)),
-                    "stderr_tail": (r1.stderr or "")[-400:],
-                }
-                if g_ok and check_det and (deadline - time.monotonic() > 35.0):
-                    out2 = gtmp_p / "gen_run2.ifc"
-                    rem2 = max(10, int(min(script_to, deadline - time.monotonic() - 25.0)))
-                    r2 = subprocess.run(
-                        [sys.executable, str(gpath), str(out2)],
-                        capture_output=True, text=True, timeout=rem2,
-                        env={**os.environ, "PYTHONHASHSEED": "42", "PYTHONDONTWRITEBYTECODE": "1"},
-                    )
-                    g2_ok = r2.returncode == 0 and out2.exists() and out2.stat().st_size > 0
-                    report["determinism"] = {
-                        "run2_exit_code": r2.returncode,
-                        "sha256_exact_match": (g2_ok and stream_sha256(out1) == stream_sha256(out2)),
-                        "sha256_excl_filename_match": (g2_ok and stream_header_norm_sha256(out1) == stream_header_norm_sha256(out2)),
-                    }
-            except subprocess.TimeoutExpired:
-                report["generator"] = {"script": str(gpath), "status": "timed_out"}
-
-model = ifcopenshell.open(str(ifc_path))
-schema_id = str(getattr(model, "schema_identifier", None) or model.schema or "").upper()
-scale = ifcopenshell.util.unit.calculate_unit_scale(model)
-
-# Length unit declaration check (M29)
-has_length_unit = False
-for ua in model.by_type("IfcUnitAssignment"):
-    for u in (ua.Units or []):
-        if getattr(u, "UnitType", None) == "LENGTHUNIT":
-            has_length_unit = True
-            break
-
-# Safe EXPRESS validation from /tmp cwd on allowlisted schemas only (C3, M29).
-schema_errors, express_errors = [], []
-validation_status = "unsupported"
-if schema_id in ALLOWLIST_SCHEMAS:
-    try:
-        import ifcopenshell.validate as ifc_val
-        class _CapLog:
-            def debug(self, msg, *a): pass
-            def info(self, msg, *a): pass
-            def warning(self, msg, *a): pass
-            def log(self, lvl, msg, *a): pass
-            def critical(self, msg, *a):
-                if len(schema_errors) < 50:
-                    schema_errors.append(str(msg) % a if a else str(msg))
-            def error(self, msg, *a):
-                txt = str(msg) % a if a else str(msg)
-                if "rule" in txt.lower() or "where" in txt.lower():
-                    if len(express_errors) < 50:
-                        express_errors.append(txt)
-                elif len(schema_errors) < 50:
-                    schema_errors.append(txt)
-        old_cwd = os.getcwd()
-        try:
-            os.chdir("/tmp")
-            ifc_val.validate(model, _CapLog(), express_rules=True)
-            validation_status = "errors" if (schema_errors or express_errors) else "ok"
-        finally:
-            os.chdir(old_cwd)
-    except Exception as exc:
-        validation_status = f"unsupported:{type(exc).__name__}:{str(exc)[:100]}"
-
-# Full 2D profile point check (Position, OuterCurve, InnerCurves, IndexedPolyCurve) (M29).
-bad_profiles = []
-def _check_curve_2d(prof_id, label, curve):
-    if curve is None:
-        return
-    pts = getattr(curve, "Points", None)
-    if pts is not None:
-        coord_list = getattr(pts, "CoordList", None)
-        if coord_list is not None:
-            for pt in coord_list:
-                if len(pt) != 2:
-                    bad_profiles.append(f"#{prof_id} {label} CoordList dim={len(pt)}")
-                    return
-        else:
-            for pt in pts:
-                if len(getattr(pt, "Coordinates", ())) != 2:
-                    bad_profiles.append(f"#{prof_id} {label} point dim!=2")
-                    return
-
-for prof in model.by_type("IfcProfileDef"):
-    pos = getattr(prof, "Position", None)
-    if pos and getattr(pos, "Location", None):
-        coords = getattr(pos.Location, "Coordinates", ())
-        if len(coords) != 2:
-            bad_profiles.append(f"#{prof.id()} Position.Location dim={len(coords)}")
-    _check_curve_2d(prof.id(), "OuterCurve", getattr(prof, "OuterCurve", None))
-    for ic in (getattr(prof, "InnerCurves", None) or []):
-        _check_curve_2d(prof.id(), "InnerCurve", ic)
-
-# Build intentional IFC connection set so pipe-to-fitting / opening-to-host
-# interfaces are reported separately rather than as design clashes (H6).
-connected_pairs = set()
-def _mark_conn(e1, e2):
-    if e1 is not None and e2 is not None and e1.id() != e2.id():
-        connected_pairs.add((min(e1.id(), e2.id()), max(e1.id(), e2.id())))
-
-port_owner = {}
-for rel in model.by_type("IfcRelNests"):
-    own = getattr(rel, "RelatingObject", None)
-    for sub in (getattr(rel, "RelatedObjects", None) or []):
-        if sub.is_a("IfcDistributionPort"):
-            port_owner[sub.id()] = own
-        else:
-            _mark_conn(own, sub)
-for rel in model.by_type("IfcRelConnectsPortToElement"):
-    p = getattr(rel, "RelatingPort", None)
-    el = getattr(rel, "RelatedElement", None)
-    if p is not None and el is not None:
-        port_owner[p.id()] = el
-for rel in model.by_type("IfcRelConnectsPorts"):
-    p1 = getattr(rel, "RelatingPort", None)
-    p2 = getattr(rel, "RelatedPort", None)
-    if p1 is not None and p2 is not None:
-        _mark_conn(port_owner.get(p1.id()), port_owner.get(p2.id()))
-for rel in model.by_type("IfcRelConnectsElements"):
-    _mark_conn(getattr(rel, "RelatingElement", None), getattr(rel, "RelatedElement", None))
-for rel in model.by_type("IfcRelAggregates"):
-    own = getattr(rel, "RelatingObject", None)
-    for sub in (getattr(rel, "RelatedObjects", None) or []):
-        _mark_conn(own, sub)
-opening_host = {}
-for rel in model.by_type("IfcRelVoidsElement"):
-    host = getattr(rel, "RelatingBuildingElement", None)
-    op = getattr(rel, "RelatedOpeningElement", None)
-    if host is not None and op is not None:
-        opening_host[op.id()] = host
-for rel in model.by_type("IfcRelFillsElement"):
-    op = getattr(rel, "RelatingOpeningElement", None)
-    fill = getattr(rel, "RelatedBuildingElement", None)
-    if op is not None and fill is not None:
-        _mark_conn(opening_host.get(op.id()), fill)
-
-# Track expected products with Body representations to detect silent mesh misses (H7).
-expected_body_ids = set()
-for prod in model.by_type("IfcProduct"):
-    if prod.is_a("IfcOpeningElement") or prod.is_a("IfcSpace") or prod.is_a("IfcSpatialStructureElement"):
-        continue
-    rep = getattr(prod, "Representation", None)
-    if rep and getattr(rep, "Representations", None):
-        if any(getattr(r, "RepresentationIdentifier", "") in ("Body", "Facetation", "Surface") for r in rep.Representations):
-            expected_body_ids.add(prod.id())
-
-settings = ifcopenshell.geom.settings()
-settings.set(settings.USE_WORLD_COORDS, True)
-try:
-    settings.set(settings.CONVERT_BACK_UNITS, False)
-except Exception:
-    try:
-        settings.set("convert-back-units", False)
-    except Exception:
-        pass
-
-n_threads = min(2, os.cpu_count() or 1)
-it = ifcopenshell.geom.iterator(settings, model, n_threads)
-tree = ifcopenshell.geom.tree()
-
-meta, prods = {}, []
-failed_shapes = 0
-init_ok = bool(it.initialize())
-if init_ok:
-    while True:
-        try:
-            sh = it.get()
-            e = model.by_id(sh.id)
-            if not (e.is_a("IfcOpeningElement") or e.is_a("IfcSpace")):
-                tree.add_element(sh)
-                verts_mm = np.asarray(sh.geometry.verts, dtype=float).reshape(-1, 3) * 1000.0
-                if len(verts_mm):
-                    meta[e.id()] = {
-                        "id": e.id(),
-                        "guid": str(getattr(e, "GlobalId", "") or ""),
-                        "cls": e.is_a(),
-                        "otype": str(getattr(e, "ObjectType", None) or ""),
-                        "name": e.Name or f"#{e.id()}",
-                        "lo": verts_mm.min(0),
-                        "hi": verts_mm.max(0),
-                    }
-                    prods.append(e)
-        except Exception:
-            failed_shapes += 1
-        if not it.next():
-            break
-
-missing_geom_ids = sorted(expected_body_ids - set(meta.keys()))
-geometry_status = "complete" if (init_ok and failed_shapes == 0 and len(missing_geom_ids) == 0) else "incomplete"
-
-# STEP-ID safe clash extraction (fixes broken c.a.get_guid() on IfcOpenShell 0.8.0! H4).
-def _node_step_id(node):
-    if hasattr(node, "id"):
-        v = node.id() if callable(node.id) else node.id
-        if isinstance(v, int):
-            return v
-    if hasattr(node, "get_guid"):
-        el = model.by_guid(node.get_guid())
-        if el is not None:
-            return el.id()
-    return None
-
-def _extract_clash_pairs(raw_list):
-    pairs = {}
-    unresolved = 0
-    for c in raw_list:
-        try:
-            ia = _node_step_id(c.a)
-            ib = _node_step_id(c.b)
-            if ia is None or ib is None or ia == ib or ia not in meta or ib not in meta:
-                unresolved += 1
-                continue
-            key = (min(ia, ib), max(ia, ib))
-            ctype = str(getattr(c, "clash_type", "") or "")
-            dist = getattr(c, "distance", None)
-            dist_mm = round(float(dist) * 1000.0, 2) if isinstance(dist, (int, float)) and math.isfinite(float(dist)) else None
-            if key not in pairs:
-                pairs[key] = {"clash_type": ctype, "distance_mm": dist_mm}
-        except Exception:
-            unresolved += 1
-    return pairs, unresolved
-
-def fmt_pair(i, j, extra=None):
-    a, b = meta[i], meta[j]
-    gap = np.maximum(0.0, np.maximum(a["lo"] - b["hi"], b["lo"] - a["hi"]))
-    d = {
-        "a": f"#{a['id']}:{a['cls']}:{a['name']}",
-        "a_guid": a["guid"],
-        "b": f"#{b['id']}:{b['cls']}:{b['name']}",
-        "b_guid": b["guid"],
-        "aabb_gap_xyz_mm": [round(float(x), 2) for x in gap],
+def _has_bundled_express_rules(schema_name: str) -> bool:
+    # Verify EXPRESS rule module exists inside the trusted ifcopenshell install dir
+    # so rule_executor never searches or compiles untrusted files from CWD.
+    pkg_dir = Path(ifcopenshell.__file__).resolve().parent
+    rules_dir = pkg_dir / "express" / "rules"
+    if not rules_dir.is_dir():
+        return False
+    cands = {
+        f"{schema_name}.py",
+        f"{schema_name.lower()}.py",
+        f"{schema_name}_rules.py",
+        f"{schema_name.lower()}_rules.py",
     }
-    if extra:
-        if extra.get("clash_type"):
-            d["clash_type"] = extra["clash_type"]
-        if extra.get("distance_mm") is not None:
-            d["distance_mm"] = extra["distance_mm"]
-    return d
-
-pen_pairs, pen_unres, pen_status = {}, 0, "ok"
-col_pairs, col_unres, col_status = {}, 0, "ok"
-bvh_note = ""
-
-if not prods:
-    pen_status = col_status = "empty_geometry"
-else:
     try:
-        raw_pen = tree.clash_intersection_many(prods, prods, tolerance=tol_mm / 1000.0, check_all=True)
-        pen_pairs, pen_unres = _extract_clash_pairs(raw_pen)
-    except Exception as exc:
-        pen_status = f"error:{type(exc).__name__}"
-        bvh_note += f"intersection_err:{exc}; "
+        for entry in rules_dir.iterdir():
+            if entry.is_file() and entry.name in cands:
+                real_e = entry.resolve()
+                if os.path.commonpath([str(pkg_dir), str(real_e)]) == str(pkg_dir):
+                    return True
+    except OSError:
+        return False
+    return False
 
-    try:
-        # Use allow_touching=True so surface contacts ARE reported by IfcOpenShell (H5),
-        # then separate intentional connected_pairs from unexpected touching contacts.
-        raw_col = tree.clash_collision_many(prods, prods, allow_touching=True)
-        col_pairs, col_unres = _extract_clash_pairs(raw_col)
-    except Exception as exc:
-        col_status = f"error:{type(exc).__name__}"
-        bvh_note += f"collision_err:{exc}; "
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_ifc_snap_") as snap_tmp:
+    os.chmod(snap_tmp, 0o700)
+    snap_path = Path(snap_tmp) / "delivered.ifc"
+    real_ifc, ifc_sha, ifc_hdr_sha, _, snap_err = snapshot_confined_file(
+        ifc_raw, allowed_root_raw, snap_path, hash_ifc_header_norm=True
+    )
+    if snap_err:
+        emit({"status": "error", "error": snap_err})
+        sys.exit(0)
 
-pen_design = {k: v for k, v in pen_pairs.items() if k not in connected_pairs}
-touch_design = {k: v for k, v in col_pairs.items() if k not in pen_pairs and k not in connected_pairs}
-conn_excluded = len((set(pen_pairs.keys()) | set(col_pairs.keys())) & connected_pairs)
+    report = {
+        "ifc_file": real_ifc,
+        "ifc_sha256": ifc_sha,
+        "ifcopenshell_version": str(getattr(ifcopenshell, "__version__", "unknown")),
+    }
 
-touch_by_cls = defaultdict(int)
-for i, j in touch_design:
-    c1, c2 = sorted((meta[i]["cls"], meta[j]["cls"]))
-    touch_by_cls[f"{c1} x {c2}"] += 1
+    # Engineer-only optional determinism comparison (compares against exact snapshotted hash!).
+    if gen_script and not read_only:
+        g_real, _, g_err = resolve_confined(
+            gen_script, allowed_root_raw, expect="file", allow_tmp_work=True
+        )
+        if g_err:
+            report["generator"] = {"error": f"generator_script rejected: {g_err}"}
+        else:
+            with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_ifcgen_") as gtmp:
+                os.chmod(gtmp, 0o700)
+                gtmp_p = Path(gtmp)
+                out1 = gtmp_p / "gen_run1.ifc"
+                rem1 = max(10, int(min(script_to, max(10.0, deadline - time.monotonic() - 40.0))))
+                t0 = time.monotonic()
+                try:
+                    r1 = subprocess.run(
+                        [sys.executable, g_real, str(out1)],
+                        capture_output=True, text=True, timeout=rem1,
+                        env={**os.environ, "PYTHONHASHSEED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                    dt1 = round(time.monotonic() - t0, 2)
+                    g_ok = r1.returncode == 0 and out1.exists() and out1.stat().st_size > 0
+                    report["generator"] = {
+                        "script": g_real,
+                        "exit_code": r1.returncode,
+                        "seconds": dt1,
+                        "matches_delivered_sha256": (g_ok and stream_sha256(out1) == ifc_sha),
+                        "matches_delivered_excl_filename": (g_ok and stream_header_norm_sha256(out1) == ifc_hdr_sha),
+                        "stderr_tail": (r1.stderr or "")[-400:],
+                    }
+                    if g_ok and check_det and (deadline - time.monotonic() > 35.0):
+                        out2 = gtmp_p / "gen_run2.ifc"
+                        rem2 = max(10, int(min(script_to, deadline - time.monotonic() - 25.0)))
+                        r2 = subprocess.run(
+                            [sys.executable, g_real, str(out2)],
+                            capture_output=True, text=True, timeout=rem2,
+                            env={**os.environ, "PYTHONHASHSEED": "42", "PYTHONDONTWRITEBYTECODE": "1"},
+                        )
+                        g2_ok = r2.returncode == 0 and out2.exists() and out2.stat().st_size > 0
+                        report["determinism"] = {
+                            "run2_exit_code": r2.returncode,
+                            "sha256_exact_match": (g2_ok and stream_sha256(out1) == stream_sha256(out2)),
+                            "sha256_excl_filename_match": (g2_ok and stream_header_norm_sha256(out1) == stream_header_norm_sha256(out2)),
+                        }
+                except subprocess.TimeoutExpired:
+                    report["generator"] = {"script": g_real, "status": "timed_out"}
 
-# Spatial-indexed stacked-run vertical clearance check (avoids O(N^2) blowup & 0..1mm blindspot! H9, H11).
-runs = [m for m in meta.values() if m["cls"] in MEP_DIST]
-cell_sz = 2000.0
-grid = defaultdict(list)
-for idx, r in enumerate(runs):
-    gx0, gx1 = int(math.floor(r["lo"][0] / cell_sz)), int(math.floor(r["hi"][0] / cell_sz))
-    gy0, gy1 = int(math.floor(r["lo"][1] / cell_sz)), int(math.floor(r["hi"][1] / cell_sz))
-    # Cap huge elements to at most 400 grid cells
-    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 400:
-        grid[("_GLOBAL_", 0)].append(idx)
-    else:
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                grid[(gx, gy)].append(idx)
+    model = ifcopenshell.open(str(snap_path))
+    schema_id = str(getattr(model, "schema_identifier", None) or model.schema or "").upper()
+    scale = float(ifcopenshell.util.unit.calculate_unit_scale(model))
 
-seen_run_pairs = set()
-stack_viols = []
-headroom_complete = True
-max_pair_checks = 200_000
-pair_checks = 0
-global_idxs = grid.get(("_GLOBAL_", 0), [])
-for cell_key, idxs in grid.items():
-    if cell_key == ("_GLOBAL_", 0):
-        continue
-    cand = idxs + global_idxs
-    for p1 in range(len(cand)):
-        ia = cand[p1]
-        for p2 in range(p1 + 1, len(cand)):
-            ib = cand[p2]
-            if ia == ib:
-                continue
-            pk = (min(ia, ib), max(ia, ib))
-            if pk in seen_run_pairs:
-                continue
-            seen_run_pairs.add(pk)
-            pair_checks += 1
-            if pair_checks > max_pair_checks:
-                headroom_complete = False
+    has_length_unit = False
+    for ua in model.by_type("IfcUnitAssignment"):
+        for u in (ua.Units or []):
+            if getattr(u, "UnitType", None) == "LENGTHUNIT":
+                has_length_unit = True
                 break
-            a, b = runs[ia], runs[ib]
-            if (min(a["id"], b["id"]), max(a["id"], b["id"])) in connected_pairs:
-                continue
-            ox = min(a["hi"][0], b["hi"][0]) - max(a["lo"][0], b["lo"][0])
-            oy = min(a["hi"][1], b["hi"][1]) - max(a["lo"][1], b["lo"][1])
-            if ox > 1.0 and oy > 1.0:
-                dz = max(b["lo"][2] - a["hi"][2], a["lo"][2] - b["hi"][2])
-                if 0.0 <= dz < stack_h:
-                    low, high = (a, b) if a["hi"][2] <= b["lo"][2] else (b, a)
-                    stack_viols.append({
-                        "lower": f"#{low['id']}:{low['name']}",
-                        "upper": f"#{high['id']}:{high['name']}",
-                        "dz_gap_mm": round(float(dz), 2),
-                        "required_mm": stack_h,
-                        "xy_overlap_mm": [round(float(ox), 1), round(float(oy), 1)],
-                    })
+
+    # Safe schema + EXPRESS validation from a private empty 0700 directory using snap_path!
+    schema_errors, express_errors, aborted_rule_notes = [], [], []
+    schema_error_total = 0
+    express_error_total = 0
+    aborted_rule_total = 0
+    validation_status = "unsupported"
+    if schema_id in ALLOWLIST_SCHEMAS:
+        try:
+            import ifcopenshell.validate as ifc_val
+            bundled_ok = _has_bundled_express_rules(schema_id)
+
+            class _CapLog:
+                def _fmt(self, msg, a):
+                    try:
+                        return str(msg) % a if a else str(msg)
+                    except Exception:
+                        return str(msg)
+                def debug(self, msg, *a): pass
+                def info(self, msg, *a):
+                    nonlocal aborted_rule_total
+                    txt = self._fmt(msg, a)
+                    low = txt.lower()
+                    if any(k in low for k in ("recursionerror", "aborted", "failed to evaluate", "skipped rule")):
+                        aborted_rule_total += 1
+                        if len(aborted_rule_notes) < 15:
+                            aborted_rule_notes.append(txt[:200])
+                def warning(self, msg, *a):
+                    self.info(msg, *a)
+                def log(self, lvl, msg, *a):
+                    if isinstance(lvl, int) and lvl >= 40:
+                        self.error(msg, *a)
+                    else:
+                        self.info(msg, *a)
+                def critical(self, msg, *a):
+                    nonlocal schema_error_total
+                    schema_error_total += 1
+                    if len(schema_errors) < 15:
+                        schema_errors.append(self._fmt(msg, a)[:240])
+                def error(self, msg, *a):
+                    nonlocal schema_error_total, express_error_total
+                    txt = self._fmt(msg, a)
+                    low = txt.lower()
+                    if "rule" in low or "where" in low:
+                        express_error_total += 1
+                        if len(express_errors) < 15:
+                            express_errors.append(txt[:240])
+                    else:
+                        schema_error_total += 1
+                        if len(schema_errors) < 15:
+                            schema_errors.append(txt[:240])
+
+            old_cwd = os.getcwd()
+            old_sys_path = list(sys.path)
+            with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_ifc_val_") as vtmp:
+                os.chmod(vtmp, 0o700)
+                try:
+                    os.chdir(vtmp)
+                    vtmp_real = os.path.realpath(vtmp)
+                    sys.path[:] = [
+                        p for p in sys.path
+                        if p not in ("", ".") and os.path.realpath(p) != vtmp_real
+                    ]
+                    ifc_val.validate(str(snap_path), _CapLog(), express_rules=bundled_ok)
+                finally:
+                    sys.path[:] = old_sys_path
+                    os.chdir(old_cwd)
+            if not bundled_ok:
+                validation_status = "incomplete:missing_bundled_express_rules"
+            elif aborted_rule_total > 0:
+                validation_status = "incomplete:rule_aborted"
+            elif schema_error_total > 0 or express_error_total > 0:
+                validation_status = "errors"
+            else:
+                validation_status = "ok"
+        except Exception as exc:
+            validation_status = f"incomplete:{type(exc).__name__}:{str(exc)[:100]}"
+
+    # Full 2D profile curve validation including CompositeCurve, TrimmedCurve, Conic, Line, BSpline.
+    bad_profiles = []
+    unchecked_profile_curves = []
+
+    def _check_pt_2d(prof_id, label, pt):
+        if pt is None:
+            return
+        coords = getattr(pt, "Coordinates", None)
+        if coords is not None and len(coords) != 2:
+            bad_profiles.append(f"#{prof_id} {label} point dim={len(coords)}")
+
+    def _check_curve_2d(prof_id, label, curve, visited=None):
+        if curve is None:
+            return
+        if visited is None:
+            visited = set()
+        cid = curve.id() if hasattr(curve, "id") else id(curve)
+        if cid in visited:
+            return
+        visited.add(cid)
+        if curve.is_a("IfcCompositeCurve"):
+            for seg in (getattr(curve, "Segments", None) or []):
+                _check_curve_2d(prof_id, f"{label}.Seg", getattr(seg, "ParentCurve", None), visited)
+            return
+        if curve.is_a("IfcTrimmedCurve"):
+            _check_curve_2d(prof_id, f"{label}.Basis", getattr(curve, "BasisCurve", None), visited)
+            for trim_attr in ("Trim1", "Trim2"):
+                for item in (getattr(curve, trim_attr, None) or []):
+                    if hasattr(item, "is_a") and item.is_a("IfcCartesianPoint"):
+                        _check_pt_2d(prof_id, f"{label}.{trim_attr}", item)
+            return
+        if curve.is_a("IfcIndexedPolyCurve"):
+            pts = getattr(curve, "Points", None)
+            coord_list = getattr(pts, "CoordList", None) if pts is not None else None
+            if coord_list is not None:
+                for pt in coord_list:
+                    if len(pt) != 2:
+                        bad_profiles.append(f"#{prof_id} {label} CoordList dim={len(pt)}")
+                        return
+            return
+        if curve.is_a("IfcPolyline"):
+            for pt in (getattr(curve, "Points", None) or []):
+                if len(getattr(pt, "Coordinates", ())) != 2:
+                    bad_profiles.append(f"#{prof_id} {label} Polyline point dim!=2")
+                    return
+            return
+        if curve.is_a("IfcConic"):
+            pos = getattr(curve, "Position", None)
+            if pos is not None:
+                _check_pt_2d(prof_id, f"{label}.Position", getattr(pos, "Location", None))
+            return
+        if curve.is_a("IfcLine"):
+            _check_pt_2d(prof_id, f"{label}.Pnt", getattr(curve, "Pnt", None))
+            vec = getattr(curve, "Dir", None)
+            ori = getattr(vec, "Orientation", None) if vec is not None else None
+            if ori is not None and len(getattr(ori, "DirectionRatios", ())) != 2:
+                bad_profiles.append(f"#{prof_id} {label} Line dir dim!=2")
+            return
+        if curve.is_a("IfcBSplineCurve"):
+            for pt in (getattr(curve, "ControlPointsList", None) or []):
+                if len(getattr(pt, "Coordinates", ())) != 2:
+                    bad_profiles.append(f"#{prof_id} {label} BSpline point dim!=2")
+                    return
+            return
+        unchecked_profile_curves.append(f"#{prof_id} {label} unsupported:{curve.is_a()}")
+
+    for prof in model.by_type("IfcProfileDef"):
+        pos = getattr(prof, "Position", None)
+        if pos and getattr(pos, "Location", None):
+            coords = getattr(pos.Location, "Coordinates", ())
+            if len(coords) != 2:
+                bad_profiles.append(f"#{prof.id()} Position.Location dim={len(coords)}")
+        _check_curve_2d(prof.id(), "OuterCurve", getattr(prof, "OuterCurve", None))
+        for ic in (getattr(prof, "InnerCurves", None) or []):
+            _check_curve_2d(prof.id(), "InnerCurve", ic)
+
+    # Build verified interface touching pairs ONLY from port/opening/path-joint relations.
+    # NEVER hide deep penetrations (> tol_mm) or broad IfcRelAggregates/IfcRelNests!
+    interface_touch_pairs = set()
+    def _mark_iface(e1, e2):
+        if e1 is not None and e2 is not None and e1.id() != e2.id():
+            interface_touch_pairs.add((min(e1.id(), e2.id()), max(e1.id(), e2.id())))
+
+    port_owner = {}
+    for rel in model.by_type("IfcRelNests"):
+        own = getattr(rel, "RelatingObject", None)
+        for sub in (getattr(rel, "RelatedObjects", None) or []):
+            if sub.is_a("IfcDistributionPort"):
+                port_owner[sub.id()] = own
+    for rel in model.by_type("IfcRelConnectsPortToElement"):
+        p = getattr(rel, "RelatingPort", None)
+        el = getattr(rel, "RelatedElement", None)
+        if p is not None and el is not None:
+            port_owner[p.id()] = el
+    for rel in model.by_type("IfcRelConnectsPorts"):
+        p1 = getattr(rel, "RelatingPort", None)
+        p2 = getattr(rel, "RelatedPort", None)
+        if p1 is not None and p2 is not None:
+            _mark_iface(port_owner.get(p1.id()), port_owner.get(p2.id()))
+    for rel in model.by_type("IfcRelConnectsElements"):
+        _mark_iface(getattr(rel, "RelatingElement", None), getattr(rel, "RelatedElement", None))
+    opening_host = {}
+    for rel in model.by_type("IfcRelVoidsElement"):
+        host = getattr(rel, "RelatingBuildingElement", None)
+        op = getattr(rel, "RelatedOpeningElement", None)
+        if host is not None and op is not None:
+            opening_host[op.id()] = host
+    for rel in model.by_type("IfcRelFillsElement"):
+        op = getattr(rel, "RelatingOpeningElement", None)
+        fill = getattr(rel, "RelatedBuildingElement", None)
+        if op is not None and fill is not None:
+            _mark_iface(opening_host.get(op.id()), fill)
+
+    # Resolve per-storey world Z elevations (mm) and element -> storey containment.
+    storey_z_mm = {}
+    for st in model.by_type("IfcBuildingStorey"):
+        z_m = None
+        if _ifc_placement is not None and getattr(st, "ObjectPlacement", None) is not None:
+            try:
+                mat = _ifc_placement.get_local_placement(st.ObjectPlacement)
+                z_val = float(mat[2][3]) * scale
+                if math.isfinite(z_val):
+                    z_m = z_val
+            except Exception:
+                z_m = None
+        if z_m is None and getattr(st, "Elevation", None) is not None:
+            try:
+                z_m = float(st.Elevation) * scale
+            except Exception:
+                z_m = None
+        if z_m is not None and math.isfinite(z_m):
+            storey_z_mm[st.id()] = z_m * 1000.0
+
+    elem_storey = {}
+    for rel in model.by_type("IfcRelContainedInSpatialStructure"):
+        st = getattr(rel, "RelatingStructure", None)
+        if st is not None and st.id() in storey_z_mm:
+            for el in (getattr(rel, "RelatedElements", None) or []):
+                elem_storey[el.id()] = st.id()
+    # Propagate storey ownership to aggregated children (e.g., curtain wall members).
+    for rel in model.by_type("IfcRelAggregates"):
+        own = getattr(rel, "RelatingObject", None)
+        if own is not None and own.id() in elem_storey:
+            for sub in (getattr(rel, "RelatedObjects", None) or []):
+                elem_storey.setdefault(sub.id(), elem_storey[own.id()])
+
+    expected_body_ids = set()
+    for prod in model.by_type("IfcProduct"):
+        if prod.is_a("IfcOpeningElement") or prod.is_a("IfcSpace") or prod.is_a("IfcSpatialStructureElement"):
+            continue
+        rep = getattr(prod, "Representation", None)
+        if rep and getattr(rep, "Representations", None):
+            if any(getattr(r, "RepresentationIdentifier", "") in ("Body", "Facetation", "Surface") for r in rep.Representations):
+                expected_body_ids.add(prod.id())
+
+    settings = ifcopenshell.geom.settings()
+    settings.set(settings.USE_WORLD_COORDS, True)
+    try:
+        settings.set(settings.CONVERT_BACK_UNITS, False)
+    except Exception:
+        try:
+            settings.set("convert-back-units", False)
+        except Exception:
+            pass
+
+    n_threads = min(2, os.cpu_count() or 1)
+    it = ifcopenshell.geom.iterator(settings, model, n_threads)
+    tree = ifcopenshell.geom.tree()
+
+    def _effective_type_obj(el):
+        if _ifc_element is not None:
+            try:
+                t = _ifc_element.get_type(el)
+                if t is not None:
+                    return t
+            except Exception:
+                pass
+        for rel in (getattr(el, "IsTypedBy", None) or []):
+            t = getattr(rel, "RelatingType", None)
+            if t is not None:
+                return t
+        for rel in (getattr(el, "IsDefinedBy", None) or []):
+            if rel.is_a("IfcRelDefinesByType"):
+                t = getattr(rel, "RelatingType", None)
+                if t is not None:
+                    return t
+        return None
+
+    def _classify_sprinkler(el) -> tuple[bool, bool]:
+        # Returns (is_sprinkler, deflector_assumed_from_bbox) across BOTH IFC4 and IFC2X3!
+        etype = _effective_type_obj(el)
+        pt_occ = str(getattr(el, "PredefinedType", None) or "").upper()
+        pt_typ = str(getattr(etype, "PredefinedType", None) or "").upper() if etype is not None else ""
+        eff_pt = pt_occ if pt_occ not in ("", "NOTDEFINED") else pt_typ
+        name_l = f"{getattr(el, 'Name', '') or ''} {getattr(el, 'ObjectType', '') or ''}".lower()
+        non_sprink_hint = any(k in name_l for k in ("hydrant", "hose", "breeching", "cabinet", "extinguisher"))
+        is_fire_term = el.is_a("IfcFireSuppressionTerminal") or (
+            el.is_a("IfcFlowTerminal") and etype is not None and etype.is_a("IfcFireSuppressionTerminalType")
+        )
+        if not is_fire_term:
+            return False, False
+        if eff_pt in ("SPRINKLER", "SPRINKLERDEFLECTOR"):
+            return True, True
+        if eff_pt in ("", "NOTDEFINED") and not non_sprink_hint:
+            return True, True
+        return False, False
+
+    meta, prods = {}, []
+    failed_shapes = 0
+    degenerate_meshes = 0
+    init_ok = bool(it.initialize())
+    if init_ok:
+        while True:
+            try:
+                sh = it.get()
+                e = model.by_id(sh.id)
+                if not (e.is_a("IfcOpeningElement") or e.is_a("IfcSpace")):
+                    verts = np.asarray(sh.geometry.verts, dtype=float).reshape(-1, 3)
+                    faces = np.asarray(sh.geometry.faces, dtype=int).reshape(-1, 3)
+                    valid_mesh = (
+                        len(verts) >= 3
+                        and len(faces) >= 1
+                        and bool(np.all(np.isfinite(verts)))
+                        and int(faces.min()) >= 0
+                        and int(faces.max()) < len(verts)
+                    )
+                    if valid_mesh:
+                        # Confirm at least one non-degenerate triangle face exists.
+                        tri = verts[faces]
+                        cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+                        area2 = np.linalg.norm(cross, axis=1)
+                        valid_mesh = bool(np.any(area2 > 1e-12))
+                    if not valid_mesh:
+                        degenerate_meshes += 1
+                        failed_shapes += 1
+                    else:
+                        tree.add_element(sh)
+                        verts_mm = verts * 1000.0
+                        is_sp, defl_assumed = _classify_sprinkler(e)
+                        meta[e.id()] = {
+                            "id": e.id(),
+                            "guid": str(getattr(e, "GlobalId", "") or ""),
+                            "cls": e.is_a(),
+                            "otype": str(getattr(e, "ObjectType", None) or ""),
+                            "name": e.Name or f"#{e.id()}",
+                            "lo": verts_mm.min(0),
+                            "hi": verts_mm.max(0),
+                            "storey_id": elem_storey.get(e.id()),
+                            "is_sprinkler": is_sp,
+                            "defl_assumed": defl_assumed,
+                        }
+                        prods.append(e)
+            except Exception:
+                failed_shapes += 1
+            if not it.next():
+                break
+
+    missing_geom_ids = sorted(expected_body_ids - set(meta.keys()))
+    geometry_status = (
+        "complete"
+        if (init_ok and failed_shapes == 0 and len(missing_geom_ids) == 0 and len(expected_body_ids) > 0)
+        else ("empty" if len(expected_body_ids) == 0 and len(meta) == 0 else "incomplete")
+    )
+
+    def _node_step_id(node):
+        if hasattr(node, "id"):
+            v = node.id() if callable(node.id) else node.id
+            if isinstance(v, int):
+                return v
+        if hasattr(node, "get_guid"):
+            el = model.by_guid(node.get_guid())
+            if el is not None:
+                return el.id()
+        return None
+
+    def _extract_clash_pairs(raw_list):
+        pairs = {}
+        unresolved = 0
+        for c in raw_list:
+            try:
+                ia = _node_step_id(c.a)
+                ib = _node_step_id(c.b)
+                if ia is None or ib is None or ia == ib or ia not in meta or ib not in meta:
+                    unresolved += 1
+                    continue
+                key = (min(ia, ib), max(ia, ib))
+                ctype = str(getattr(c, "clash_type", "") or "")
+                dist = getattr(c, "distance", None)
+                dist_mm = round(float(dist) * 1000.0, 2) if isinstance(dist, (int, float)) and math.isfinite(float(dist)) else None
+                if key not in pairs:
+                    pairs[key] = {"clash_type": ctype, "distance_mm": dist_mm}
+            except Exception:
+                unresolved += 1
+        return pairs, unresolved
+
+    def fmt_pair(i, j, extra=None):
+        a, b = meta[i], meta[j]
+        gap = np.maximum(0.0, np.maximum(a["lo"] - b["hi"], b["lo"] - a["hi"]))
+        d = {
+            "a": f"#{a['id']}:{a['cls']}:{a['name']}",
+            "a_guid": a["guid"],
+            "b": f"#{b['id']}:{b['cls']}:{b['name']}",
+            "b_guid": b["guid"],
+            "aabb_gap_xyz_mm": [round(float(x), 2) for x in gap],
+        }
+        if extra:
+            if extra.get("clash_type"):
+                d["clash_type"] = extra["clash_type"]
+            if extra.get("distance_mm") is not None:
+                d["distance_mm"] = extra["distance_mm"]
+        return d
+
+    pen_pairs, pen_unres, pen_status = {}, 0, "ok"
+    col_pairs, col_unres, col_status = {}, 0, "ok"
+    bvh_note = ""
+
+    if not prods:
+        pen_status = col_status = "empty_geometry"
+    else:
+        try:
+            raw_pen = tree.clash_intersection_many(prods, prods, tolerance=tol_mm / 1000.0, check_all=True)
+            pen_pairs, pen_unres = _extract_clash_pairs(raw_pen)
+        except Exception as exc:
+            pen_status = f"error:{type(exc).__name__}"
+            bvh_note += f"intersection_err:{exc}; "
+
+        try:
+            raw_col = tree.clash_collision_many(prods, prods, allow_touching=True)
+            col_pairs, col_unres = _extract_clash_pairs(raw_col)
+        except Exception as exc:
+            col_status = f"error:{type(exc).__name__}"
+            bvh_note += f"collision_err:{exc}; "
+
+    # Deep penetrations (> tol_mm) are NEVER silently hidden behind IFC relations;
+    # report connected-interface penetrations separately for transparency.
+    pen_design = {k: v for k, v in pen_pairs.items() if k not in interface_touch_pairs}
+    pen_on_interfaces = {k: v for k, v in pen_pairs.items() if k in interface_touch_pairs}
+    # Separate touching/shallow surface collisions on non-interface pairs from verified touching interfaces.
+    touch_design = {k: v for k, v in col_pairs.items() if k not in pen_pairs and k not in interface_touch_pairs}
+    iface_touch_excluded = len((set(col_pairs.keys()) - set(pen_pairs.keys())) & interface_touch_pairs)
+
+    touch_by_cls = defaultdict(int)
+    for i, j in touch_design:
+        c1, c2 = sorted((meta[i]["cls"], meta[j]["cls"]))
+        touch_by_cls[f"{c1} x {c2}"] += 1
+
+    # Spatial-indexed stacked-run vertical clearance: checks global x global AND local x (local + global)!
+    runs = [m for m in meta.values() if m["cls"] in MEP_DIST]
+    cell_sz = 2000.0
+    grid = defaultdict(list)
+    global_idxs = []
+    for idx, r in enumerate(runs):
+        gx0, gx1 = int(math.floor(r["lo"][0] / cell_sz)), int(math.floor(r["hi"][0] / cell_sz))
+        gy0, gy1 = int(math.floor(r["lo"][1] / cell_sz)), int(math.floor(r["hi"][1] / cell_sz))
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 400:
+            global_idxs.append(idx)
+        else:
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    grid[(gx, gy)].append(idx)
+
+    seen_run_pairs = set()
+    stack_viols = []
+    headroom_complete = True
+    max_pair_checks = 200_000
+    pair_checks = 0
+
+    def _check_run_pair(ia: int, ib: int) -> bool:
+        nonlocal pair_checks, headroom_complete
+        if ia == ib:
+            return True
+        pk = (min(ia, ib), max(ia, ib))
+        if pk in seen_run_pairs:
+            return True
+        seen_run_pairs.add(pk)
+        pair_checks += 1
+        if pair_checks > max_pair_checks:
+            headroom_complete = False
+            return False
+        a, b = runs[ia], runs[ib]
+        if (min(a["id"], b["id"]), max(a["id"], b["id"])) in interface_touch_pairs:
+            return True
+        ox = min(a["hi"][0], b["hi"][0]) - max(a["lo"][0], b["lo"][0])
+        oy = min(a["hi"][1], b["hi"][1]) - max(a["lo"][1], b["lo"][1])
+        if ox > 1.0 and oy > 1.0:
+            dz = max(b["lo"][2] - a["hi"][2], a["lo"][2] - b["hi"][2])
+            if 0.0 <= dz < stack_h:
+                low, high = (a, b) if a["hi"][2] <= b["lo"][2] else (b, a)
+                stack_viols.append({
+                    "lower": f"#{low['id']}:{low['name']}",
+                    "upper": f"#{high['id']}:{high['name']}",
+                    "dz_gap_mm": round(float(dz), 2),
+                    "required_mm": stack_h,
+                    "xy_overlap_mm": [round(float(ox), 1), round(float(oy), 1)],
+                })
+        return True
+
+    # 1. Global x Global pass (fixes blindspot when all runs are long/global!)
+    for p1 in range(len(global_idxs)):
         if not headroom_complete:
             break
-    if not headroom_complete:
-        break
+        for p2 in range(p1 + 1, len(global_idxs)):
+            if not _check_run_pair(global_idxs[p1], global_idxs[p2]):
+                break
 
-# FFL datum resolution (explicit ffl_mm or lowest IfcBuildingStorey elevation, default 0.0) (H8).
-if ffl_cfg is not None:
-    ffl_mm = float(ffl_cfg)
-else:
-    storey_elevs = [
-        float(st.Elevation) * scale * 1000.0
-        for st in model.by_type("IfcBuildingStorey")
-        if getattr(st, "Elevation", None) is not None
-    ]
-    ffl_mm = min(storey_elevs) if storey_elevs else 0.0
+    # 2. Local x Local and Local x Global pass
+    for idxs in grid.values():
+        if not headroom_complete:
+            break
+        for p1 in range(len(idxs)):
+            if not headroom_complete:
+                break
+            ia = idxs[p1]
+            for p2 in range(p1 + 1, len(idxs)):
+                if not _check_run_pair(ia, idxs[p2]):
+                    break
+            if not headroom_complete:
+                break
+            for ib in global_idxs:
+                if not _check_run_pair(ia, ib):
+                    break
 
-env_raw = {}
-low_elems, upper_viols, plenum_viols = [], [], []
-for m in meta.values():
-    gk = f"{m['cls']}|{m['otype']}" if m["otype"] else m["cls"]
-    zmin, zmax = float(m["lo"][2]), float(m["hi"][2])
-    if gk not in env_raw:
-        env_raw[gk] = [0, zmin, zmax]
-    env_raw[gk][0] += 1
-    env_raw[gk][1] = min(env_raw[gk][1], zmin)
-    env_raw[gk][2] = max(env_raw[gk][2], zmax)
+    # Per-storey FFL datum resolution and clear-height band intersection check.
+    datum_missing_elements = 0
+    single_storey_z = next(iter(storey_z_mm.values())) if len(storey_z_mm) == 1 else None
 
-    rel_zmin = zmin - ffl_mm
-    rel_zmax = zmax - ffl_mm
-    if m["cls"] in MEP_DIST or m["cls"] == "IfcBuildingElementProxy":
-        if 0.0 <= rel_zmin < clear_h:
-            low_elems.append({
-                "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
-                "otype": m["otype"],
-                "z_min_mm": round(zmin, 1),
-                "height_above_ffl_mm": round(rel_zmin, 1),
-                "deficit_mm": round(clear_h - rel_zmin, 1),
-            })
-        if upper_z is not None and rel_zmax > 0.0 and zmax > float(upper_z) + 0.5:
-            upper_viols.append({
-                "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
-                "z_max_mm": round(zmax, 1),
-                "limit_mm": float(upper_z),
-            })
-        if plenum and len(plenum) == 2:
-            z_slab, z_floor = float(plenum[0]), float(plenum[1])
-            # Catch any distribution run occupying or piercing the underfloor plenum band
-            if zmin < z_floor and zmax > z_slab - 500.0 and zmin < ffl_mm + 50.0:
-                if zmin < z_slab - 0.5 or zmax > z_floor + 0.5:
-                    plenum_viols.append({
+    def _elem_ffl_mm(m):
+        if ffl_cfg is not None:
+            return float(ffl_cfg)
+        sid = m.get("storey_id")
+        if sid is not None and sid in storey_z_mm:
+            return storey_z_mm[sid]
+        if single_storey_z is not None:
+            return single_storey_z
+        return None
+
+    env_raw = {}
+    low_elems, upper_viols, plenum_viols = [], [], []
+    for m in meta.values():
+        gk = f"{m['cls']}|{m['otype']}" if m["otype"] else m["cls"]
+        zmin, zmax = float(m["lo"][2]), float(m["hi"][2])
+        if gk not in env_raw:
+            env_raw[gk] = [0, zmin, zmax]
+        env_raw[gk][0] += 1
+        env_raw[gk][1] = min(env_raw[gk][1], zmin)
+        env_raw[gk][2] = max(env_raw[gk][2], zmax)
+
+        if m["cls"] in MEP_DIST or m["cls"] == "IfcBuildingElementProxy":
+            efl = _elem_ffl_mm(m)
+            if efl is None:
+                datum_missing_elements += 1
+            else:
+                # Flag ANY element whose Z-interval intersects the occupied clearance band (efl, efl + clear_h)
+                if zmax > efl + 1.0 and zmin < efl + clear_h - 1.0:
+                    low_elems.append({
                         "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
+                        "otype": m["otype"],
+                        "storey_ffl_mm": round(efl, 1),
                         "z_range_mm": [round(zmin, 1), round(zmax, 1)],
-                        "plenum_mm": [z_slab, z_floor],
+                        "height_above_ffl_mm": round(zmin - efl, 1),
+                        "deficit_mm": round((efl + clear_h) - zmin, 1),
+                    })
+                if upper_z is not None and zmax > float(upper_z) + 0.5:
+                    upper_viols.append({
+                        "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
+                        "z_max_mm": round(zmax, 1),
+                        "limit_mm": float(upper_z),
+                    })
+                if plenum and len(plenum) == 2:
+                    z_slab, z_floor = float(plenum[0]), float(plenum[1])
+                    if zmin < z_floor and zmax > z_slab - 500.0 and zmin < efl + 50.0:
+                        if zmin < z_slab - 0.5 or zmax > z_floor + 0.5:
+                            plenum_viols.append({
+                                "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
+                                "z_range_mm": [round(zmin, 1), round(zmax, 1)],
+                                "plenum_mm": [z_slab, z_floor],
+                            })
+
+    datum_complete = (datum_missing_elements == 0)
+
+    env_grp = {
+        gk: {"count": v[0], "min_z_mm": round(v[1], 1), "max_z_mm": round(v[2], 1)}
+        for gk, v in sorted(env_raw.items())
+    }
+
+    # IFC4 + IFC2X3 sprinkler obstruction check (includes columns/risers extending from below FFL!).
+    sprinklers = [m for m in meta.values() if m.get("is_sprinkler")]
+    sprinkler_viols = []
+    if sprinklers:
+        obstructions = [
+            m for m in meta.values()
+            if (m["cls"] in MEP_DIST or m["cls"] in STRUCT_OBS or m["cls"] == "IfcBuildingElementProxy")
+        ]
+        for sp in sprinklers:
+            cx = 0.5 * (sp["lo"][0] + sp["hi"][0])
+            cy = 0.5 * (sp["lo"][1] + sp["hi"][1])
+            z_def = float(sp["lo"][2])
+            for ob in obstructions:
+                if ob["id"] == sp["id"] or (min(sp["id"], ob["id"]), max(sp["id"], ob["id"])) in interface_touch_pairs:
+                    continue
+                if ob["hi"][2] <= z_def - 450.0 or ob["lo"][2] >= z_def + 50.0:
+                    continue
+                dx = max(ob["lo"][0] - cx, 0.0, cx - ob["hi"][0])
+                dy = max(ob["lo"][1] - cy, 0.0, cy - ob["hi"][1])
+                hdist = (dx * dx + dy * dy) ** 0.5
+                if hdist < 610.0:
+                    sprinkler_viols.append({
+                        "sprinkler": f"#{sp['id']}:{sp['name']}",
+                        "z_deflector_mm": round(z_def, 1),
+                        "obstruction": f"#{ob['id']}:{ob['cls']}:{ob['name']}",
+                        "obs_z_mm": [round(float(ob["lo"][2]), 1), round(float(ob["hi"][2]), 1)],
+                        "horiz_dist_mm": round(float(hdist), 1),
                     })
 
-env_grp = {
-    gk: {"count": v[0], "min_z_mm": round(v[1], 1), "max_z_mm": round(v[2], 1)}
-    for gk, v in sorted(env_raw.items())
-}
+    pen_sorted = sorted(pen_design.keys())
+    pen_iface_sorted = sorted(pen_on_interfaces.keys())
+    touch_sorted = sorted(touch_design.keys())
 
-# Sprinkler obstruction check (includes overhead MEP + structural beams/slabs/columns! H10).
-sprinklers = [m for m in meta.values() if m["cls"] == "IfcFireSuppressionTerminal"]
-sprinkler_viols = []
-if sprinklers:
-    obstructions = [
-        m for m in meta.values()
-        if m["lo"][2] > ffl_mm and (
-            m["cls"] in MEP_DIST or m["cls"] in STRUCT_OBS or m["cls"] == "IfcBuildingElementProxy"
-        )
-    ]
-    for sp in sprinklers:
-        cx = 0.5 * (sp["lo"][0] + sp["hi"][0])
-        cy = 0.5 * (sp["lo"][1] + sp["hi"][1])
-        z_def = float(sp["lo"][2])
-        for ob in obstructions:
-            if ob["id"] == sp["id"] or (min(sp["id"], ob["id"]), max(sp["id"], ob["id"])) in connected_pairs:
-                continue
-            dx = max(ob["lo"][0] - cx, 0.0, cx - ob["hi"][0])
-            dy = max(ob["lo"][1] - cy, 0.0, cy - ob["hi"][1])
-            hdist = (dx * dx + dy * dy) ** 0.5
-            if hdist < 610.0 and ob["hi"][2] > z_def - 450.0 and ob["lo"][2] < z_def + 50.0:
-                sprinkler_viols.append({
-                    "sprinkler": f"#{sp['id']}:{sp['name']}",
-                    "z_deflector_mm": round(z_def, 1),
-                    "obstruction": f"#{ob['id']}:{ob['cls']}:{ob['name']}",
-                    "obs_z_mm": [round(float(ob["lo"][2]), 1), round(float(ob["hi"][2]), 1)],
-                    "horiz_dist_mm": round(float(hdist), 1),
-                })
+    is_complete = (
+        geometry_status == "complete"
+        and validation_status in ("ok", "errors")
+        and pen_status == "ok"
+        and col_status == "ok"
+        and pen_unres == 0
+        and col_unres == 0
+        and headroom_complete
+        and datum_complete
+        and len(unchecked_profile_curves) == 0
+    )
+    has_issues = (
+        schema_error_total > 0
+        or express_error_total > 0
+        or not has_length_unit
+        or len(bad_profiles) > 0
+        or len(pen_sorted) > 0
+        or len(pen_iface_sorted) > 0
+        or len(touch_sorted) > 0
+        or len(stack_viols) > 0
+        or len(low_elems) > 0
+        or len(upper_viols) > 0
+        or len(plenum_viols) > 0
+        or len(sprinkler_viols) > 0
+    )
+    final_status = "incomplete" if not is_complete else ("issues_found" if has_issues else "ok")
 
-pen_sorted = sorted(pen_design.keys())
-touch_sorted = sorted(touch_design.keys())
+    report.update({
+        "status": final_status,
+        "schema": schema_id,
+        "unit_scale": scale,
+        "has_length_unit_declaration": has_length_unit,
+        "storey_ffl_elevations_mm": {str(k): round(v, 1) for k, v in sorted(storey_z_mm.items())},
+        "datum_complete": datum_complete,
+        "datum_missing_elements": datum_missing_elements,
+        "geometry_status": geometry_status,
+        "expected_body_elements": len(expected_body_ids),
+        "geom_elements": len(meta),
+        "missing_geometry_count": len(missing_geom_ids),
+        "failed_shapes": failed_shapes,
+        "degenerate_meshes": degenerate_meshes,
+        "validation_status": validation_status,
+        "validation_aborted_rules_count": aborted_rule_total,
+        "validation_aborted_rules": aborted_rule_notes[:10],
+        "schema_error_count": schema_error_total,
+        "schema_errors": schema_errors[:10],
+        "express_validation_error_count": express_error_total,
+        "express_validation_errors": express_errors[:10],
+        "bad_2d_profile_count": len(bad_profiles),
+        "bad_2d_profiles": bad_profiles[:10],
+        "unchecked_profile_curve_count": len(unchecked_profile_curves),
+        "unchecked_profile_curves": unchecked_profile_curves[:10],
+        "bvh_penetration_status": pen_status,
+        "bvh_penetration_unresolved_pairs": pen_unres,
+        "bvh_penetration_clash_count": len(pen_sorted) if pen_status == "ok" else None,
+        "bvh_penetration_clashes": [fmt_pair(i, j, pen_design[(i, j)]) for i, j in pen_sorted[:25]],
+        "bvh_penetration_omitted_count": max(0, len(pen_sorted) - 25),
+        "bvh_penetration_on_interfaces_count": len(pen_iface_sorted) if pen_status == "ok" else None,
+        "bvh_penetration_on_interfaces": [fmt_pair(i, j, pen_on_interfaces[(i, j)]) for i, j in pen_iface_sorted[:15]],
+        "bvh_touching_status": col_status,
+        "bvh_touching_unresolved_pairs": col_unres,
+        "bvh_touching_collision_count": len(touch_sorted) if col_status == "ok" else None,
+        "bvh_touching_by_class_pair": dict(sorted(touch_by_cls.items())),
+        "bvh_touching_examples": [fmt_pair(i, j, touch_design[(i, j)]) for i, j in touch_sorted[:25]],
+        "bvh_touching_omitted_count": max(0, len(touch_sorted) - 25),
+        "interface_touch_excluded_count": iface_touch_excluded,
+        "headroom_complete": headroom_complete,
+        "stacked_headroom_violation_count": len(stack_viols),
+        "stacked_headroom_violations": stack_viols[:25],
+        "clear_height_band_count": len(low_elems),
+        "clear_height_band_elements": low_elems[:25],
+        "upper_boundary_violation_count": len(upper_viols),
+        "upper_boundary_violations": upper_viols[:20],
+        "underfloor_plenum_violation_count": len(plenum_viols),
+        "underfloor_plenum_violations": plenum_viols[:20],
+        "sprinklers_detected": len(sprinklers),
+        "sprinkler_deflector_assumed_bbox_count": sum(1 for sp in sprinklers if sp.get("defl_assumed")),
+        "sprinkler_zone_violation_count": len(sprinkler_viols),
+        "sprinkler_zone_violations": sprinkler_viols[:20],
+        "z_envelope_by_group": env_grp,
+    })
+    if bvh_note:
+        report["bvh_note"] = bvh_note.strip()
 
-report.update({
-    "status": "ok" if (geometry_status == "complete" and pen_status == "ok" and col_status == "ok") else "incomplete",
-    "schema": schema_id,
-    "unit_scale": scale,
-    "has_length_unit_declaration": has_length_unit,
-    "ffl_mm": round(ffl_mm, 1),
-    "geometry_status": geometry_status,
-    "expected_body_elements": len(expected_body_ids),
-    "geom_elements": len(meta),
-    "missing_geometry_count": len(missing_geom_ids),
-    "failed_shapes": failed_shapes,
-    "validation_status": validation_status,
-    "schema_error_count": len(schema_errors),
-    "schema_errors": schema_errors[:10],
-    "express_validation_error_count": len(express_errors),
-    "express_validation_errors": express_errors[:10],
-    "bad_2d_profile_count": len(bad_profiles),
-    "bad_2d_profiles": bad_profiles[:10],
-    "bvh_penetration_status": pen_status,
-    "bvh_penetration_unresolved_pairs": pen_unres,
-    "bvh_penetration_clash_count": len(pen_sorted) if pen_status == "ok" else None,
-    "bvh_penetration_clashes": [fmt_pair(i, j, pen_design[(i, j)]) for i, j in pen_sorted[:25]],
-    "bvh_penetration_omitted_count": max(0, len(pen_sorted) - 25),
-    "bvh_touching_status": col_status,
-    "bvh_touching_unresolved_pairs": col_unres,
-    "bvh_touching_collision_count": len(touch_sorted) if col_status == "ok" else None,
-    "bvh_touching_by_class_pair": dict(sorted(touch_by_cls.items())),
-    "bvh_touching_examples": [fmt_pair(i, j, touch_design[(i, j)]) for i, j in touch_sorted[:25]],
-    "bvh_touching_omitted_count": max(0, len(touch_sorted) - 25),
-    "connected_pairs_excluded_count": conn_excluded,
-    "headroom_complete": headroom_complete,
-    "stacked_headroom_violation_count": len(stack_viols),
-    "stacked_headroom_violations": stack_viols[:25],
-    "clear_height_band_count": len(low_elems),
-    "clear_height_band_elements": low_elems[:25],
-    "upper_boundary_violation_count": len(upper_viols),
-    "upper_boundary_violations": upper_viols[:20],
-    "underfloor_plenum_violation_count": len(plenum_viols),
-    "underfloor_plenum_violations": plenum_viols[:20],
-    "sprinkler_zone_violation_count": len(sprinkler_viols),
-    "sprinkler_zone_violations": sprinkler_viols[:20],
-    "z_envelope_by_group": env_grp,
-})
-if bvh_note:
-    report["bvh_note"] = bvh_note.strip()
-
-emit(report)
+    emit(report)
 """
 
-_CORPUS_SCAN_SCRIPT = r"""
-import csv, email, html, json, os, posixpath, re, sys, zipfile
-from decimal import Decimal, InvalidOperation
-import xml.etree.ElementTree as ET
-from pathlib import Path
+
+def _build_corpus_shared_src() -> str:
+  """Exports the exact module-level register/CSI/DOCX functions into container script."""
+  const_lines = [
+      "import xml.etree.ElementTree as ET, zipfile",
+      "from decimal import Decimal, InvalidOperation",
+      "from typing import Any",
+      f"THOUSANDS_COMMA_RE = re.compile({THOUSANDS_COMMA_RE.pattern!r})",
+      f"NUMERIC_TOKEN_RE = re.compile({NUMERIC_TOKEN_RE.pattern!r})",
+      f"FUSED_HYPHEN_NUM_RE = re.compile({FUSED_HYPHEN_NUM_RE.pattern!r})",
+      f"GUID_OR_ID_RE = re.compile({GUID_OR_ID_RE.pattern!r}, re.I)",
+      f"COUNT_ONLY_RE = re.compile({COUNT_ONLY_RE.pattern!r}, re.I)",
+      f"PLACEHOLDER_RE = re.compile({PLACEHOLDER_RE.pattern!r}, re.I)",
+      f"STD_REF_RE = re.compile({STD_REF_RE.pattern!r})",
+      f"CSI_XREF_RE = re.compile({CSI_XREF_RE.pattern!r}, re.I)",
+      f"BRACKET_RE = re.compile({BRACKET_RE.pattern!r})",
+      f"FUSED_WORD_RE = re.compile({FUSED_WORD_RE.pattern!r})",
+      f"DEFAULT_PROHIBITED_SPEC_PATTERNS = {DEFAULT_PROHIBITED_SPEC_PATTERNS!r}",
+      f"_OOXML_W_NAMESPACES = {_OOXML_W_NAMESPACES!r}",
+  ]
+  fn_srcs = [
+      inspect.getsource(fn)
+      for fn in (
+          _norm_std_ref,
+          _extract_signed_decimals,
+          _safe_str,
+          read_docx_body_paras,
+          audit_register_rows,
+          audit_csi_spec_paragraphs,
+      )
+  ]
+  return "\n".join(const_lines) + "\n\n" + "\n\n".join(fn_srcs) + "\n"
+
+
+_CORPUS_SCAN_BODY = r"""
+import csv, email, html, time
 
 cfg = json.loads(sys.argv[1])
-allowed_root = os.path.realpath(cfg.get("allowed_root") or "/")
-root = Path(os.path.realpath(cfg.get("root_dir") or "."))
+allowed_root_raw = cfg.get("allowed_root")
+root_raw = cfg.get("root_dir") or "."
 reg_path = cfg.get("register_path")
 spec_path = cfg.get("spec_docx_path")
 project_toc = cfg.get("project_toc") or {}
 prohib_pats = cfg.get("prohibited_patterns")
+expected_sub_codes = cfg.get("expected_submittal_codes")
 max_nums_row = int(cfg.get("max_numbers_per_row", 8))
+budget_sec = float(cfg.get("budget_sec", 95.0))
+deadline = time.monotonic() + max(20.0, budget_sec)
 
-def emit(obj, max_bytes=80000):
-    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    if len(s.encode("utf-8")) <= max_bytes:
-        print(s)
-        return
-    obj = dict(obj)
-    obj["output_truncated_samples"] = True
-    if isinstance(obj.get("inventory"), list) and len(obj["inventory"]) > 30:
-        obj["inventory"] = obj["inventory"][:30]
-    if isinstance(obj.get("register_audit"), dict):
-        ra = dict(obj["register_audit"])
-        if isinstance(ra.get("precision_findings"), list):
-            ra["precision_findings"] = ra["precision_findings"][:15]
-        obj["register_audit"] = ra
-    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    print(s[:max_bytes])
-
-def in_root(p_real: str) -> bool:
-    if cfg.get("allowed_root") in (None, "", "/"):
-        return True
-    for base in (allowed_root, os.path.realpath("/tmp")):
-        try:
-            if os.path.commonpath([base, p_real]) == base:
-                return True
-        except ValueError:
-            continue
-    return False
-
-if not in_root(str(root)):
-    emit({"status": "error", "error": f"root_dir outside allowed workspace root: {cfg.get('root_dir')}"})
+root_real, _, root_err = resolve_confined(root_raw, allowed_root_raw, expect="dir")
+if root_err:
+    emit({"status": "error", "error": root_err})
     sys.exit(0)
+root = Path(root_real)
 
 SKIP_DIRS = {"output", "artifacts", ".git", "__pycache__", "node_modules", ".venv", "venv"}
 ARCHIVE_PATH_RE = re.compile(
     r"(?:^|/)(?:archive|superseded|cancelled|withdrawn|preliminary|other_agencies|record_fy|old|obsolete)(?:/|$)",
     re.I,
 )
-# Only mark a document SUPERSEDED from body text when it states ITSELF is superseded
-# (NOT when an active addendum says "This addendum supersedes prior edition"! H21).
+# Only mark a document SUPERSEDED from body text on explicit self-referential declarations
+# or line-start metadata headers (never mid-sentence references to another document).
 SELF_SUPERSEDED_RE = re.compile(
-    r"\b(?:this\s+(?:document|drawing|spec(?:ification)?|report|edition)\s+is\s+(?:superseded|obsolete|withdrawn|cancelled)"
-    r"|status\s*:\s*(?:superseded|obsolete|withdrawn|cancelled)"
-    r"|superseded\s+by\b"
-    r"|do\s+not\s+use\s+for\s+construction"
-    r"|for\s+record\s+only)\b",
+    r"(?:\bthis\s+(?:document|drawing|spec(?:ification)?|report|edition|file|addendum|memorandum)\s+(?:is|has\s+been)\s+(?:superseded|obsolete|withdrawn|cancelled)\b"
+    r"|(?:^|\n)\s*(?:document\s+)?status\s*:\s*(?:superseded|obsolete|withdrawn|cancelled)\b"
+    r"|(?:^|\n)\s*superseded\s+by\b"
+    r"|\bdo\s+not\s+use\s+for\s+construction\b"
+    r"|\bfor\s+record\s+only\b)",
     re.I,
 )
 TEMPLATE_RE = re.compile(r"(?:^|/)templates?(?:/|$)|template|\.schema\.json$", re.I)
@@ -1701,35 +2342,6 @@ PILLARS = {
     "P6_format": re.compile(r"\b(?:deliverable|format|pdf|dxf|xlsx|docx|ifc|portrait|landscape|8\.5|8-1/2|layer|live formula|sheet|register|submittal|seal|stamp)\b", re.I),
 }
 
-def read_docx_body_paras(p: Path) -> tuple[list[str], str]:
-    # Extracts body paragraphs from word/document.xml reconstructing tabs & breaks.
-    paras = []
-    try:
-        with zipfile.ZipFile(p) as zf:
-            names = set(zf.namelist())
-            if "word/document.xml" not in names:
-                return [], "corrupt:missing_document_xml"
-            raw_xml = zf.read("word/document.xml")
-            rt = ET.fromstring(raw_xml)
-            # Support both Transitional and Strict OOXML namespaces (H26)
-            for pel in rt.iter():
-                if not pel.tag.endswith("}p"):
-                    continue
-                chunks = []
-                for el in pel.iter():
-                    if el.tag.endswith("}t") and el.text:
-                        chunks.append(el.text)
-                    elif el.tag.endswith("}tab"):
-                        chunks.append("\t")
-                    elif el.tag.endswith("}br") or el.tag.endswith("}cr"):
-                        chunks.append("\n")
-                txt = "".join(chunks).strip()
-                if txt:
-                    paras.append(txt)
-        return paras, ("ok" if paras else "empty")
-    except Exception as exc:
-        return [], f"corrupt:{type(exc).__name__}"
-
 def extract_text(p: Path) -> tuple[str, dict]:
     ext = p.suffix.lower()
     meta = {"extract_status": "ok"}
@@ -1737,7 +2349,7 @@ def extract_text(p: Path) -> tuple[str, dict]:
         if ext in (".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".xml", ".sec", ".py", ".log"):
             raw = p.read_text(encoding="utf-8", errors="replace")
             if len(raw) > 120000:
-                meta["extract_status"] = "truncated"
+                meta["extract_status"] = "partial"
             return raw[:120000], meta
         if ext == ".eml":
             raw_b = p.read_bytes()
@@ -1758,17 +2370,23 @@ def extract_text(p: Path) -> tuple[str, dict]:
                     txt_h = html.unescape(re.sub(r"<[^>]+>", " ", dec))
                     html_parts.append(re.sub(r"\s+", " ", txt_h))
             body = plain_parts if plain_parts else html_parts
-            return ("\n".join(f"{k}: {v}" for k, v in hdrs.items()) + "\n" + "\n".join(body))[:80000], meta
+            full_eml = "\n".join(f"{k}: {v}" for k, v in hdrs.items()) + "\n" + "\n".join(body)
+            if len(full_eml) > 80000:
+                meta["extract_status"] = "partial"
+            return full_eml[:80000], meta
         if ext == ".docx":
             paras, st = read_docx_body_paras(p)
+            joined = "\n".join(paras)
+            if st == "ok" and len(joined) > 120000:
+                st = "partial"
             meta["extract_status"] = st
-            return "\n".join(paras)[:120000], meta
+            return joined[:120000], meta
         if ext == ".xlsx":
             import openpyxl
             wb = openpyxl.load_workbook(p, data_only=True, read_only=True)
             meta["sheets"] = wb.sheetnames
             chunks = []
-            truncated = False
+            partial = False
             for s in wb.sheetnames:
                 ws = wb[s]
                 if not hasattr(ws, "iter_rows"):
@@ -1776,48 +2394,81 @@ def extract_text(p: Path) -> tuple[str, dict]:
                 chunks.append(f"=== SHEET: {s} ===")
                 for ri, row in enumerate(ws.iter_rows(values_only=True)):
                     if ri >= 250:
-                        truncated = True
+                        partial = True
                         break
                     vals = [str(v) for v in row if v is not None]
                     if vals:
-                        chunks.append(" | ".join(vals)[:300])
+                        line = " | ".join(vals)
+                        if len(line) > 300:
+                            partial = True
+                        chunks.append(line[:300])
             wb.close()
-            if truncated:
-                meta["extract_status"] = "truncated"
-            return "\n".join(chunks)[:120000], meta
+            joined = "\n".join(chunks)
+            if partial or len(joined) > 120000:
+                meta["extract_status"] = "partial"
+            return joined[:120000], meta
         if ext == ".pdf":
             try:
-                import fitz
-                doc = fitz.open(str(p))
+                try:
+                    import pymupdf as _fitz
+                except ImportError:
+                    import fitz as _fitz
+                doc = _fitz.open(str(p))
                 meta["pages"] = len(doc)
                 chunks = []
-                total_chars = 0
+                ocr_pages = []
+                partial = False
                 limit = min(len(doc), 40)
                 for i in range(limit):
                     t = doc[i].get_text("text") or ""
-                    total_chars += len(t.strip())
+                    if len(t.strip()) < 20:
+                        ocr_pages.append(i + 1)
                     chunks.append(f"[p.{i+1}] " + t)
                 if len(doc) > 40:
-                    meta["extract_status"] = "truncated"
+                    partial = True
                     for i in range(40, min(len(doc), 150)):
                         t = doc[i].get_text("text") or ""
+                        if len(t.strip()) < 20:
+                            ocr_pages.append(i + 1)
                         if re.search(r"\b(?:shall|table\s+\d|note\s+\d|prohibited|minimum|maximum)\b", t, re.I):
                             chunks.append(f"[p.{i+1}] " + t[:1500])
                 doc.close()
-                if total_chars < 30 and meta["pages"] > 0:
+                joined = "\n".join(chunks)
+                if len(joined) > 140000:
+                    partial = True
+                if ocr_pages:
+                    meta["needs_ocr_pages"] = ocr_pages[:30]
+                if meta["pages"] > 0 and len(ocr_pages) == min(meta["pages"], 150):
                     meta["extract_status"] = "needs_ocr"
-                return "\n".join(chunks)[:140000], meta
+                elif ocr_pages:
+                    meta["extract_status"] = "partial_needs_ocr"
+                elif partial:
+                    meta["extract_status"] = "partial"
+                return joined[:140000], meta
             except Exception:
                 try:
                     import pypdf
                     rd = pypdf.PdfReader(str(p))
                     meta["pages"] = len(rd.pages)
-                    txt = "\n".join((rd.pages[i].extract_text() or "") for i in range(min(len(rd.pages), 35)))
-                    if len(txt.strip()) < 30 and meta["pages"] > 0:
+                    chunks = []
+                    ocr_pages = []
+                    limit = min(len(rd.pages), 35)
+                    for i in range(limit):
+                        t = rd.pages[i].extract_text() or ""
+                        if len(t.strip()) < 20:
+                            ocr_pages.append(i + 1)
+                        chunks.append(t)
+                    joined = "\n".join(chunks)
+                    partial = len(rd.pages) > 35 or len(joined) > 100000
+                    if ocr_pages:
+                        meta["needs_ocr_pages"] = ocr_pages[:30]
+                    if meta["pages"] > 0 and len(ocr_pages) == limit and not partial:
                         meta["extract_status"] = "needs_ocr"
-                    elif len(rd.pages) > 35:
-                        meta["extract_status"] = "truncated"
-                    return txt[:100000], meta
+                    elif ocr_pages:
+                        meta["extract_status"] = "partial_needs_ocr"
+                    elif partial:
+                        meta["extract_status"] = "partial"
+                    return joined[:100000], meta
                 except Exception as exc:
                     meta["extract_status"] = f"error:{type(exc).__name__}"
                     return "", meta
@@ -1828,7 +2479,9 @@ def extract_text(p: Path) -> tuple[str, dict]:
             meta["schema"] = m.schema
             meta["unit_scale"] = ifcopenshell.util.unit.calculate_unit_scale(m)
             lines = [f"IFC schema={m.schema} unit_scale={meta['unit_scale']}"]
-            for st in m.by_type("IfcBuildingStorey")[:20]:
+            storeys = m.by_type("IfcBuildingStorey")
+            partial = len(storeys) > 20
+            for st in storeys[:20]:
                 lines.append(f"Storey {st.Name}: Elevation={st.Elevation}")
             psets = {}
             for ps in m.by_type("IfcPropertySet"):
@@ -1841,10 +2494,17 @@ def extract_text(p: Path) -> tuple[str, dict]:
                     nv = getattr(getattr(pr, "NominalValue", None), "wrappedValue", None)
                     if nm and nv is not None:
                         props.setdefault(nm, set()).add(str(nv)[:40])
+            if len(psets) > 40:
+                partial = True
             for pname, props in sorted(psets.items())[:40]:
+                if len(props) > 12:
+                    partial = True
                 pstr = ", ".join(f"{k}={sorted(v)[:4]}" for k, v in sorted(props.items())[:12])
                 lines.append(f"{pname}: {pstr}")
-            return "\n".join(lines)[:80000], meta
+            joined = "\n".join(lines)
+            if partial or len(joined) > 80000:
+                meta["extract_status"] = "partial"
+            return joined[:80000], meta
         if ext == ".dxf":
             import ezdxf
             doc = ezdxf.readfile(str(p))
@@ -1860,7 +2520,11 @@ def extract_text(p: Path) -> tuple[str, dict]:
                     elif e.dxftype() == "INSERT":
                         for att in getattr(e, "attribs", []):
                             notes.append(f"[{layout.name}:ATTR:{att.dxf.tag}] {att.dxf.text}")
-            return ("Layers: " + ", ".join(layers) + "\n" + "\n".join(notes[:400]))[:80000], meta
+            partial = len(notes) > 400
+            joined = "Layers: " + ", ".join(layers) + "\n" + "\n".join(notes[:400])
+            if partial or len(joined) > 80000:
+                meta["extract_status"] = "partial"
+            return joined[:80000], meta
         meta["extract_status"] = "unsupported"
         return "", meta
     except Exception as exc:
@@ -1868,53 +2532,64 @@ def extract_text(p: Path) -> tuple[str, dict]:
         meta["extract_error"] = str(exc)[:120]
     return "", meta
 
-# Resolve register_path BEFORE scanning so it can never self-cite as corpus evidence (H24).
-reg_real = None
+# Resolve register_path BEFORE scanning so it can never self-cite as corpus evidence.
+reg_real, reg_err = None, None
 if reg_path:
-    rp_cand = Path(reg_path)
-    if not rp_cand.is_absolute():
-        rp_cand = root / rp_cand
-    reg_real = os.path.realpath(str(rp_cand))
+    reg_real, _, reg_err = resolve_confined(reg_path, allowed_root_raw, expect="file")
 
 inventory = []
 active_texts = {}
 superseded_texts = {}
+incomplete_active_docs = set()
 excluded_dirs = []
+walk_errors = []
 skipped_oversize = 0
 skipped_cap = 0
 unreadable_files = 0
-seen_count = 0
+seen_files = 0
+total_entries_seen = 0
 cap_hit = False
+timed_out = False
 
-for dirpath, dirnames, filenames in os.walk(root):
-    if cap_hit:
+def _on_walk_err(exc):
+    walk_errors.append(str(exc)[:140])
+
+for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_err):
+    if cap_hit or timed_out:
+        break
+    if time.monotonic() > deadline:
+        timed_out = True
         break
     kept_dirs = []
     for d in sorted(dirnames):
+        total_entries_seen += 1
         if d.lower() in SKIP_DIRS or d.startswith("."):
             excluded_dirs.append(Path(dirpath, d).relative_to(root).as_posix())
         else:
             kept_dirs.append(d)
     dirnames[:] = kept_dirs
     for fn in sorted(filenames):
+        total_entries_seen += 1
+        if total_entries_seen > 5000:
+            cap_hit = True
+            skipped_cap += 1
+            break
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
         if fn.startswith("."):
             continue
         fp = Path(dirpath) / fn
         try:
             fp_real = os.path.realpath(str(fp))
-            if not in_root(fp_real):
+            if _has_artifacts_part(fp_real) or _is_forbidden_sys(fp_real):
                 unreadable_files += 1
                 continue
-            if fp.is_symlink():
-                try:
-                    if os.path.commonpath([str(root), fp_real]) != str(root):
-                        unreadable_files += 1
-                        continue
-                except ValueError:
-                    unreadable_files += 1
-                    continue
+            if os.path.commonpath([str(root), fp_real]) != str(root):
+                unreadable_files += 1
+                continue
             st_info = fp.stat()
-        except OSError:
+        except (OSError, ValueError):
             unreadable_files += 1
             continue
         rel = fp.relative_to(root).as_posix()
@@ -1923,16 +2598,17 @@ for dirpath, dirnames, filenames in os.walk(root):
             continue
         if st_info.st_size > 25_000_000:
             skipped_oversize += 1
-            inventory.append({"rel": rel, "status": "LARGE_BINARY", "bytes": st_info.st_size})
+            inventory.append({"rel": rel, "status": "LARGE_BINARY", "extract_status": "oversize", "bytes": st_info.st_size})
             continue
-        seen_count += 1
-        if seen_count > 180:
+        seen_files += 1
+        if seen_files > 180:
             skipped_cap += 1
             cap_hit = True
             break
         if reg_real and fp_real == reg_real:
             continue
         txt, meta = extract_text(fp)
+        est = meta.get("extract_status", "ok")
         head = txt[:2500]
         if TEMPLATE_RE.search(rel):
             status = "TEMPLATE"
@@ -1945,6 +2621,8 @@ for dirpath, dirnames, filenames in os.walk(root):
 
         if status in ("ACTIVE", "LIBRARY_STD"):
             active_texts[rel] = txt.lower()
+            if est != "ok":
+                incomplete_active_docs.add(rel)
         elif status == "ARCHIVE_SUPERSEDED":
             superseded_texts[rel] = txt.lower()
 
@@ -1961,7 +2639,7 @@ for dirpath, dirnames, filenames in os.walk(root):
         entry = {
             "rel": rel,
             "status": status,
-            "extract_status": meta.get("extract_status", "ok"),
+            "extract_status": est,
             "dates": dates,
             "revs": revs,
             "pillars": {k: v for k, v in p_counts.items() if v > 0},
@@ -1973,15 +2651,32 @@ for dirpath, dirnames, filenames in os.walk(root):
             entry["sheets"] = meta["sheets"]
         if meta.get("pages"):
             entry["pages"] = meta["pages"]
+        if meta.get("needs_ocr_pages"):
+            entry["needs_ocr_pages"] = meta["needs_ocr_pages"]
         inventory.append(entry)
 
+inv_complete = (
+    not cap_hit
+    and not timed_out
+    and skipped_oversize == 0
+    and unreadable_files == 0
+    and len(walk_errors) == 0
+)
+ext_complete = inv_complete and len(incomplete_active_docs) == 0
+
 result = {
+    "status": "timed_out" if timed_out else ("ok" if ext_complete else "incomplete"),
     "root": str(root),
-    "inventory_complete": (not cap_hit and skipped_oversize == 0 and unreadable_files == 0),
+    "inventory_complete": inv_complete,
+    "extraction_complete": ext_complete,
     "files_scanned": len(inventory),
+    "total_entries_seen": total_entries_seen,
     "skipped_oversize": skipped_oversize,
     "skipped_cap": skipped_cap,
     "unreadable_files": unreadable_files,
+    "walk_error_count": len(walk_errors),
+    "walk_errors": walk_errors[:10],
+    "incomplete_active_files": sorted(incomplete_active_docs)[:40],
     "excluded_dirs": excluded_dirs[:20],
     "status_counts": {
         st: sum(1 for x in inventory if x.get("status") == st)
@@ -1990,14 +2685,12 @@ result = {
     "inventory": inventory[:80],
 }
 
-# Mode 2: Bidirectional Register Audit
+# Mode 2: Bidirectional Register Audit (uses shared module-level audit_register_rows)
 if reg_path:
-    rp = Path(reg_real) if reg_real else Path(reg_path)
-    if not in_root(str(rp)):
-        result["register_audit"] = {"error": f"register_path outside allowed root: {reg_path}"}
-    elif not rp.exists():
-        result["register_audit"] = {"error": f"register_path not found: {reg_path}"}
+    if reg_err or not reg_real:
+        result["register_audit"] = {"error": reg_err or f"register_path invalid: {reg_path}"}
     else:
+        rp = Path(reg_real)
         rows = []
         col_warnings = []
         def _map_header(v: str):
@@ -2012,6 +2705,7 @@ if reg_path:
         if rp.suffix.lower() == ".csv":
             with open(rp, encoding="utf-8-sig", errors="replace", newline="") as fh:
                 reader = csv.DictReader(fh)
+                mapped_cols = set()
                 for i, r in enumerate(reader, 2):
                     rd = {"row_num": i}
                     extras = []
@@ -2021,11 +2715,15 @@ if reg_path:
                         mapped = _map_header(k)
                         if mapped and mapped not in rd:
                             rd[mapped] = v
+                            mapped_cols.add(mapped)
                         else:
                             extras.append("" if v is None else str(v))
                     if extras:
                         rd["_extra"] = " ".join(extras)
                     rows.append(rd)
+                for req_c in ("document", "clause"):
+                    if req_c not in mapped_cols:
+                        col_warnings.append(f"Required CSV header '{req_c}' not detected")
         else:
             import openpyxl
             wb = openpyxl.load_workbook(rp, data_only=True, read_only=True)
@@ -2046,8 +2744,9 @@ if reg_path:
                         if m:
                             col_map.setdefault(m, ci)
                     break
-            if not col_map:
-                col_warnings.append(f"No recognized header columns found in first 20 rows of sheet {ws_name!r}")
+            for req_c in ("document", "clause"):
+                if req_c not in col_map:
+                    col_warnings.append(f"Required XLSX header '{req_c}' not found in sheet {ws_name!r}")
             for ri, rvals in enumerate(ws.iter_rows(min_row=hdr_row + 1, max_col=40, values_only=True), hdr_row + 1):
                 if not any(v is not None and str(v).strip() for v in rvals):
                     continue
@@ -2062,215 +2761,52 @@ if reg_path:
                 rows.append(rd)
             wb.close()
 
-        THOUSANDS_RE = re.compile(r"(?<!\w)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\w)")
-        NUM_RE = re.compile(r"(?<![A-Za-z0-9_])[-−]?\d+(?:\.\d+)?")
-        HYPHEN_RE = re.compile(r"(?:[A-Za-z]-\d+(?:\.\d+)?|\b\d+\s*ft-\d+\s*in\b|(?<=\s)-\s+\d+(?:\.\d+)?)")
-        GUID_RE = re.compile(r"(?:^|[\s(])#\d+\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|(?<![A-Za-z0-9_$])[0-3][0-9A-Za-z_$]{21}(?![A-Za-z0-9_$])", re.I)
-        COUNT_RE = re.compile(r"^\s*\d+\s+(?:panels?|frames?|openings?|units?|rows?|sheets?|items?|elements?|objects?|instances?|doors?|columns?|beams?|piers?|walls?)\s*$", re.I)
-        PH_RE = re.compile(r"\b(?:TBD|TODO|FIXME|XXX|PLACEHOLDER)\b", re.I)
-
-        def sstr(v): return "" if v is None else str(v).strip()
-        def nk(s): return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
-        def decs(t):
-            out = set()
-            for m in re.finditer(r"(?<![A-Za-z0-9_])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?", t.replace("\u2212", "-")):
-                try: out.add(Decimal(m.group(0).replace(",", "")).normalize())
-                except InvalidOperation: pass
-            return out
-
-        akeys = {rel: (nk(posixpath.basename(rel)), nk(rel)) for rel in active_texts}
-        skeys = {rel: (nk(posixpath.basename(rel)), nk(rel)) for rel in superseded_texts}
-        def mdoc(df, mp):
-            dn = nk(df)
-            if not dn: return None, 0.0
-            dt = [t for t in dn.split() if len(t) >= 2]
-            best, bs = None, 0.0
-            for rel, (bk, fk) in mp.items():
-                sk = re.sub(r"\s+(pdf|docx|xlsx|csv|txt|md|eml|ifc|dxf|json|xml|sec)$", "", bk)
-                if dn == bk or dn == sk or dn == fk:
-                    sc = 2.0 + len(sk) / 1000.0
-                elif len(dn) >= 4 and (dn in fk or sk in dn):
-                    sc = 1.0 + len(sk) / 1000.0
-                else:
-                    ft = set(fk.split())
-                    if not dt: continue
-                    sc = sum(1 for t in dt if t in ft) / max(len(dt), 1)
-                    if sc < 0.6: continue
-                if sc > bs:
-                    best, bs = rel, sc
-            return best, bs
-
-        cited_set, pfind = set(), []
-        non_empty = 0
-        for idx, row in enumerate(rows, 1):
-            rn = row.get("row_num", idx)
-            ds, cs, vs = sstr(row.get("document")), sstr(row.get("clause")), sstr(row.get("value"))
-            rs = sstr(row.get("requirement"))
-            if not (ds or cs or rs or vs):
-                continue
-            non_empty += 1
-            atxt = " ".join(sstr(v) for k, v in row.items() if k != "row_num")
-            ma, sa = mdoc(ds, akeys)
-            ms, ss = mdoc(ds, skeys)
-            m_act, m_sup = None, None
-            if ms and ss > sa: m_sup = ms
-            elif ma: m_act = ma
-            elif ms: m_sup = ms
-            if m_sup:
-                pfind.append({"row": rn, "code": "SUPERSEDED_OR_NON_GOVERNING_DOC", "detail": f"{ds!r} -> {m_sup}"})
-            elif m_act:
-                cited_set.add(m_act)
-            elif ds:
-                pfind.append({"row": rn, "code": "UNRESOLVED_DOC", "detail": f"{ds!r}"})
-            cparts = [p.strip() for p in re.split(r"[;,]|(?:\band\b)", cs, flags=re.I) if p.strip()]
-            if ";" in ds or len(cparts) > 2:
-                pfind.append({"row": rn, "code": "MULTI_DOC_OR_CLAUSE_OVERLOAD", "detail": f"doc={ds[:40]!r} clause={cs[:50]!r}"})
-            if GUID_RE.search(cs):
-                pfind.append({"row": rn, "code": "INSTANCE_ID_OR_GUID_AS_CLAUSE", "detail": cs[:60]})
-            cm = THOUSANDS_RE.findall(atxt)
-            if cm:
-                pfind.append({"row": rn, "code": "THOUSANDS_COMMA", "detail": str(cm[:4])})
-            vnums = NUM_RE.findall(vs)
-            rnums = NUM_RE.findall(atxt)
-            if len(vnums) > 6 or len(rnums) > max_nums_row:
-                pfind.append({"row": rn, "code": "NUMBER_COUNT_EXCEEDED", "detail": f"val={len(vnums)}/6, row={len(rnums)}/{max_nums_row}"})
-            hy = HYPHEN_RE.findall(vs)
-            if hy:
-                pfind.append({"row": rn, "code": "AMBIGUOUS_HYPHEN_NUMBER", "detail": str(hy[:4])})
-            if COUNT_RE.match(vs):
-                pfind.append({"row": rn, "code": "COLLAPSED_COUNT_ROW", "detail": vs})
-            ph = PH_RE.findall(atxt)
-            if ph:
-                pfind.append({"row": rn, "code": "PLACEHOLDER_OR_GENERIC", "detail": str(ph[:4])})
-            if m_act and cs:
-                dtxt = active_texts[m_act]
-                ctoks = re.findall(r"(?:Pset_[A-Za-z0-9_]+|(?:Section|Clause|Article|Table|Note|Part)\s+[A-Za-z0-9.\-]+|\b\d+(?:\.\d+){1,3}\b|§\s*\d+(?:\.\d+)*)", cs, re.I)
-                fpos = -1
-                for t in ctoks[:4]:
-                    ct = t.lstrip("§").strip().lower()
-                    mp = re.search(r"(?<![A-Za-z0-9.])" + re.escape(ct) + r"(?![A-Za-z0-9.])", dtxt, re.I)
-                    if mp:
-                        fpos = mp.start()
-                        break
-                if ctoks and fpos < 0:
-                    pfind.append({"row": rn, "code": "CLAUSE_NOT_FOUND", "detail": f"{ctoks[:3]} not in {m_act}"})
-                elif fpos >= 0 and vnums:
-                    win = dtxt[max(0, fpos - 600) : fpos + 1800]
-                    wdecs = decs(win)
-                    miss, checked = [], 0
-                    for ns in vnums[:4]:
-                        try:
-                            dv = Decimal(ns.replace("\u2212", "-")).normalize()
-                        except InvalidOperation:
-                            continue
-                        if dv in (Decimal("0"), Decimal("1"), Decimal("2")):
-                            continue
-                        checked += 1
-                        if dv not in wdecs:
-                            miss.append(ns)
-                    if checked > 0 and len(miss) == checked:
-                        pfind.append({"row": rn, "code": "CROSS_CLAUSE_VALUE_MISMATCH", "detail": f"{miss[:3]} not near {cs[:40]!r} in {m_act}"})
-        if non_empty > 380:
-            pfind.append({"row": 0, "code": "ROW_CAP_RISK", "detail": f"{non_empty} rows exceeds 380"})
-
-        active_only = sorted(x["rel"] for x in inventory if x.get("status") == "ACTIVE")
-        zero_cit = [r for r in active_only if r not in cited_set]
-        by_code = {}
-        for f in pfind:
-            by_code[f["code"]] = by_code.get(f["code"], 0) + 1
-        result["register_audit"] = {
-            "register_file": str(rp),
-            "rows_read": len(rows),
-            "rows_audited": non_empty,
-            "schema_warnings": col_warnings,
-            "active_project_files_total": len(active_only),
-            "active_project_files_cited": len(active_only) - len(zero_cit),
-            "active_file_coverage_pct": round(100.0 * (len(active_only) - len(zero_cit)) / len(active_only), 1) if active_only else None,
-            "zero_citation_active_files": zero_cit[:40],
-            "precision_issue_count": len(pfind),
-            "precision_counts_by_code": by_code,
-            "precision_findings": pfind[:40],
+        # Allow resolving both ACTIVE and LIBRARY_STD citations while computing coverage
+        # strictly over project ACTIVE documents.
+        active_project_set = {
+            x["rel"]
+            for x in inventory
+            if x.get("status") == "ACTIVE" and x["rel"] in active_texts
         }
+        reg_res = audit_register_rows(
+            rows,
+            active_texts,
+            superseded_texts,
+            max_numbers_per_row=max_nums_row,
+            incomplete_active_docs=incomplete_active_docs,
+            coverage_denominator_docs=active_project_set,
+        )
+        reg_res["register_file"] = str(rp)
+        reg_res["schema_warnings"] = col_warnings
+        reg_res["corpus_extraction_complete"] = ext_complete
+        result["register_audit"] = reg_res
 
-# Mode 3: CSI MasterFormat Spec Hygiene Audit
+# Mode 3: CSI MasterFormat Spec Hygiene Audit (uses shared module-level audit_csi_spec_paragraphs)
 if spec_path:
-    sp_cand = Path(spec_path)
-    if not sp_cand.is_absolute():
-        sp_cand = root / sp_cand
-    sp = Path(os.path.realpath(str(sp_cand)))
-    if not in_root(str(sp)):
-        result["spec_audit"] = {"error": f"spec_docx_path outside allowed root: {spec_path}"}
-    elif not sp.exists():
-        result["spec_audit"] = {"error": f"spec_docx_path not found: {spec_path}"}
+    sp_real, _, sp_err = resolve_confined(spec_path, allowed_root_raw, expect="file")
+    if sp_err or not sp_real:
+        result["spec_audit"] = {"error": sp_err or f"spec_docx_path invalid: {spec_path}"}
     else:
+        sp = Path(sp_real)
         paras, dstat = read_docx_body_paras(sp)
         if dstat != "ok":
             result["spec_audit"] = {"file": str(sp), "docx_status": dstat, "error": f"DOCX unreadable or empty ({dstat})"}
         else:
-            full = "\n".join(paras)
-            STD_RE = re.compile(r"\b(?:ANSI/(?:IES|IEEE|NEMA|NFPA|UL|ASME|ASHRAE|TIA)|AEIC|ANSI|ASHRAE|ASME|ASTM|AWS|CSA|EIA|FCC|ICEA|IEC|IEEE|IES|ISO|MSS|NEMA|NETA|NFPA|SSPC|TIA|UFM|UFC|UL)\s+(?=[A-Z0-9.\-–—/\s]*\d)[A-Z0-9]+(?:[.\-–—/][A-Z0-9]+)*(?:\s+\d+(?:[.\-–—/][A-Z0-9]+)*)?\b")
-            XREF_RE = re.compile(r"\bSection\s+(\d{2}\s+\d{2}\s+\d{2}(?:\.\d{2})?)(?:\s+([A-Z0-9][A-Z0-9\s/\-,&()]+?))?(?=[.;,\n]|(?:\s+(?:and|or|for|in|to|as|is|are|applies|apply|paragraph|part|regarding)\b)|$)", re.I)
-            BRK_RE = re.compile(r"\[[^\]]{1,120}\]")
-            FUSED_RE = re.compile(r"(?:\b(?:for|to|of|at|in|by|is|as|and)\d+\b|[a-z],[A-Za-z])")
-            def nstd(s): return re.sub(r"\s+", " ", re.sub(r"[\u2010-\u2015\u2212]", "-", s.strip())).upper()
-            def nsec(s):
-                d = re.sub(r"\s+", "", s.strip())
-                return f"{d[:2]} {d[2:4]} {d[4:6]}" if len(d) == 6 and d.isdigit() else re.sub(r"\s+", " ", s.strip())
-            arts, cur, buf = [], "_HEADER", []
-            for p in paras:
-                if re.match(r"^(?:PART\s+[123]\b|\d+\.\d+(?:\.\d+)*\s+[A-Z])", p):
-                    arts.append((cur, "\n".join(buf)))
-                    cur, buf = p, [p]
-                else:
-                    buf.append(p)
-            arts.append((cur, "\n".join(buf)))
-            rchunks = [t for h, t in arts if re.match(r"^1\.\d+\s+REFERENCES\b", h, re.I)]
-            bchunks = [t for h, t in arts if not re.match(r"^1\.\d+\s+REFERENCES\b", h, re.I)]
-            listed = {nstd(m.group(0)) for m in STD_RE.finditer("\n".join(rchunks))}
-            cited = {nstd(m.group(0)) for m in STD_RE.finditer("\n".join(bchunks))}
-            pats = [r"\bUFC\s+\d+[\-–—]\d+[\-–—]\d+\b", r"\bSPECIFIER\s+NOTE\b", r"\*{3,}"]
-            for extra_p in (prohib_pats or []):
-                if extra_p not in pats:
-                    pats.append(extra_p)
-            phits, inv_pats = {}, []
-            for pat in pats:
-                try:
-                    rx = re.compile(pat, re.I)
-                    hs = sorted({m.group(0) for m in rx.finditer(full)})
-                    if hs:
-                        phits[pat] = hs[:15]
-                except re.error as exc:
-                    inv_pats.append(f"{pat!r}: {exc}")
-            ntoc = {nsec(k): str(v).strip().upper() for k, v in project_toc.items()}
-            xissues = []
-            mdiv = re.search(r"(?:^|[^0-9])(\d{2})[\s_-]?\d{2}[\s_-]?\d{2}(?:[^0-9]|$)", sp.name)
-            dpfx = mdiv.group(1) if mdiv else ""
-            for m in XREF_RE.finditer(full):
-                snum, stitle = nsec(m.group(1)), (m.group(2) or "").strip()
-                if snum in ntoc:
-                    if stitle and stitle.upper() != ntoc[snum]:
-                        xissues.append(f"Section {snum}: got {stitle!r}, expected {ntoc[snum]!r}")
-                elif ntoc and dpfx and snum.startswith(dpfx):
-                    xissues.append(f"Dangling same-division ref to excluded Section {snum}")
-            result["spec_audit"] = {
-                "file": str(sp),
-                "docx_status": dstat,
-                "has_references_article": bool(rchunks),
-                "listed_count": len(listed),
-                "cited_count": len(cited),
-                "listed_not_cited": sorted(listed - cited),
-                "cited_not_listed": sorted(cited - listed),
-                "prohibited_hits": phits,
-                "invalid_patterns": inv_pats,
-                "unresolved_brackets": BRK_RE.findall(full)[:20],
-                "xref_issues": sorted(set(xissues))[:20],
-                "fused_word_glitches": FUSED_RE.findall(full)[:15],
-                "dangling_colons": [p[:100] for p in paras if p.endswith(":.")][:10],
-                "article_headings": [h for h, _ in arts if h != "_HEADER"][:40],
-            }
+            exp_subs = set(expected_sub_codes) if expected_sub_codes else None
+            sa = audit_csi_spec_paragraphs(
+                paras,
+                filename=str(sp),
+                project_toc=project_toc or None,
+                prohibited_patterns=prohib_pats,
+                expected_submittal_codes=exp_subs,
+            )
+            sa["docx_status"] = dstat
+            result["spec_audit"] = sa
 
 emit(result)
 """
+
+_CORPUS_SCAN_SCRIPT = _COMMON_PAYLOAD_HELPERS + "\n" + _build_corpus_shared_src() + "\n" + _CORPUS_SCAN_BODY
 
 
 def _build_exec_cmd(script_src: str, cfg: dict[str, Any]) -> str:
@@ -2301,6 +2837,8 @@ async def run_audit_tool(
 ) -> str:
   """Dispatches one read-only deterministic audit tool inside the container."""
   workdir = _agent_workdir(agent)
+  if not workdir or workdir.strip() in ("", "/"):
+    return "error: session workdir is not configured; workspace confinement required."
   is_read_only = bool(getattr(agent, "read_only", False))
   try:
     if name == "inspect_xlsx_live":
@@ -2317,7 +2855,7 @@ async def run_audit_tool(
           _XLSX_LIVE_SCRIPT,
           {
               "path": resolved,
-              "allowed_root": workdir or "/",
+              "allowed_root": workdir,
               "require_live_formulas": req_live,
               "budget_sec": 155.0,
           },
@@ -2342,7 +2880,7 @@ async def run_audit_tool(
         if not isinstance(gen_script, str) or not gen_script.strip():
           return "error: generator_script must be a non-empty string."
         resolved_gen = agent.path(gen_script.strip())
-        if _is_forbidden_path(resolved_gen, workdir=workdir):
+        if _is_forbidden_path(resolved_gen, workdir=workdir, allow_tmp_work=True):
           return (
               f"error: access to restricted path {gen_script!r} is not"
               " permitted."
@@ -2407,10 +2945,13 @@ async def run_audit_tool(
       if isinstance(raw_to, bool) or not isinstance(raw_to, int):
         return "error: script_timeout_sec must be an integer."
       script_to_int = max(10, min(240, raw_to))
-      total_to = min(360, (script_to_int * (2 if check_det and resolved_gen else 1) if resolved_gen else 0) + 150)
+      total_to = min(
+          360,
+          (script_to_int * (2 if check_det and resolved_gen else 1) if resolved_gen else 0) + 150,
+      )
       cfg = {
           "ifc_path": resolved_ifc,
-          "allowed_root": workdir or "/",
+          "allowed_root": workdir,
           "read_only": is_read_only,
           "generator_script": resolved_gen,
           "check_determinism": check_det,
@@ -2458,17 +2999,25 @@ async def run_audit_tool(
           or not all(isinstance(x, str) for x in prohib)
       ):
         return "error: prohibited_patterns must be a list of regex strings."
+      exp_subs = args.get("expected_submittal_codes")
+      if exp_subs is not None and (
+          not isinstance(exp_subs, list)
+          or not all(isinstance(x, str) and x.strip() for x in exp_subs)
+      ):
+        return "error: expected_submittal_codes must be a list of non-empty strings."
       max_n = args.get("max_numbers_per_row", 8)
       if isinstance(max_n, bool) or not isinstance(max_n, int) or max_n < 1:
         return "error: max_numbers_per_row must be a positive integer."
       cfg = {
           "root_dir": resolved_root,
-          "allowed_root": workdir or "/",
+          "allowed_root": workdir,
           "register_path": resolved_reg,
           "spec_docx_path": resolved_spec,
           "project_toc": toc,
           "prohibited_patterns": prohib,
+          "expected_submittal_codes": exp_subs,
           "max_numbers_per_row": max_n,
+          "budget_sec": 95.0,
       }
       cmd = _build_exec_cmd(_CORPUS_SCAN_SCRIPT, cfg)
       return await agent.bash(cmd, timeout_sec=120)

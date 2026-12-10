@@ -47,19 +47,34 @@ def floor_dec(val: str | int | float | Decimal, decimals: int) -> Decimal:
 
 ## 2. Excel (`openpyxl`) + LibreOffice Recalculation & Live Propagation Audit
 
-Always call the built-in **`inspect_xlsx_live(path)`** tool to audit original formulas (`ArrayFormula`/`DataTableFormula`), uncached/lost formulas, Excel error cells (`data_type == "e"`), hardcoded totals, and live perturbation propagation. When recalculating a deliverable workbook in-place before running `inspect_xlsx_live`, use an isolated `/tmp` profile URI, verify the converted output parses with zero formula errors, and replace atomically:
+Always call the built-in **`inspect_xlsx_live(path)`** tool to audit original formulas (`ArrayFormula`/`DataTableFormula`), uncached/lost formulas (including missing sheets), Excel error cells (`data_type == "e"`), hardcoded totals, volatile-filtered live perturbation propagation, and `status == "ok"`. When recalculating a deliverable workbook in-place before running `inspect_xlsx_live`, inventory original formulas FIRST, verify the converted output in BOTH formula mode (`data_only=False`) and cached-value mode (`data_only=True`) with zero lost formulas/errors/blank caches, and only then stage via a unique temp file in the destination directory before `os.replace()`:
 
 ```python
 import os, subprocess, tempfile
 from pathlib import Path
 import openpyxl
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+
+EXCEL_ERRS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"}
+
+def _is_formula(cell) -> bool:
+    v = cell.value
+    return isinstance(v, (ArrayFormula, DataTableFormula)) or cell.data_type == "f" or (
+        isinstance(v, str) and v.startswith("=") and cell.data_type != "s"
+    )
 
 def recalc_xlsx_inplace(xlsx_path: str) -> None:
-    """Recalculate workbook via isolated headless LibreOffice, verify, and replace atomically."""
+    """Recalculate via isolated LibreOffice, verify formula & cache integrity, then atomically replace."""
     p = Path(xlsx_path).resolve()
+    wb_orig = openpyxl.load_workbook(p, data_only=False)
+    orig_coords = {
+        (s, c.coordinate)
+        for s in wb_orig.sheetnames if hasattr(wb_orig[s], "iter_rows")
+        for row in wb_orig[s].iter_rows() for c in row if _is_formula(c)
+    }
+    wb_orig.close()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="lo_recalc_") as tmp:
-        prof = (Path(tmp) / "prof").resolve()
-        out = Path(tmp) / "out"
+        prof, out = (Path(tmp) / "prof").resolve(), Path(tmp) / "out"
         out.mkdir()
         subprocess.run(
             ["libreoffice", "--headless", "--norestore", "--nolockcheck",
@@ -70,11 +85,29 @@ def recalc_xlsx_inplace(xlsx_path: str) -> None:
         rec = out / p.name
         if not rec.exists() or rec.stat().st_size == 0:
             raise RuntimeError(f"LibreOffice produced no output for {p.name}")
-        wb = openpyxl.load_workbook(rec, data_only=True)
-        wb.close()
-        tmp_dst = p.with_suffix(".tmp.xlsx")
-        tmp_dst.write_bytes(rec.read_bytes())
-        os.replace(tmp_dst, p)
+        wb_f = openpyxl.load_workbook(rec, data_only=False)
+        wb_v = openpyxl.load_workbook(rec, data_only=True)
+        try:
+            for s, coord in orig_coords:
+                if s not in wb_f.sheetnames or not _is_formula(wb_f[s][coord]):
+                    raise RuntimeError(f"Formula lost during LibreOffice recalc: {s}!{coord}")
+                cv = wb_v[s][coord]
+                if cv.data_type == "e" or cv.value is None or (
+                    isinstance(cv.value, str) and (cv.value.strip() in EXCEL_ERRS or cv.value.startswith("Err:"))
+                ):
+                    raise RuntimeError(f"Broken or empty formula cache at {s}!{coord}: {cv.value!r}")
+        finally:
+            wb_f.close()
+            wb_v.close()
+        fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.stem}_", suffix=".xlsx")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(rec.read_bytes())
+            os.replace(tmp_name, p)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 ```
 
 ---
@@ -121,43 +154,34 @@ def extract_pdf_summary(pdf_path: str) -> dict:
 
 ---
 
-## 4. IFC4 (`ifcopenshell`) Dual-BVH Clash, Stacked-Headroom & Z-Envelope Audit
+## 4. IFC (`ifcopenshell`) Release Verification Contract (`inspect_ifc_3d`)
 
-Prefer calling the built-in **`inspect_ifc_3d(ifc_path)`** tool directly (which handles STEP-ID extraction `c.a.id()`, `convert-back-units=False`, `geometry_status` completeness, `allow_touching=True` with intentional IFC port/opening separation, FFL-relative clear height, spatial-indexed stacked headroom, and sprinkler obstructions). Minimal standalone pattern:
+**ALWAYS use the built-in `inspect_ifc_3d(ifc_path=...)` tool for release decisions** — NEVER rely on ad-hoc snippets that ignore `it.initialize() == False`, unmeshed `Body` elements, missing length-unit declarations, multi-storey FFL datums, or deep penetrations. `inspect_ifc_3d` snapshots and hashes the exact bytes verified, verifies bundled EXPRESS rules from a private empty directory, checks finite non-degenerate triangle meshes against every expected `Body`/`Facetation`/`Surface` product, separates verified port/opening touching interfaces from deep penetrations, checks global-and-local stacked-run clearances, resolves per-storey world FFL datums, and checks IFC4/IFC2X3 sprinkler zones.
 
 ```python
-import numpy as np
-import ifcopenshell, ifcopenshell.geom, ifcopenshell.util.unit
-
-def audit_ifc_3d(ifc_path: str, tol_mm: float = 2.0, ffl_mm: float = 0.0, clear_h_mm: float = 2600.0) -> dict:
-    model = ifcopenshell.open(ifc_path)
-    scale = ifcopenshell.util.unit.calculate_unit_scale(model)
-    settings = ifcopenshell.geom.settings()
-    settings.set(settings.USE_WORLD_COORDS, True)
-    try: settings.set("convert-back-units", False)
-    except Exception: pass
-    it, tree = ifcopenshell.geom.iterator(settings, model, 2), ifcopenshell.geom.tree()
-    meta, prods = {}, []
-    if it.initialize():
-        while True:
-            sh = it.get()
-            e = model.by_id(sh.id)
-            if not (e.is_a("IfcOpeningElement") or e.is_a("IfcSpace")):
-                tree.add_element(sh)
-                v = np.asarray(sh.geometry.verts, float).reshape(-1, 3) * 1000.0
-                if len(v):
-                    meta[e.id()] = (e.is_a(), e.Name or f"#{e.id()}", v.min(0), v.max(0))
-                    prods.append(e)
-            if not it.next():
-                break
-    sid = lambda n: n.id() if callable(getattr(n, "id", None)) else model.by_guid(n.get_guid()).id()
-    pk = lambda c: tuple(sorted((sid(c.a), sid(c.b))))
-    pen = {pk(c) for c in tree.clash_intersection_many(prods, prods, tolerance=tol_mm / 1000.0, check_all=True) if sid(c.a) != sid(c.b)}
-    col = {pk(c) for c in tree.clash_collision_many(prods, prods, allow_touching=True) if sid(c.a) != sid(c.b)}
-    touch = sorted(col - pen)  # filter intentional IfcRelConnectsPorts / IfcRelFillsElement pairs!
-    low = [(c, n, round(float(lo[2] - ffl_mm), 1)) for c, n, lo, _ in meta.values() if 0.0 <= (lo[2] - ffl_mm) < clear_h_mm]
-    return {"unit_scale": scale, "geom_elements": len(meta), "penetrations": len(pen),
-            "touching_contacts": len(touch), "low_elements": low[:20]}
+def evaluate_ifc_audit_report(rep: dict) -> tuple[str, list[str]]:
+    """Enforce strict UNVERIFIED vs FAIL vs PASS semantics on inspect_ifc_3d JSON output."""
+    if rep.get("status") != "ok":
+        if rep.get("status") == "incomplete" or rep.get("geometry_status") != "complete" or not rep.get("datum_complete"):
+            return "UNVERIFIED", [f"incomplete IFC verification: status={rep.get('status')}, geom={rep.get('geometry_status')}, val={rep.get('validation_status')}"]
+    issues = []
+    if rep.get("validation_status") not in ("ok",):
+        issues.append(f"validation_status={rep.get('validation_status')}")
+    if not rep.get("has_length_unit_declaration"):
+        issues.append("missing LENGTHUNIT declaration")
+    for k in (
+        "schema_error_count", "express_validation_error_count", "bad_2d_profile_count",
+        "unchecked_profile_curve_count", "bvh_penetration_clash_count",
+        "bvh_penetration_on_interfaces_count", "bvh_touching_collision_count",
+        "stacked_headroom_violation_count", "clear_height_band_count",
+        "upper_boundary_violation_count", "underfloor_plenum_violation_count",
+        "sprinkler_zone_violation_count",
+    ):
+        if rep.get(k) not in (0, None):
+            issues.append(f"{k}={rep.get(k)}")
+        elif rep.get(k) is None:
+            return "UNVERIFIED", [f"missing metric {k}"]
+    return ("PASS" if not issues else "FAIL"), issues
 ```
 
 ---
@@ -183,38 +207,66 @@ def audit_dxf(dxf_path: str) -> dict:
 
 ## 6. Finite, Hard-Safety-Gated Optimization Pattern (`scipy` & Discrete Catalog Sweep)
 
-Never rely on `assert` alone (Python `-O` strips `assert`), and ALWAYS check `math.isfinite()` on inputs, solver states, and objectives (because `NaN < 3.0` and `NaN > 1.0` both evaluate `False`!):
+Never rely on `assert` alone (Python `-O` strips `assert`), NEVER hardcode fixed `FOS` thresholds (always pass source-governed `fos_min_by_mode` per failure mode & load combo; mark `UNVERIFIED` if basis is absent!), and ALWAYS validate `math.isfinite()` and domain bounds on **EVERY numeric field of candidate `x`** before computing (so an unread `NaN` variable cannot slip into `G = 1`!):
 
 ```python
 import math
 from scipy.optimize import minimize, differential_evolution
 
-def hard_safety_violations(x) -> list[str]:
-    """Return list of violated constraints (empty list == 100% finite & safe, G = 1)."""
+def validate_candidate_vars(cand: dict, bounds: dict[str, tuple[float, float]]) -> list[str]:
+    """Validate finiteness and domain bounds for EVERY numeric decision variable."""
     errs = []
-    fos = compute_fos(x)
-    dcr = compute_max_dcr(x)
-    if not math.isfinite(fos) or fos < 3.0:
-        errs.append(f"FOS={fos!r} < 3.0 or non-finite")
-    if not math.isfinite(dcr) or dcr > 1.0:
-        errs.append(f"DCR={dcr!r} > 1.0 or non-finite")
+    for name, val in cand.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if not math.isfinite(float(val)):
+                errs.append(f"non-finite candidate var {name}={val!r}")
+    for name, (lo, hi) in bounds.items():
+        v = cand.get(name)
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
+            errs.append(f"missing/non-finite required var {name}={v!r}")
+        elif not (lo <= float(v) <= hi):
+            errs.append(f"{name}={v} outside [{lo}, {hi}]")
     return errs
 
-def optimize_catalog_safely(candidates, objective_fn):
+def hard_safety_violations(
+    cand: dict,
+    *,
+    fos_min_by_mode: dict[str, float],
+    bounds: dict[str, tuple[float, float]],
+    dcr_max: float = 1.0,
+) -> list[str]:
+    """Return violated hard constraints (empty == finite & compliant, G = 1).
+    `fos_min_by_mode` MUST come from governing spec/code (e.g., {'bearing_static': ..., 'sliding': ...}).
+    """
+    errs = validate_candidate_vars(cand, bounds)
+    if errs:
+        return errs
+    if not fos_min_by_mode:
+        return ["UNVERIFIED: missing source-governed FOS criteria by failure mode"]
+    for mode, fos_req in fos_min_by_mode.items():
+        fos = compute_fos(cand, mode)
+        if not math.isfinite(fos) or fos < fos_req:
+            errs.append(f"{mode}: FOS={fos!r} < {fos_req} or non-finite")
+    dcr = compute_max_dcr(cand)
+    if not math.isfinite(dcr) or dcr > dcr_max:
+        errs.append(f"DCR={dcr!r} > {dcr_max} or non-finite")
+    return errs
+
+def optimize_catalog_safely(candidates, objective_fn, *, fos_min_by_mode, bounds):
     feasible = []
     for cand in candidates:
-        errs = hard_safety_violations(cand)
-        if not errs:
+        if not hard_safety_violations(cand, fos_min_by_mode=fos_min_by_mode, bounds=bounds):
             obj = objective_fn(cand)
-            if math.isfinite(obj):
-                feasible.append((obj, cand))
+            if isinstance(obj, (int, float)) and not isinstance(obj, bool) and math.isfinite(float(obj)):
+                feasible.append((float(obj), cand))
     if not feasible:
         raise ValueError("No feasible finite candidate satisfied all hard safety constraints!")
     best_obj, best_cand = min(feasible, key=lambda t: t[0])
-    final_errs = hard_safety_violations(best_cand)
+    # After serializing/rounding best_cand to disk, RE-READ serialized values and re-run ALL gates!
+    final_errs = hard_safety_violations(best_cand, fos_min_by_mode=fos_min_by_mode, bounds=bounds)
     if final_errs:
         raise ValueError(f"SAFETY GATE FAILED: {final_errs}")
     return best_cand, best_obj
 ```
 - **Discrete optimization tip:** Exhaustive evaluation over a finite feasible catalog guarantees the optimum within that set; for branch-and-bound, verify valid lower bounds and optimality gap explicitly.
-- **Continuous optimization tip:** Use `scipy.optimize.minimize` (SLSQP/COBYLA) from multiple feasible starting points or `scipy.optimize.differential_evolution(...)` (standalone function, NOT a `minimize` method!), verify `res.success` and `math.isfinite`, round to constructible increments, and RE-RUN `hard_safety_violations(rounded_solution)` (raising `ValueError` on any violation) on the final serialized values!
+- **Continuous optimization tip:** Use `scipy.optimize.minimize` (SLSQP/COBYLA) from multiple feasible starting points or `scipy.optimize.differential_evolution(...)` (standalone function, NOT a `minimize` method!), check `res.success` AND `all(math.isfinite(v) for v in res.x)` AND `math.isfinite(res.fun)`, round to constructible increments, serialize deliverables, and **re-read the serialized values from disk** to re-run ALL applicable gates (marking `G = 1` only after that post-serialization pass!).

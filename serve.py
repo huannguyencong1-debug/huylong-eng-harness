@@ -240,13 +240,25 @@ READ_ONLY_MCP_HINT = re.compile(
 )
 
 
+_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.S)
+
+
+def _strip_code_fences(text: str) -> str:
+  return _FENCED_BLOCK_RE.sub("", text)
+
+
 def _is_pass_verdict(text: str) -> bool:
-  """Returns True iff `text` is a valid PASS verdict (standalone or structured)."""
+  """Returns True iff `text` is a valid PASS verdict outside fenced code blocks."""
   if not isinstance(text, str) or not text.strip():
     return False
-  if PASS_RE.fullmatch(text):
+  cleaned = _strip_code_fences(text)
+  if PASS_RE.fullmatch(cleaned):
     return True
-  if STRUCTURED_PASS_LINE_RE.search(text) and not ANY_FIX_ITEM_RE.search(text) and not STRUCTURED_FIX_LINE_RE.search(text):
+  if (
+      STRUCTURED_PASS_LINE_RE.search(cleaned)
+      and not ANY_FIX_ITEM_RE.search(cleaned)
+      and not STRUCTURED_FIX_LINE_RE.search(cleaned)
+  ):
     return True
   return False
 
@@ -262,19 +274,20 @@ def _parse_audit_verdict(
         round_num=round_num,
         raw_text=text or "",
     )
-  if _is_pass_verdict(text):
+  cleaned = _strip_code_fences(text)
+  if _is_pass_verdict(cleaned):
     return AuditVerdict(
         status="PASS",
         completed=True,
         round_num=round_num,
         raw_text=text,
     )
-  crit_tags = [m.group(0).strip() for m in CRITICAL_FIX_RE.finditer(text)]
+  crit_tags = [m.group(0).strip() for m in CRITICAL_FIX_RE.finditer(cleaned)]
   has_actionable = bool(
       crit_tags
-      or ANY_FIX_ITEM_RE.search(text)
-      or STRUCTURED_FIX_LINE_RE.search(text)
-      or re.search(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+\S", text)
+      or ANY_FIX_ITEM_RE.search(cleaned)
+      or STRUCTURED_FIX_LINE_RE.search(cleaned)
+      or re.search(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+\S", cleaned)
   )
   if not has_actionable:
     return AuditVerdict(
@@ -314,15 +327,20 @@ def _is_read_only_local_tool(name: str) -> bool:
 
 
 def _is_tool_permitted(name: str, *, read_only: bool) -> bool:
-  """Single canonical permission check used by advertisement, mcp_find, and dispatch."""
+  """Single canonical permission check used by advertisement, mcp_find, and dispatch.
+
+  Checks MCP names (`<server>__<tool>`) BEFORE local prefix checks so an MCP
+  server whose name begins with `inspect_` or `scan_` can never bypass MCP
+  mutation filtering (#3).
+  """
   if not read_only:
     return True
+  if "__" in name:
+    return _is_read_only_mcp_allowed(name)
   if name in MUTATING_BUILTIN:
     return False
   if _is_read_only_local_tool(name) or name in ("mcp_find", "mcp_call"):
     return True
-  if "__" in name:
-    return _is_read_only_mcp_allowed(name)
   return False
 
 
@@ -563,6 +581,11 @@ class PhaseAgent(engine.Agent):
             f"error: tool {name!r} is disabled (blocked / not permitted) in"
             f" {self.role_name} (read-only) phase."
         )
+      if name == "inspect_ifc_3d" and args.get("generator_script") is not None:
+        return (
+            "error: generator_script execution is blocked in read-only"
+            f" {self.role_name} mode; audit the delivered ifc_path directly."
+        )
       if name == "mcp_call":
         target = str(args.get("tool", ""))
         if not _is_tool_permitted(target, read_only=True):
@@ -614,11 +637,13 @@ class PhaseAgent(engine.Agent):
       text = engine.visible(reply.text)
     except (engine.CutOff, engine.openai.OpenAIError, engine.OutOfTime):
       text = ""
+    # Forced timeout/turn-limit wrap-up for AUDITOR never auto-certifies PASS (#4).
     clean_wrap = bool(
         reply is not None
         and reply.finish == "stop"
         and not reply.calls
         and bool(text.strip())
+        and not self.role_name.startswith("AUDITOR")
     )
     self._last_phase_clean_finish = clean_wrap
     out = text if clean_wrap else (text or self.session.final_message)
@@ -756,8 +781,9 @@ class PhaseAgent(engine.Agent):
             await self.compact()
           continue
         if engine.visible(reply.text) or nudges >= 2:
+          # Require non-empty final turn text (not stale head from cut turn) for clean finish (#4).
           self._last_phase_clean_finish = bool(
-              reply.finish == "stop" and bool(text.strip())
+              reply.finish == "stop" and bool(engine.visible(reply.text).strip())
           )
           return text or self.session.final_message
         nudges += 1
@@ -778,10 +804,18 @@ class PhaseAgent(engine.Agent):
               " executing this tool call."
           )
         elif isinstance(args, dict):
+          tool_budget = None if left_now is None else max(5.0, left_now - self.finish_margin)
           try:
-            result = await self.run_tool(call["name"], args)
+            result = await asyncio.wait_for(
+                self.run_tool(call["name"], args), timeout=tool_budget
+            )
           except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
+          except asyncio.TimeoutError:
+            result = (
+                f"error: tool {call['name']!r} timed out against remaining"
+                f" {self.role_name} phase budget."
+            )
           except Exception as exc:  # pylint: disable=broad-exception-caught
             result = f"error: unexpected tool failure ({type(exc).__name__}: {exc})"
         else:
@@ -811,10 +845,119 @@ class PhaseAgent(engine.Agent):
         await self.compact()
 
 
-def _cooldown_sec(rem: float | None, cap: float = 60.0) -> float:
-  if rem is None:
-    return cap
-  return max(5.0, min(cap, rem * 0.1))
+def _cooldown_sec(
+    rem: float | None,
+    cap: float = 60.0,
+    caps: engine.EndpointCaps | None = None,
+) -> float:
+  base = cap if rem is None else max(5.0, min(cap, rem * 0.1))
+  if caps is not None:
+    floor_wait = caps.retry_not_before - time.monotonic()
+    if floor_wait > base:
+      return round(floor_wait, 2)
+  return base
+
+
+async def _snapshot_workspace_dir(
+    session: taskbridge.Session, snap_dir: str
+) -> bool:
+  """Takes an isolated pre-edit snapshot (full workdir <=120MB, else output/) with manifest."""
+  wd = session.workdir or "/app"
+  cmd = (
+      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import json,os,shutil,sys;"
+      f"wd={wd!r};dst={snap_dir!r};"
+      "shutil.rmtree(dst,ignore_errors=True);"
+      "fdir=os.path.join(dst,'files');os.makedirs(fdir,exist_ok=True);os.chmod(dst,0o700);"
+      "excl={'.git','__pycache__','artifacts'}\n"
+      "def collect(base,cap):\n"
+      " items=[]; tot=0\n"
+      " for dp,dns,fns in os.walk(base):\n"
+      "  dns[:]=[d for d in sorted(dns) if d not in excl]\n"
+      "  for f in sorted(fns):\n"
+      "   p=os.path.join(dp,f)\n"
+      "   if os.path.islink(p): continue\n"
+      "   try: sz=os.path.getsize(p)\n"
+      "   except OSError: continue\n"
+      "   tot+=sz\n"
+      "   if tot>cap: return None\n"
+      "   items.append((p,os.path.relpath(p,base)))\n"
+      " return items\n"
+      "target=wd; items=collect(wd,120_000_000)\n"
+      "if items is None:\n"
+      " outd=os.path.join(wd,'output')\n"
+      " if os.path.isdir(outd): target=outd; items=collect(outd,120_000_000)\n"
+      "if items is None: sys.exit(2)\n"
+      "rels=[]\n"
+      "for p,rel in items:\n"
+      " tp=os.path.join(fdir,rel); os.makedirs(os.path.dirname(tp),exist_ok=True); shutil.copy2(p,tp); rels.append(rel)\n"
+      "open(os.path.join(dst,'manifest.json'),'w').write(json.dumps({'target':target,'rels':rels}))\""
+  )
+  try:
+    res = await asyncio.wait_for(session.exec(cmd, 25), timeout=30.0)
+    return res.get("exit_code") == 0
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+
+
+async def _restore_workspace_dir(
+    session: taskbridge.Session, snap_dir: str
+) -> bool:
+  """Restores exact snapshot state (deleting stray new files created after snapshot)."""
+  cmd = (
+      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import json,os,shutil,sys;"
+      f"src={snap_dir!r};mp=os.path.join(src,'manifest.json')\n"
+      "if not os.path.isfile(mp): sys.exit(1)\n"
+      "m=json.loads(open(mp).read()); target=m['target']; keep=set(m['rels']); fdir=os.path.join(src,'files')\n"
+      "excl={'.git','__pycache__','artifacts'}\n"
+      "for dp,dns,fns in os.walk(target,topdown=False):\n"
+      " dns[:]=[d for d in dns if d not in excl]\n"
+      " rel_dp=os.path.relpath(dp,target)\n"
+      " if any(pt in excl for pt in rel_dp.split(os.sep)): continue\n"
+      " for f in fns:\n"
+      "  p=os.path.join(dp,f); rel=os.path.relpath(p,target)\n"
+      "  if rel not in keep:\n"
+      "   try: os.unlink(p)\n"
+      "   except OSError: pass\n"
+      "for rel in keep:\n"
+      " sp=os.path.join(fdir,rel); dp=os.path.join(target,rel)\n"
+      " if os.path.isfile(sp): os.makedirs(os.path.dirname(dp),exist_ok=True); shutil.copy2(sp,dp)\n"
+      "shutil.rmtree(src,ignore_errors=True)\""
+  )
+  try:
+    res = await asyncio.wait_for(session.exec(cmd, 25), timeout=30.0)
+    return res.get("exit_code") == 0
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+
+
+async def _cleanup_snapshot_dir(
+    session: taskbridge.Session, snap_dir: str
+) -> None:
+  try:
+    await asyncio.wait_for(session.exec(f"rm -rf -- {snap_dir}", 5), timeout=10.0)
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass
+
+
+async def _workspace_digest(session: taskbridge.Session) -> str:
+  """Lightweight mtime+size digest of workdir to detect accidental Auditor writes (#1)."""
+  wd = session.workdir or "/app"
+  cmd = (
+      "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import hashlib,os;"
+      f"wd={wd!r};h=hashlib.sha256()\n"
+      "for dp,dns,fns in os.walk(wd):\n"
+      " dns[:]=sorted(d for d in dns if d not in ('.git','__pycache__','artifacts'))\n"
+      " for f in sorted(fns):\n"
+      "  p=os.path.join(dp,f)\n"
+      "  try: st=os.stat(p); h.update(f'{os.path.relpath(p,wd)}:{st.st_size}:{st.st_mtime_ns}\\n'.encode())\n"
+      "  except OSError: pass\n"
+      "print(h.hexdigest())\""
+  )
+  try:
+    res = await asyncio.wait_for(session.exec(cmd, 15), timeout=20.0)
+    return (res.get("output") or "").strip().splitlines()[-1] if res.get("exit_code") == 0 else ""
+  except Exception:  # pylint: disable=broad-exception-caught
+    return ""
 
 
 def _step_down_effort(level: str) -> str:
@@ -835,11 +978,19 @@ async def solve(session: taskbridge.Session) -> str:
       file=sys.stderr,
   )
 
-  # Shared bootstrap for BOTH short smoke tasks and full 4-phase tasks (M9).
+  # Shared bootstrap for BOTH short smoke tasks and full 4-phase tasks (M9, bounded timeout #6).
   caps = engine.EndpointCaps()
   bootstrap = engine.Agent(session, caps=caps)
   bootstrap.tools = _with_local_tools(bootstrap.tools)
-  mcp_note = await bootstrap.connect_mcp()
+  mcp_to = 90.0 if total_left is None else max(15.0, min(90.0, total_left * 0.25))
+  try:
+    mcp_note = await asyncio.wait_for(bootstrap.connect_mcp(), timeout=mcp_to)
+  except asyncio.TimeoutError:
+    await session.log(
+        f"bootstrap: connect_mcp timed out after {mcp_to:.0f}s; continuing with"
+        f" {len(bootstrap.mcp)} connected MCP tool(s)"
+    )
+    mcp_note = ""
   shared_mcp = bootstrap.mcp
   shared_tools = bootstrap.tools
 
@@ -951,16 +1102,16 @@ async def solve(session: taskbridge.Session) -> str:
     )
   except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
     rem_eng = engineer._phase_left()
+    wait_eng = _cooldown_sec(rem_eng, cap=90.0, caps=caps)
     if (
         engine.is_transient_error(exc)
-        and (rem_eng is None or rem_eng >= MIN_PHASE_SEC * 2)
+        and (rem_eng is None or rem_eng - wait_eng >= MIN_PHASE_SEC)
     ):
-      wait = _cooldown_sec(rem_eng, cap=90.0)
       await session.log(
           f"phase[ENGINEER]: transient error ({type(exc).__name__}); cooling"
-          f" down {wait:.0f}s and retrying once"
+          f" down {wait_eng:.0f}s and retrying once"
       )
-      await asyncio.sleep(wait)
+      await asyncio.sleep(wait_eng)
       engineer.set_effort(_step_down_effort(ENGINEER_EFFORT))
       try:
         summary = await engineer.run_phase(
@@ -993,12 +1144,33 @@ async def solve(session: taskbridge.Session) -> str:
   # Round 1 ALWAYS starts fresh (zero confirmation bias against Engineer).
   # Rounds 2..MAX_AUDIT_ROUNDS reuse the independent Auditor's own session
   # to keep prefix tokens cached unless prompt tokens exceed cap.
+  # Every ENGINEER-FIX snapshots the workspace first; if the fix degrades or
+  # subsequent verification cannot confirm the edited state, rollback restores
+  # the last verified snapshot cleanly (#1, #2).
   auditor: PhaseAgent | None = None
+  pending_fix_snap: str | None = None
+  pending_prev_summary: str = ""
+
+  async def _rollback_pending_fix(reason: str) -> None:
+    nonlocal pending_fix_snap, summary
+    if pending_fix_snap:
+      restored = await _restore_workspace_dir(session, pending_fix_snap)
+      await session.log(
+          f"phase[ROLLBACK]: {reason}; snapshot_restored={restored}"
+      )
+      pending_fix_snap = None
+      if pending_prev_summary:
+        summary = pending_prev_summary
+        session.final_message = summary
+
   for round_idx in range(1, MAX_AUDIT_ROUNDS + 1):
     rem = session.time_left()
     if rem is not None and rem < MIN_PHASE_SEC * 2:
       await session.log(
           f"phase[AUDITOR]: skipped round {round_idx} (remaining {rem:.0f}s)"
+      )
+      await _rollback_pending_fix(
+          f"round {round_idx} verification skipped due to low remaining budget"
       )
       break
 
@@ -1055,7 +1227,11 @@ async def solve(session: taskbridge.Session) -> str:
     audit_max_turns = (
         min(AUDITOR_MAX_TURNS, 30) if round_idx == MAX_AUDIT_ROUNDS else AUDITOR_MAX_TURNS
     )
+    audit_snap = f"/tmp/_hl_aud_snap_r{round_idx}"
+    have_aud_snap = await _snapshot_workspace_dir(session, audit_snap)
+    pre_audit_digest = await _workspace_digest(session)
     verdict = ""
+    audit_degraded = False
     try:
       verdict = await auditor.run_phase(
           audit_sys,
@@ -1066,11 +1242,11 @@ async def solve(session: taskbridge.Session) -> str:
       )
     except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
       rem_a = None if audit_slice is None else max(0.0, audit_slice - time.monotonic())
+      wait = _cooldown_sec(rem_a, cap=60.0, caps=caps)
       if (
           engine.is_transient_error(exc)
-          and (rem_a is None or rem_a >= MIN_PHASE_SEC)
+          and (rem_a is None or rem_a - wait >= MIN_PHASE_SEC)
       ):
-        wait = _cooldown_sec(rem_a, cap=60.0)
         await session.log(
             f"phase[AUDITOR-{round_idx}]: transient error ({type(exc).__name__});"
             f" cooling down {wait:.0f}s and retrying fresh within phase deadline"
@@ -1102,17 +1278,35 @@ async def solve(session: taskbridge.Session) -> str:
               f"phase[AUDITOR-{round_idx}]: degraded after retry"
               f" ({type(exc2).__name__}); preserving verified deliverables"
           )
-          break
+          audit_degraded = True
       else:
         await session.log(
             f"phase[AUDITOR-{round_idx}]: degraded ({type(exc).__name__});"
             " preserving verified deliverables"
         )
-        break
+        audit_degraded = True
+    post_audit_digest = await _workspace_digest(session)
+    auditor_mutated = bool(
+        pre_audit_digest and post_audit_digest and pre_audit_digest != post_audit_digest
+    )
+    if auditor_mutated:
+      restored_aud = have_aud_snap and await _restore_workspace_dir(session, audit_snap)
+      await session.log(
+          f"phase[AUDITOR-{round_idx}]: WARNING [AUDITOR-MUTATION-DETECTED]"
+          f" workspace digest changed during read-only audit; restored={restored_aud}"
+      )
+    elif have_aud_snap:
+      await _cleanup_snapshot_dir(session, audit_snap)
+
+    if audit_degraded:
+      await _rollback_pending_fix(
+          f"AUDITOR-{round_idx} degraded before verifying prior fix"
+      )
+      break
 
     verdict_obj = _parse_audit_verdict(
         verdict,
-        completed=auditor._last_phase_clean_finish,
+        completed=auditor._last_phase_clean_finish and not auditor_mutated,
         round_num=round_idx,
     )
     await session.log(
@@ -1121,15 +1315,23 @@ async def solve(session: taskbridge.Session) -> str:
         f" preview={verdict[:300]}"
     )
 
-    if verdict_obj.status == "PASS":
-      await session.log(f"phase[AUDITOR-{round_idx}]: PASSED")
-      break
-
     if verdict_obj.status == "INCONCLUSIVE":
       await session.log(
           f"phase[AUDITOR-{round_idx}]: inconclusive/incomplete verdict;"
           " skipping blind fix to protect verified deliverables"
       )
+      await _rollback_pending_fix(
+          f"AUDITOR-{round_idx} returned INCONCLUSIVE on prior fix"
+      )
+      break
+
+    # Current disk state has now been independently audited (PASS or concrete FIX).
+    if pending_fix_snap:
+      await _cleanup_snapshot_dir(session, pending_fix_snap)
+      pending_fix_snap = None
+
+    if verdict_obj.status == "PASS":
+      await session.log(f"phase[AUDITOR-{round_idx}]: PASSED")
       break
 
     # Final verification round only triggers an emergency fix for explicit
@@ -1171,6 +1373,11 @@ async def solve(session: taskbridge.Session) -> str:
     prev_summary = summary
     prev_msg_len = len(engineer.messages)
     fix_succeeded = False
+    snap_dir = f"/tmp/_hl_prefix_snap_r{round_idx}"
+    have_snap = await _snapshot_workspace_dir(session, snap_dir)
+    if have_snap:
+      pending_fix_snap = snap_dir
+      pending_prev_summary = prev_summary or session.final_message
     try:
       updated = await engineer.run_phase(
           "",
@@ -1184,13 +1391,13 @@ async def solve(session: taskbridge.Session) -> str:
         fix_succeeded = True
     except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
       rem_f = None if fix_deadline is None else max(0.0, fix_deadline - time.monotonic())
+      wait = _cooldown_sec(rem_f, cap=90.0, caps=caps)
       if (
           engine.is_transient_error(exc)
-          and (rem_f is None or rem_f >= MIN_PHASE_SEC)
+          and (rem_f is None or rem_f - wait >= MIN_PHASE_SEC)
       ):
         if engineer._last_phase_tool_turns == 0:
           del engineer.messages[prev_msg_len:]
-        wait = _cooldown_sec(rem_f, cap=90.0)
         await session.log(
             f"phase[ENGINEER-FIX-{round_idx}]: transient error"
             f" ({type(exc).__name__}); cooling down {wait:.0f}s and retrying"
@@ -1215,36 +1422,45 @@ async def solve(session: taskbridge.Session) -> str:
         except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
           await session.log(
               f"phase[ENGINEER-FIX-{round_idx}]: degraded after retry"
-              f" ({type(exc2).__name__}); preserving deliverables"
+              f" ({type(exc2).__name__}); rolling back partial fix"
           )
-          if engineer._last_phase_mutated:
+          await _rollback_pending_fix(
+              f"ENGINEER-FIX-{round_idx} failed after retry"
+          )
+          if not have_snap and engineer._last_phase_mutated:
             summary = (
                 (prev_summary or session.final_message)
                 + f"\n\n[Note: Round {round_idx} fix phase modified workspace"
                 " files before a transient API interruption; verify final disk"
                 " artifacts.]"
             )
-          else:
-            summary = prev_summary or session.final_message
+            session.final_message = summary
           break
       else:
         await session.log(
             f"phase[ENGINEER-FIX-{round_idx}]: degraded ({type(exc).__name__});"
-            " preserving deliverables"
+            " rolling back partial fix"
         )
-        if engineer._last_phase_mutated:
+        await _rollback_pending_fix(f"ENGINEER-FIX-{round_idx} failed")
+        if not have_snap and engineer._last_phase_mutated:
           summary = (
               (prev_summary or session.final_message)
               + f"\n\n[Note: Round {round_idx} fix phase modified workspace"
               " files before an API error; verify final disk artifacts.]"
           )
-        else:
-          summary = prev_summary or session.final_message
+          session.final_message = summary
         break
 
-    # Mandatory fast post-fix verification after an emergency final-round fix (H11).
+    if not fix_succeeded:
+      await _rollback_pending_fix(
+          f"ENGINEER-FIX-{round_idx} produced no delivery summary"
+      )
+      break
+
+    # Mandatory fast post-fix verification + rollback if unverified/regressed (#2, H11).
     if round_idx == MAX_AUDIT_ROUNDS and fix_succeeded:
       rem_recheck = session.time_left()
+      recheck_passed = False
       if rem_recheck is None or rem_recheck >= MIN_PHASE_SEC:
         auditor.role_name = f"AUDITOR-{round_idx}-RECHECK"
         auditor.deadline_epoch = (
@@ -1252,6 +1468,7 @@ async def solve(session: taskbridge.Session) -> str:
             if rem_recheck is None
             else time.monotonic() + min(rem_recheck - DONE_RESERVE_SEC, 600.0)
         )
+        rc_pre_digest = await _workspace_digest(session)
         try:
           recheck_verdict = await auditor.run_phase(
               "",
@@ -1263,14 +1480,32 @@ async def solve(session: taskbridge.Session) -> str:
               update_final_message=False,
               max_turns=min(15, AUDITOR_MAX_TURNS),
           )
+          rc_post_digest = await _workspace_digest(session)
+          rc_mutated = bool(
+              rc_pre_digest and rc_post_digest and rc_pre_digest != rc_post_digest
+          )
+          rc_obj = _parse_audit_verdict(
+              recheck_verdict,
+              completed=auditor._last_phase_clean_finish and not rc_mutated,
+              round_num=round_idx,
+          )
+          recheck_passed = rc_obj.status == "PASS"
           await session.log(
-              f"phase[AUDITOR-{round_idx}-RECHECK]: {recheck_verdict[:300]}"
+              f"phase[AUDITOR-{round_idx}-RECHECK]: status={rc_obj.status}"
+              f" mutated={rc_mutated} preview={recheck_verdict[:300]}"
           )
         except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as rc_exc:
           await session.log(
               f"phase[AUDITOR-{round_idx}-RECHECK]: degraded"
               f" ({type(rc_exc).__name__})"
           )
+      if not recheck_passed:
+        await _rollback_pending_fix(
+            f"AUDITOR-{round_idx}-RECHECK did not confirm PASS"
+        )
+      elif pending_fix_snap:
+        await _cleanup_snapshot_dir(session, pending_fix_snap)
+        pending_fix_snap = None
 
   return summary or session.final_message or "(completed without summary)"
 

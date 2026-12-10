@@ -80,9 +80,9 @@ Follow the governing specification, code, and OEM equipment limits before placin
   - Standard furnace gas curves:
     - **ISO 834:** `T(t) = T_0 + 345 * log10(8*t + 1)` (`°C`, `t` in minutes).
     - **ASTM E119 checkpoints:** `538°C` (`5 min`), **`704°C` (`10 min`)**, `843°C` (`30 min`), `927°C` (`60 min`), `1010°C` (`120 min`), `1093°C` (`240 min`), `1260°C` (`480 min / 8 hr`).
-  - **Separate acceptance criteria by assembly & test condition (loaded vs. unloaded, restrained vs. unrestrained):**
-    - *Unexposed-face thermal insulation:* avg rise `<= 139°C` (`250°F`), single-point rise `<= 181°C` (`325°F`), plus integrity / hose-stream / load-bearing stability as applicable.
-    - *Steel temperature limits (unloaded alternate criteria only — loaded assemblies are governed by structural load-bearing performance!):* columns `538°C` avg / `649°C` max; beams `593°C` avg / `704°C` max per ASTM E119 / AISC 360 App. 4.
+  - **Separate acceptance criteria by exact assembly, loading, restraint & beam/deck configuration (ASTM E119 / UL 263 / AISC 360-22 Commentary Table C-A-4.4):**
+    - *Unexposed-face thermal insulation:* avg rise `<= 139°C` (`250°F`), single-point rise `<= 181°C` (`325°F`), plus integrity / hose-stream / load-bearing stability as applicable to the assembly.
+    - *Steel temperature limits:* check the governing **Table C-A-4.4** row for the exact assembly type, loading state (loaded vs. unloaded), restraint condition (restrained vs. unrestrained), and deck/beam geometry — steel temperature limits (e.g., columns `538°C` avg / `649°C` max; beams `593°C` avg / `704°C` max) apply both to unloaded alternate tests AND to certain **loaded restrained** floor/roof assemblies alongside load-bearing performance!
 - **Wind-direction azimuth, directional rounding & CFD/ASME V&V 20 discipline:**
   - *Meteorological "wind FROM" azimuth -> ENU Cartesian flow vector*: Confirm wind direction is "FROM", check true-North vs. model grid-North rotation, then convert `theta_from` (rad) via **`(-sin(theta_from), -cos(theta_from), 0)`** (`0° N -> (0,-1,0)`, `90° E -> (-1,0,0)`, `180° S -> (0,+1,0)`, `270° W -> (+1,0,0)`).
   - *Directional conservative rounding & discrete conformance*: Use exact `Decimal` with `ROUND_CEILING` for required minimums (`endTime`, clearances, counts) and `ROUND_FLOOR` for maximum limits (`deltaT`, `maxCo`, `s_max`), re-checking every inequality after serialization (check solver `writeControl` before treating `writeInterval` as time vs. step count!).
@@ -94,9 +94,11 @@ Follow the governing specification, code, and OEM equipment limits before placin
 ## 5. Clash-Free 3D MEP Routing & IFC4 Modeling Conventions
 
 - **Vertical elevation stratification (corridors, mechanical rooms & technical halls):**
-  - Allocate non-overlapping elevation bands from slab soffit downward to finished ceiling: (1) gravity sanitary/storm drainage (`1–2%` slope) & fire mains, (2) large HVAC ductwork, (3) pressurized chilled/condenser piping (using **insulated OD** = `OD + 2*t_insul` + valve/flange envelopes!), (4) electrical trays/busways segregated from wet piping per **NEC 110.26(E)**, (5) branch sprinkler drops, diffusers, luminaires.
+  - Allocate non-overlapping elevation bands from slab soffit downward to finished ceiling: (1) gravity sanitary/storm drainage (`1–2%` slope) & fire mains, (2) large HVAC ductwork, (3) pressurized chilled/condenser piping (using **insulated OD** = `OD + 2*t_insul` + valve/flange envelopes!), (4) electrical equipment/switchboards/panelboards/MCCs with dedicated equipment space per **NEC 110.26(E)** (protecting against leaks/condensation where foreign systems are permitted above the dedicated volume), (5) branch sprinkler drops, diffusers, luminaires.
 - **Code-grounded clearance matrix (verify governing code edition & project spec):**
-  - **Electrical working space (NEC 110.26):** clear depth `36–48 in` by voltage/condition, **`width >= max(30 in, width_equipment)`**, **`height >= max(6.5 ft, height_equipment)`**, 90° equipment door opening clearance, plus dedicated space (floor to `6 ft` above equipment or structural ceiling) free of foreign piping/ducts.
+  - **Electrical working space vs. dedicated space (NEC 110.26 / 110.34):**
+    - *Working space (`110.26(A)`):* look up exact clear depth in **NEC Table 110.26(A)(1)** by nominal voltage to ground and Condition 1/2/3 (e.g., `36–48 in` up to `600 V`, up to **`60 in`** for `601–1000 V` Condition 3 in NEC 2023; use **Table 110.34(A)** for `> 1000 V` MV!), with **`width >= max(30 in, width_equipment)`**, **`height >= max(6.5 ft, height_equipment)`**, and 90° door-opening clearance.
+    - *Dedicated equipment space (`110.26(E)`):* separate volume applying to switchboards, switchgear, panelboards, and MCCs (footprint from floor to `6 ft` above equipment or structural ceiling — no foreign piping/ducts inside this volume; foreign systems routed ABOVE it require leak/condensation protection per `110.26(E)(1)(b)`).
   - **Overhead Clear-Height, Stacked-Run Clearance & Dual-BVH Clash Audit:**
     - Verify minimum clear height above local **FFL** below the outer envelope of ALL suspended components (mains, fittings, valves, hangers, trays, busways, drops, taps, terminals — including under deep girders and transfer beams!).
     - **Stacked-run clearance:** Check project-required vertical access clearance between XY-overlapping runs (e.g., open cable trays / maintenance access zones) against local floor/soffit/plenum bounds; if plenum depth is infeasible, offset horizontally in non-overlapping `XY` lanes.
@@ -112,14 +114,14 @@ Follow the governing specification, code, and OEM equipment limits before placin
 | Federal / NIST LCCA | Cost Effectiveness | `NS > 0`, `SIR > 1.0` (consistent real/nominal `d`; `UPV(0,N) = N`) |
 | Hydronic Turnover | Test / Flush / Passivate | Per spec + OEM pressure/chemistry limits; isolate chillers/HX & dead legs |
 | FDS LES Fire Mesh | Resolution & Balance | Zonal `D*/dx` + grid sensitivity; transient energy balance incl. `dE/dt` |
-| ASTM E119 / ISO 834 | Gas Curve & Criteria | `704°C` at `10 min` (`1260°C` at `8 hr`); separate loaded vs. unloaded limits |
-| NEC 110.26 Electrical | Working & Dedicated | `width >= max(30 in, equip_w)`, `height >= max(6.5 ft, equip_h)`, 90° door, dry zone |
+| ASTM E119 / ISO 834 | Gas Curve & Criteria | `704°C` at `10 min` (`1260°C` at `8 hr`); match AISC Table C-A-4.4 (loaded/restrained & unloaded) |
+| NEC 110.26 / 110.34 | Working & Dedicated | Table `110.26(A)(1)` (up to `60 in` `<=1000 V`, `110.34` MV), `w>=max(30 in,equip)`, separate `110.26(E)` |
 | NFPA 13 Sprinkler | Deflector & Obstruction | Per sprinkler type/obstruction geometry (MEP + structural beams/soffits) |
 
 ### Common Mechanical, Fire & 3D MEP Audit Traps
 - **Bare-pipe clash checking:** Checking bare pipe OD without adding `2 * t_insul` plus flanges/hangers guarantees field clashes.
 - **Mid-bay clearance illusion:** Measuring ceiling headroom at slab midspan while ignoring deep structural girders, transfer beams, or diagonal bracing causes collision along corridors.
-- **Wet-over-dry routing:** Placing chilled-water or condensate lines directly over electrical switchgear, busways, or unshielded cable trays violates NEC 110.26(E).
+- **Wet-over-dry routing:** Routing foreign chilled-water or condensate lines inside a switchboard/panelboard/MCC dedicated equipment space—or above it without leak/condensation protection—violates NEC 110.26(E).
 - **LCCA rate / edge-case mismatch:** Mixing real vs. nominal discount rates, dividing by zero at `d = 0`, or misreporting `SIR` when net capital delta `<= 0`.
 - **Residual-only CFD sign-off or wrong E119 checkpoints:** Declaring convergence from flat residuals without mass/energy balance, or shifting ASTM E119 `704°C` from `10 min`.
 - **Unisolated flush or OEM over-pressurization:** Flushing debris through chiller/HX passages or hydro-testing components above OEM pressure ratings.

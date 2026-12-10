@@ -117,8 +117,8 @@ IMAGE_TOKEN_ESTIMATE = 1600
 MAX_VIEW_IMAGE_BYTES = 1_200_000
 PNG_PREFERRED_MAX_BYTES = 750_000
 MAX_IMAGE_PIXELS_CAP = 40_000_000
-MAX_ACTIVE_IMAGES = 10
-MAX_ACTIVE_IMAGE_B64_CHARS = 12_000_000
+MAX_ACTIVE_IMAGES = 6
+MAX_ACTIVE_IMAGE_B64_CHARS = 10_000_000
 MAX_COMPACT_SUMMARY_CHARS = 4_000_000
 COMPACT_SUMMARY_MAX_OUTPUT = 4096
 KEEP_RECENT_IMAGES = 4
@@ -704,6 +704,7 @@ class EndpointCaps:
   token_limit: str = "max_completion_tokens"
   output_ceiling: int | None = None
   context_window: int | None = None
+  retry_not_before: float = 0.0
 
 
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1112,7 +1113,7 @@ class Agent:
     self.effort = {} if self.caps.effort_dropped else {"reasoning_effort": EFFORT}
     self.finish_margin = FINISH_MARGIN_SEC
     self._pending_images: list[dict[str, Any]] = []
-    self._read_watermark: int = 0
+    self._sent_msg_ids: set[int] = set()
 
   @property
   def output_ceiling(self) -> int:
@@ -1187,8 +1188,12 @@ class Agent:
     self._append_user_message(parts)
     self._enforce_image_budget()
 
-  def _read_boundary_idx(self) -> int:
-    """Returns highest message index confirmed delivered to the model."""
+  def _is_message_sent(self, idx: int, msg: dict[str, Any]) -> bool:
+    """Returns True iff `msg` was already delivered in a completed model call."""
+    if id(msg) in self._sent_msg_ids:
+      return True
+    # Fallback for synthetic unit tests that populate messages directly:
+    # any message strictly before a real (non-synthetic) assistant turn was seen.
     last_real_asst = max(
         (
             n
@@ -1198,16 +1203,15 @@ class Agent:
         ),
         default=-1,
     )
-    return max(self._read_watermark - 1, last_real_asst)
+    return idx <= last_real_asst
 
   def _active_image_positions(
       self, *, include_unread: bool = True
   ) -> list[tuple[int, int, int]]:
     """Returns `(msg_idx, part_idx, b64_len)` for every active image block."""
-    boundary = self._read_boundary_idx()
     out: list[tuple[int, int, int]] = []
     for n, m in enumerate(self.messages):
-      if not include_unread and n > boundary:
+      if not include_unread and not self._is_message_sent(n, m):
         continue
       content = m.get("content")
       if not isinstance(content, list):
@@ -1407,10 +1411,15 @@ class Agent:
         if left_now is not None and left_now < self.finish_margin:
           result = "skipped: task time limit reached before executing this tool call."
         elif isinstance(args, dict):
+          tool_budget = None if left_now is None else max(5.0, left_now - self.finish_margin)
           try:
-            result = await self.run_tool(call["name"], args)
+            result = await asyncio.wait_for(
+                self.run_tool(call["name"], args), timeout=tool_budget
+            )
           except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
+          except asyncio.TimeoutError:
+            result = f"error: tool {call['name']!r} timed out against remaining time budget."
           except Exception as exc:  # pylint: disable=broad-exception-caught
             result = f"error: unexpected tool failure ({type(exc).__name__}: {exc})"
         else:
@@ -1439,6 +1448,13 @@ class Agent:
         "summary: what you delivered, where, and the key results."
     )
     left = self.session.time_left()
+    # Respect shared Retry-After floor before wrap-up so we never hammer 429s.
+    floor_wait = self.caps.retry_not_before - time.monotonic()
+    if floor_wait > 0.0:
+      if left is not None and left - floor_wait < 10.0:
+        return self.session.final_message
+      await asyncio.sleep(floor_wait)
+      left = self.session.time_left()
     # the summary call gets taskbridge.time_share(left, 30) seconds, and at
     # least 5
     reserve = (
@@ -1590,17 +1606,32 @@ class Agent:
     reserve = self.finish_margin if reserve is None else reserve
     attempt = 0
     remedy_attempts = 0
+    max_remedies = min(
+        16,
+        MAX_REMEDY_ATTEMPTS
+        + len(self._active_image_positions(include_unread=True)),
+    )
     while True:
+      # Respect shared Retry-After floor across retries and phases (C1 #7).
+      not_before_wait = self.caps.retry_not_before - time.monotonic()
+      if not_before_wait > 0.1:
+        left_pre = self.session.time_left()
+        if left_pre is not None and left_pre - not_before_wait < reserve + 10:
+          raise OutOfTime(
+              f"shared Retry-After floor ({not_before_wait:.1f}s) exceeds"
+              " remaining budget"
+          )
+        await asyncio.sleep(not_before_wait)
       fp_before = self._payload_fingerprint()
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
-        self._read_watermark = len(self.messages)
+        self._sent_msg_ids.update(id(m) for m in self.messages)
       except openai.APIStatusError as exc:
         if (
             exc.status_code in (400, 413, 422)
-            and remedy_attempts < MAX_REMEDY_ATTEMPTS
+            and remedy_attempts < max_remedies
             and await self.remedy(str(exc), status_code=exc.status_code)
             and self._payload_fingerprint() != fp_before
         ):
@@ -1611,7 +1642,7 @@ class Agent:
         failure = exc
       except StreamBadRequest as exc:
         if (
-            remedy_attempts < MAX_REMEDY_ATTEMPTS
+            remedy_attempts < max_remedies
             and await self.remedy(str(exc), status_code=400)
             and self._payload_fingerprint() != fp_before
         ):
@@ -1622,19 +1653,23 @@ class Agent:
       except (openai.APIError, StreamCut) + _TRANSPORT_ERRORS as exc:
         failure = exc
       else:
-        # Telemetry is isolated outside retry loop so reporting glitches never
-        # replay an already-completed inference turn (H1).
+        # Telemetry is isolated and bounded so reporting glitches/hangs never
+        # replay an already-completed inference turn (H1, #6).
         try:
-          await self.record(reply)
+          await asyncio.wait_for(self.record(reply), timeout=15.0)
         except (taskbridge.Cancelled, asyncio.CancelledError):
           raise
         except Exception as rec_exc:  # pylint: disable=broad-exception-caught
           print(f"usage record warning: {rec_exc}", file=sys.stderr)
         return reply
+      ra = _parse_retry_after(failure)
+      if ra is not None and math.isfinite(ra) and ra > 0:
+        self.caps.retry_not_before = max(
+            self.caps.retry_not_before, time.monotonic() + ra + 0.5
+        )
       if attempt >= RETRY_MAX_ATTEMPTS:
         raise failure
       wait = _retry_wait_sec(attempt, failure)
-      ra = _parse_retry_after(failure)
       attempt += 1
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
@@ -1919,13 +1954,22 @@ class Agent:
     try:
       await asyncio.wait_for(read(), None if left is None else left - reserve)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-      if head is not None:
-        self.session.final_message = (
-            visible(head + reply.text) or self.session.final_message
-        )
       if isinstance(exc, asyncio.CancelledError):
+        if head is not None:
+          self.session.final_message = (
+              visible(head + reply.text) or self.session.final_message
+          )
         raise
-      raise CutOff() from None
+      # If Chat already received a valid finish_reason and timed out only on
+      # trailing usage/EOF, preserve the completed turn (#6).
+      if reply.finish in ("stop", "tool_calls") and (reply.text or reply.calls):
+        pass
+      else:
+        if head is not None:
+          self.session.final_message = (
+              visible(head + reply.text) or self.session.final_message
+          )
+        raise CutOff() from None
     except _TRANSPORT_ERRORS as exc:
       # If the model already delivered a valid finish_reason (stop/tool_calls)
       # and transport dropped only while awaiting trailing usage/EOF, accept
@@ -2913,7 +2957,6 @@ except Exception as exc:
       )
       return bool(cuts or evicted_imgs)
     self.messages = candidate_messages
-    self._read_watermark = min(self._read_watermark, len(self.messages))
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = cand_tokens
     return True

@@ -8,11 +8,15 @@
   - Full-load current:
     - 1-Phase: `I = P / (V_LL * PF)` or `S / V_LL`
     - 3-Phase: `I = P / (sqrt(3) * V_LL * PF)` or `S / (sqrt(3) * V_LL)`
-  - Motor circuits (NEC Art. 430): use **NEC Table FLC** (430.247–430.250 per 430.6(A)(1)) for branch/feeder conductor and short-circuit protection sizing (`1.25 * FLC` single motor; `1.25 * FLC_largest + sum(FLC_others)` multi-motor), and use **motor nameplate FLA** specifically for overload protection (430.6(A)(2) / 430.32).
+  - **Motor circuits (NEC Art. 430 — four separate checks, never merge conductor ampacity with SCGFPD!):**
+    1. *Branch & feeder conductor ampacity (`430.22`, `430.24`):* use **NEC Table FLC** (`430.247–430.250` per `430.6(A)(1)`): `>= 1.25 * FLC` (single continuous motor) or `>= 1.25 * FLC_largest + sum(FLC_others)` (multi-motor feeder).
+    2. *Branch-circuit short-circuit & ground-fault protective device (`430.52`):* size from **Table 430.52** percentages by protective device type and motor type (with `430.52(C)(1)` exceptions), NOT `125% FLC`.
+    3. *Feeder SCGFPD (`430.62`):* rating/setting `<=` largest branch SCGFPD permitted by `430.52` plus sum of FLCs of all other motors on the feeder.
+    4. *Motor overload protection (`430.6(A)(2)`, `430.32`):* size strictly from **motor nameplate FLA** and service factor / temperature rise.
 - **Dual-check termination temperature & OCPD protection rule (NEC 110.14(C), 210.19/215.2, 240.4) — CRITICAL TRAP:**
-  1. *Pre-adjustment terminal limit check:* Select conductor so its **un-derated** ampacity in the governing terminal column (**75°C** for `> 100 A` or `> #1 AWG`, or listed 75°C `<= 100 A`; else **60°C**) is `>= I_amp_req`.
-  2. *Adjusted ambient/fill check:* Compute `I_adjusted = I_90C * F_temp * F_fill` (for 90°C insulation) and effective ampacity **`I_eff = min(I_term_col, I_adjusted)`**. Verify `I_eff >= I_load_actual` (and `>= I_amp_req` where required by 210.19/215.2).
-  3. *OCPD coordination:* For general branch/feeder circuits (separate from Art. 430 motors), **NEC 240.4(B)** allows rounding up to the next standard OCPD `<= 800 A` ONLY when all three conditions of 240.4(B)(1)–(3) hold (not multi-outlet receptacle branch, ampacity does not match a standard rating, next rating `<= 800 A`, and `I_eff` still serves the calculated load). Above `800 A` (240.4(C)), **`I_eff >= I_OCPD`** is mandatory.
+  1. *Pre-adjustment terminal limit check (`110.14(C)`):* Determine the governing terminal column strictly from the **equipment termination listing, marking, and lowest-rated terminal** (`110.14(C)(1)(a)` equipment `<= 100 A` uses **60°C** unless terminals are listed and identified for **75°C**; `110.14(C)(1)(b)` equipment `> 100 A` uses **75°C** unless marked otherwise — NEVER switch to 75°C merely by upsizing the conductor to `> #1 AWG`!). Verify un-derated ampacity `I_term_col >= I_amp_req`.
+  2. *Post-adjustment ambient/fill check:* Compute `I_adjusted = I_90C * F_temp * F_fill` (for 90°C insulation) and effective ampacity **`I_eff = min(I_term_col, I_adjusted)`**. Verify `I_adjusted >= I_load_actual` (non-continuous + continuous actual load as required) and `I_eff >= I_amp_req` where required by `210.19`/`215.2` (separating the pre-adjustment terminal check from the post-adjustment load check).
+  3. *OCPD coordination:* For general branch/feeder circuits (separate from Art. 430 motors), **NEC 240.4(B)** allows rounding up to the next standard OCPD `<= 800 A` ONLY when all three conditions of `240.4(B)(1)–(3)` hold (not multi-outlet receptacle branch, ampacity does not match a standard rating, next rating `<= 800 A`, and `I_eff` still serves the calculated load). Above `800 A` (`240.4(C)`), **`I_eff >= I_OCPD`** is mandatory.
 
 ### Ampacity Correction & Adjustment Factors
 - **Ambient temperature `F_temp` (NEC Table 310.15(B)(1), 30°C base):**
@@ -51,10 +55,10 @@
 *\*NEC 240.4(D) small-conductor OCPD caps: `#14 -> 15 A`, `#12 -> 20 A`, `#10 -> 30 A` (unless motor/HVAC exception applies). For Aluminum/CCA conductors, always use the separate NEC Table 310.16 Al columns (typically ~2 AWG sizes larger than Cu).*
 
 ### Medium-Voltage (5–35 kV) Cable & Underground Duct-Bank Sizing
-- Governed by **NEC Article 311** (formerly 310.60), **IEEE 835**, and **Neher-McGrath** (`I = sqrt((T_c - (T_a + Delta_T_d)) / (R_dc * (1 + Y_c) * R_ca))`; state installation thermal model conditions explicitly).
+- Verify the governing NEC edition! **NEC 2020** governs MV cables under **Article 311**, cover depth under **Table 300.50**, and bending radius under **Sec. 300.34**; **NEC 2023** reorganized MV rules into **Article 315** (MV cables), **Table 305.15(A)** (minimum cover depth), and **Sec. 305.5** (minimum bending radius). Apply **IEEE 835** and **Neher-McGrath** (`I = sqrt((T_c - (T_a + Delta_T_d)) / (R_dc * (1 + Y_c) * R_ca))`, stating thermal model conditions explicitly).
 - Key MV parameters (e.g., 15 kV class MV-105 EPR/XLPE shielded; select **100% vs. 133% insulation level** by BOTH grounding method AND fault clearing time — `<= 1 min` for 100%, `<= 1 hr` for 133% per AEIC/ICEA!):
-  - Check **soil thermal resistivity `rho`**, minimum cover depth per exact **NEC Table 300.50** voltage column, raceway type, and traffic/concrete encasement rules, ambient earth temperature, **load factor `LF`**, and **mutual heating** from all loaded circuits in a multi-way duct bank.
-  - Account for **shield circulating current losses** when single-conductor shielded cables are bonded at both ends, and verify cable **pulling tension**, **sidewall bearing pressure (SWBP)**, and **minimum bending radius** per cable listing and ICEA/NEC 300.34.
+  - Check **soil thermal resistivity `rho`**, minimum cover depth per exact voltage/raceway/traffic/concrete column (**Table 300.50** [2020] / **Table 305.15(A)** [2023]), ambient earth temperature, **load factor `LF`**, and **mutual heating** from all loaded circuits in a multi-way duct bank.
+  - Account for **shield circulating current losses** when single-conductor shielded cables are bonded at both ends, and verify cable **pulling tension**, **sidewall bearing pressure (SWBP)**, and **minimum bending radius** per cable listing, manufacturer limits, and ICEA / NEC `300.34` (2020) or `305.5` (2023).
 
 ---
 
@@ -119,7 +123,7 @@
 ### Common Electrical & Solar Audit Traps
 | Audit Trap | Consequence | Prevention |
 |---|---|---|
-| Sizing terminal ampacity from `90°C` or skipping 240.4(B) conditions | Terminal overheating or unprotected conductor | Enforce `I_eff = min(I_term, I_90C*F_temp*F_fill)` & verify 240.4(B)/Art. 430 |
+| Merging Art. 430 motor ampacity & SCGFPD or assuming 75°C from wire size | Wrong breaker/fuse sizing or terminal overheating | Separate `430.22/24`, `430.52`, `430.62`, `430.32`; base `110.14(C)` on terminal listing |
 | Ignoring `X_L`, conduit material, or leading PF sign in VD | Distorts voltage drop magnitude and sign | Use signed phasor `V_S = V_R + I*Z` with matching Table 9 column |
 | Wrong NEC 250.122(D)/(B) motor EGC basis or missing upsize | Undersized ground-fault path | Use 250.122(D)(1)/(D)(2) basis + proportional 250.122(B) scaling |
 | Omitting mutual heating, soil `rho`, or clearing time on MV cables | Thermal runaway or wrong 100%/133% insulation level | Apply Neher-McGrath / IEEE 835 + check fault clearing time & SWBP |

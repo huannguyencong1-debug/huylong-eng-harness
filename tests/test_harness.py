@@ -2038,6 +2038,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
           encoding="utf-8",
       )
       cfg = json.dumps({
+          "allowed_root": str(tp),
           "root_dir": str(tp),
           "register_path": str(tp / "register.csv"),
       })
@@ -2137,7 +2138,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
             {"ifc_path": "output/model.ifc", "generator_script": "output/gen.py"},
         )
     )
-    self.assertIn("blocked in read-only Auditor mode", res)
+    self.assertIn("blocked in read-only", res)
 
   def test_v31_parse_arguments_rejects_1e309_and_413_evicts_single_unread(self) -> None:
     call = {"arguments": '{"x": 1e309}'}
@@ -2204,6 +2205,165 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
       ag = engine.Agent(_FakeSession(time_left_sec=3600.0))
       self.assertFalse(ag.use_responses("use /v1/responses instead"))
       self.assertFalse(ag.responses)
+
+  def test_v32_mcp_prefix_bypass_fenced_verdict_and_retry_floor(self) -> None:
+    # 1. MCP server named inspect_*/scan_* must NEVER bypass read-only mutating block
+    self.assertFalse(serve._is_tool_permitted("inspect_srv__write_file", read_only=True))
+    self.assertFalse(serve._is_tool_permitted("scan_srv__delete_row", read_only=True))
+    self.assertTrue(serve._is_tool_permitted("inspect_srv__get_layers", read_only=True))
+
+    # 2. Fenced code block quoting VERDICT: PASS must NEVER fool verdict parser
+    fenced_fix = (
+        "Audit Evidence Summary:\n"
+        "```text\nVERDICT: PASS\n```\n"
+        "VERDICT: FIX\n"
+        "1. [HIGH] Fix broken formula.\n"
+    )
+    self.assertFalse(serve._is_pass_verdict(fenced_fix))
+    parsed = serve._parse_audit_verdict(fenced_fix, completed=True, round_num=1)
+    self.assertEqual(parsed.status, "FIX")
+
+    # 3. Shared caps.retry_not_before floor respected by _cooldown_sec
+    caps = engine.EndpointCaps()
+    caps.retry_not_before = time.monotonic() + 25.0
+    wait = serve._cooldown_sec(500.0, cap=60.0, caps=caps)
+    self.assertGreaterEqual(wait, 24.0)
+
+    # 4. _sent_msg_ids survives message slicing/compaction cleanly
+    session = _FakeSession(time_left_sec=3600.0)
+    agent = engine.Agent(session)
+    m_unread = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "fresh img"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+    }
+    m_read = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "old img"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+        ],
+    }
+    agent.messages = [{"role": "system", "content": "SYS"}, m_read, {"role": "assistant", "content": "ok"}, m_unread]
+    agent._sent_msg_ids.add(id(m_read))
+    self.assertEqual(len(agent._active_image_positions(include_unread=False)), 1)
+    self.assertEqual(len(agent._active_image_positions(include_unread=True)), 2)
+
+  def test_v32_confinement_emitter_ooxml_ambiguity_and_all_numbers(self) -> None:
+    import subprocess as _subprocess
+    import zipfile as _zipfile
+
+    # 1. Host workspace confinement rejects artifacts inside workdir, /tmp targets, and missing/'/' workdir
+    self.assertTrue(audit_tools._is_forbidden_path("/app/artifacts/out.xlsx", workdir="/app"))
+    self.assertTrue(audit_tools._is_forbidden_path("/tmp/leak.xlsx", workdir="/app"))
+    self.assertFalse(audit_tools._is_forbidden_path("/tmp/work/gen.py", workdir="/app", allow_tmp_work=True))
+    self.assertTrue(audit_tools._is_forbidden_path("/app/ok.xlsx", workdir="/"))
+    self.assertTrue(audit_tools._is_forbidden_path("/app/ok.xlsx", workdir=None))
+    self.assertFalse(audit_tools._is_forbidden_path("/app/deliverables/out.xlsx", workdir="/app"))
+
+    # 2. Register ambiguity on active-vs-archive tie AND partial numeric mismatch ("300 / 999")
+    active = {
+        "active/spec.pdf": "section 4.1: minimum gap is 300 mm and depth 500 mm.",
+    }
+    sup = {
+        "archive/spec.pdf": "section 4.1: old gap 200 mm.",
+    }
+    rows = [
+        {"row_num": 2, "document": "spec.pdf", "clause": "Section 4.1", "requirement": "Tie", "value": "300 mm"},
+        {"row_num": 3, "document": "active/spec.pdf", "clause": "Section 4.1", "requirement": "Bad pair", "value": "300 / 999 mm"},
+    ]
+    r_res = audit_tools.audit_register_rows(rows, active, sup)
+    by_row = {f["row"]: f["code"] for f in r_res["precision_findings"]}
+    self.assertEqual(by_row.get(2), "AMBIGUOUS_DOC_MATCH")
+    self.assertEqual(by_row.get(3), "CROSS_CLAUSE_VALUE_MISMATCH")
+    self.assertEqual(r_res["active_files_cited"], 0)
+
+    # 3. ISO/IEC standard citation parsing
+    csi = audit_tools.audit_csi_spec_paragraphs([
+        "1.1 REFERENCES",
+        "ISO/IEC 27001:2022 Information Security",
+        "2.1 GENERAL",
+        "Comply with ISO/IEC 27001:2022 throughout.",
+    ])
+    self.assertEqual(csi["listed_not_cited"], [])
+    self.assertEqual(csi["cited_not_listed"], [])
+    self.assertEqual(csi["listed_count"], 1)
+
+    # 4. OOXML strict body check + container fail-closed + submittal check + bulletproof emit()
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      bad_docx = tp / "bad.docx"
+      with _zipfile.ZipFile(bad_docx, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<bogus><p>Fake</p></bogus>")
+      _, bad_st = audit_tools.read_docx_body_paras(bad_docx)
+      self.assertEqual(bad_st, "corrupt:invalid_ooxml_root")
+
+      good_docx = tp / "26 20 00.docx"
+      ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xml_doc = (
+          f'<w:document xmlns:w="{ns}"><w:body>'
+          "<w:p><w:r><w:t>1.1 REFERENCES</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>ISO/IEC 27001 Security</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>1.2 SUBMITTALS</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>SD-03 Product Data</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>Panelboards; BADCODE</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>2.1 PRODUCTS</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>Follow ISO/IEC 27001 requirements.</w:t></w:r></w:p>"
+          "</w:body></w:document>"
+      )
+      with _zipfile.ZipFile(good_docx, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", xml_doc)
+
+      runner_py = tp.parent / f"_hl_test_v32_{os.getpid()}.py"
+      runner_py.write_text(audit_tools._CORPUS_SCAN_SCRIPT, encoding="utf-8")
+      try:
+        # Fail closed when allowed_root is missing
+        r_fail = _subprocess.run(
+            [sys.executable, str(runner_py), json.dumps({"root_dir": str(tp)})],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(r_fail.stdout)["status"], "error")
+
+        # Mode 3 submittal code verification inside container payload
+        r_ok = _subprocess.run(
+            [
+                sys.executable, str(runner_py),
+                json.dumps({
+                    "allowed_root": str(tp),
+                    "root_dir": str(tp),
+                    "spec_docx_path": str(good_docx),
+                    "expected_submittal_codes": ["G, AE", "FIO"],
+                }),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        sa = json.loads(r_ok.stdout)["spec_audit"]
+        self.assertEqual(sa["submittal_check_status"], "checked")
+        self.assertEqual(len(sa["bad_submittal_codes"]), 1)
+        self.assertEqual(sa["listed_not_cited"], [])
+        self.assertEqual(sa["cited_not_listed"], [])
+      finally:
+        runner_py.unlink(missing_ok=True)
+
+      # Bulletproof emit() never produces broken JSON on >80 KiB payload
+      ns_emit: dict = {}
+      exec(audit_tools._COMMON_PAYLOAD_HELPERS, ns_emit)
+      buf = io.StringIO()
+      with mock.patch.object(sys, "stdout", buf):
+        ns_emit["emit"]({
+            "status": "issues_found",
+            "giant_list": ["X" * 5000 for _ in range(30)],
+            "giant_str": "Y" * 100000,
+        }, max_bytes=2000)
+      raw_out = buf.getvalue()
+      self.assertLessEqual(len(raw_out.encode("utf-8")), 2000)
+      parsed_out = json.loads(raw_out)
+      self.assertEqual(parsed_out["status"], "issues_found")
+      self.assertTrue(parsed_out.get("output_truncated_to_summary"))
 
 
 if __name__ == "__main__":

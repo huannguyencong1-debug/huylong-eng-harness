@@ -24,7 +24,7 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 7. `0.6 D + 0.6 W` *(uplift/overturning)*
 8. Seismic: `(1.0 + 0.14 SDS) D + 0.7 rho * QE`; `(1.0 + 0.105 SDS) D + 0.75 L + 0.75 (0.7 rho * QE) + (0.75 S [7-16] or 0.1 S [7-22])`; `(0.6 - 0.14 SDS) D + 0.7 rho * QE`.
 
-- **ASCE 7-16 vs. ASCE 7-22 Snow & Wind Pitfall:** ASCE 7-22 shifted ground snow loads `p_g` to strength-level reliability, lowering LRFD snow factors from `1.6 S / 0.5 S / 0.2 S` (7-16) to **`1.0 S / 0.3 S / 0.15 S`** (7-22) and ASD from `1.0 S / 0.75 S` to **`0.7 S / 0.1 S`**. Similarly, ASCE 7-22 moved wind directionality `Kd` OUT of `qz` into the MWFRS/C&C pressure equation — never double-count or omit `Kd`! Check both lateral directions and orthogonal combinations (`100% + 30%`) when required.
+- **ASCE 7-16 vs. 7-22 Snow & Wind:** ASCE 7-22 moved ground snow `p_g` to strength-level, lowering LRFD snow factors from `1.6S/0.5S/0.2S` (7-16) to **`1.0S/0.3S/0.15S`** (7-22) and ASD from `1.0S/0.75S` to **`0.7S/0.1S`**. ASCE 7-22 also moved `Kd` OUT of `qz` into the pressure equations — never double-count or omit `Kd`. Check both lateral axes and orthogonal combinations (`100%+30%`) when required.
 
 ### Wind & Seismic Key Equations
 - **Wind velocity pressure (ASCE 7 Ch. 26–27):**
@@ -34,7 +34,7 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
   - **Pitfall:** ASCE 7-10/16/22 wind speeds `V` are strength-level (MRI 300–1700 yr) so LRFD uses `1.0 W` and ASD uses `0.6 W`. Never apply legacy ASCE 7-05 `1.6 W` to strength-level wind pressures.
 - **Seismic ELF (ASCE 7 Ch. 12):**
   - Base shear `V = Cs * W`, vertical distribution `Cvx = (wx * hx^k) / sum(wi * hi^k)` (`k = 1` for `T <= 0.5 s`, `2` for `T >= 2.5 s`, linear between).
-  - Diaphragm design force (Sec. 12.10.1.1): `F_px = (sum_i=x..n F_i / sum_i=x..n w_i) * W_px`, bounded by `0.2 * SDS * Ie * W_px <= F_px <= 0.4 * SDS * Ie * W_px` (using `W_px` for diaphragm seismic weight, `F_px` for total diaphragm force, and `q(s)` for line load in `plf`, verifying `integral(q ds) == F_px`). Verify LRFD vs. ASD scaling when checking diaphragm unit shear.
+  - Diaphragm design force (ASCE 7-22 Sec. 12.10.1.1): compute the equation branch `F_px = (sum_i=x..n F_i / sum_i=x..n w_i) * W_px`, bounded **for this equation branch** by `0.2 * SDS * Ie * W_px <= F_px <= 0.4 * SDS * Ie * W_px`, AND also check diaphragm forces obtained from structural analysis plus transfer forces across vertical seismic force-resisting discontinuities (including `Omega_0` where applicable). Distinguish total diaphragm weight `W_px`, diaphragm force `F_px`, and line load `q(s)` (`integral(q ds) == F_px`), and verify LRFD vs. ASD scaling.
 
 ---
 
@@ -100,9 +100,10 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
   - Rectangular stress block (verify steel yields via strain compatibility `epsilon_s >= epsilon_ty` before using `As * fy`): `a = As * fy / (0.85 * f'c * b)`, `c = a / beta_1` (`beta_1 = 0.85` for `f'c <= 4000 psi`, minus `0.05` per `1000 psi` above `4000`, min `0.65`).
   - `Mn = As * fy * (d - a / 2)`. Net tensile strain `epsilon_t = 0.003 * (dt - c) / c`. Tension-controlled (`phi = 0.90`) requires `epsilon_t >= epsilon_ty + 0.003` (`0.005` for Grade 60).
   - Minimum beam reinforcement: `As,min = max(3*sqrt(f'c)/fy, 200/fy) * bw * d` (psi). Minimum slab shrinkage/temp: `0.0018 * Ag` (Grade 60).
-- **One-way shear (ACI 318-19 Table 22.5.5.1, `phi = 0.75`, shown for `N_u = 0`):**
-  - With `Av >= Av,min`: `Vc = [2 * lambda * sqrt(f'c) + N_u/(6*A_g)] * bw * d` (or `8 * lambda * rho_w^(1/3) * sqrt(f'c) + N_u/(6*A_g)`, psi; negative `N_u` for axial tension reduces `Vc`!).
-  - With `Av < Av,min` (slabs/joists; check ACI edition footing/mat size-effect exemptions): `Vc = [8 * lambda_s * lambda * rho_w^(1/3) * sqrt(f'c) + N_u/(6*A_g)] * bw * d`, where `lambda_s = min(sqrt(2 / (1 + d/10)), 1.0)` (`d` in inches).
+- **One-way shear (ACI 318-19 Sec. 22.5.5.1 & Table 22.5.5.1, inch-pound units, `phi = 0.75`):**
+  - Axial term: use **`min(N_u / (6 * A_g), 0.05 * f'c)`** with `N_u` concurrent with the shear load case (`N_u > 0` compression, `N_u < 0` axial tension reduces `Vc`), and ALWAYS clamp total nominal concrete shear to **`0 <= Vc <= 5 * lambda * sqrt(f'c) * bw * d`** (the upper cap can govern even when `N_u = 0`!).
+  - With `Av >= Av,min`: `Vc = [2 * lambda * sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)] * bw * d` (or `8 * lambda * rho_w^(1/3) * sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)`, psi), clamped to `[0, 5*lambda*sqrt(f'c)*bw*d]`.
+  - With `Av < Av,min` (slabs/joists; check ACI edition footing/mat size-effect exemptions): `Vc = [8 * lambda_s * lambda * rho_w^(1/3) * sqrt(f'c) + min(N_u/(6*A_g), 0.05*f'c)] * bw * d`, where `lambda_s = min(sqrt(2 / (1 + d/10)), 1.0)` (`d` in inches), clamped to `[0, 5*lambda*sqrt(f'c)*bw*d]`.
   - Stirrup shear: `Vs = Av * fyt * d / s`, capped at `Vs <= 8 * sqrt(f'c) * bw * d`.
 - **Two-way (punching) shear (ACI 318-19 Sec. 22.6, `phi = 0.75`):**
   - Critical section `b_0` at `d/2` around column/baseplate perimeter (deduct openings near column per Sec. 22.6.4.3 and adjust geometry for edge/corner columns).
@@ -115,20 +116,20 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ## 6. SDI Steel Roof Deck Gravity & Diaphragm Capacity
 
-- **Gravity (SDI RD / AISI S100):** Verify bare deck type (e.g., 1.5" Type B wide-rib, Type F, 3" Type N), catalog base-metal thickness (never infer acceptance thickness from nominal gauge alone), span condition (1-, 2-, or 3-span continuous), superimposed uniform load vs. catalog ASD/LRFD capacity, web crippling at bearing length `N`, construction point load (`200 lb`/ft width), live deflection (`L/240` or `L/360`), and flat-roof ponding (`Cp + 0.9*Cs <= 0.25` per AISC Appendix 2).
+- **Gravity (SDI RD / AISI S100):** Verify bare deck type (e.g., 1.5" Type B wide-rib, Type F, 3" Type N), catalog base-metal thickness (never infer acceptance thickness from nominal gauge alone), span condition (1-, 2-, or 3-span continuous), superimposed uniform load vs. catalog ASD/LRFD capacity, web crippling at bearing length `N`, construction point load (`200 lb`/ft width), live deflection (`L/240` or `L/360`), and roof ponding per governing edition (**AISC 360-16 Appendix 2** simplified check `Cp + 0.9*Cs <= 0.25` only where its geometric/loading conditions apply; **AISC 360-22 Sec. B3.10** strength & stability ponding analysis whenever roof geometry can impound water).
 - **Diaphragm (SDI DDM04 / AISI S310-20 w/ S1-22):**
-  - Apply `phi` (LRFD) or `Omega` (ASD) to **each limit state individually** (`phi_f*Snf` vs `phi_b*Snb`, or `Snf/Omega_f` vs `Snb/Omega_b`) BEFORE taking the minimum!
+  - For fluted panels where AISI S310 Sec. D2 applies, compute stability strength **`Snb = min(Sno, Snl)`** (combining out-of-plane panel buckling `Sno` AND exterior-support local web buckling `Snl`). Apply `phi` (LRFD) or `Omega` (ASD) to **each limit state individually** (`phi_f*Snf` vs `phi_b*Snb`, or `Snf/Omega_f` vs `Snb/Omega_b`) BEFORE taking the minimum!
   - **Resistance / Safety Factors (AISI S310-20/S1-22 Table B1.1-1 — verify governing edition/catalog):**
     - Wind: Welds `phi = 0.75` (`Omega = 2.15`); Screws `phi = 0.80` (`Omega = 2.00`).
     - Seismic / Other: Welds `phi = 0.55` (`Omega = 3.00`); Screws `phi = 0.70` (`Omega = 2.30`).
-    - Out-of-plane panel buckling `Snb`: `phi = 0.80` (`Omega = 2.00`).
+    - Panel stability `Snb = min(Sno, Snl)`: `phi = 0.80` (`Omega = 2.00`).
   - Check **diaphragm deflection** with consistent units (`w`, `L`, `d`, equivalent chord `I_chord`, and shear stiffness `G'`): `Delta_diaph = (5*w*L^4)/(384*E*I_chord) + (w*L^2)/(8*d*G')` (adjust coefficient for non-uniform loads or overhangs).
 
 ---
 
 ## 7. Temporary Frames & Shoring Over Occupied Floors
 
-- **Design loads (ASCE/SEI 37 Sec. 4.2):** Dead load of formwork/equipment + construction live load by duty class (`20–75 psf` plus concentrated wheel/jack loads) + minimum horizontal stability load (`max(2% of dead + live vertical load, 100 plf, or reduced wind)` per governing clause).
+- **Design loads (ASCE/SEI 37-14 Secs. 4.2, 4.4 & Ch. 6):** Gravity dead load of formwork/equipment + construction live load by duty class (`20–75 psf` plus concentrated wheel/jack loads). For horizontal construction loads (ASCE 37-14 Sec. 4.4), evaluate **separately in each governing direction** the adverse effects of (a) material-handling carts/buggies, (b) equipment lateral reactions, (c) personnel lateral load (`50 lb/person`), and (d) `2%` of total vertical load at the level considered, PLUS check construction wind and seismic load combinations per ASCE 37 Sec. 2.3 / Ch. 6 (never collapse mixed force/line-load terms into one `max()`).
 - **Load path onto existing structure:**
   - Verify existing slab/beam/column reserve capacity (`phi*Mn`, `phi*Vn`, punching shear under shore baseplates/cribbing, beam torsion/web crippling) across every construction/stripping/reshoring stage—modeling concrete age/strength, shore axial stiffness, and preload rather than assuming rigid `EI` sharing alone.
   - Spread concentrated post loads using sill spreader beams aligned over existing beams or columns whenever possible.
@@ -146,10 +147,10 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ## 9. Review-Comment Disposition & Drawing Revision Discipline
 
-- **Disposition workflow:** Log every review comment (`ID`, `Sheet/Calc Ref`, `Comment Summary`, `Technical Verification`, `Disposition`, `Action Taken / Cloud Rev`). Re-compute independently with code citations before accepting, modifying, or clarifying/rejecting.
-- **Cross-sheet & equilibrium audit:** Reconcile gravity reactions against total gravity load, base shear against total applied lateral load, and member/fastener/rebar callouts identically across memo, schedules, plans, and details.
-- **Net seismic mass, diaphragm line load `q(s)` & construction-stage load path:** Account consistently for permanent openings and remaining materials (doors, louvers, frames, equipment) in tributary seismic weights per governing criteria. Distinguish total diaphragm weight `W_px`, diaphragm force `F_px`, and line load `q(s)` (`integral q ds = F_px`) explicitly when `L_x != L_y`. During partial erection, verify actual active bracing and load paths—walls carry their own in-plane seismic inertia only through active connections/foundations/bracing, reconciled across every required distribution (`flexible`/`rigid`/`semi-rigid`). For multi-zone semi-rigid shear panels in series, combine shear stiffnesses in **series** (`1/G'_eff = sum(alpha_i / G'_i)`) and check mesh convergence near governing limit states.
-- **Drawing numbering, index ordering & non-directive comments:** Follow the project's governing CAD/issue standard for added sheets (sequential on pre-bid reissue vs. frozen advertised numbers with supplemental sheet designators when post-advertisement addenda require it), maintain consistent front-matter/discipline index order from one single-source sheet table, and classify every non-directive or out-of-authority comment (such as previously closed items not reopened, superseded prints, or unauthorized authors) consistently with its governing basis.
+- **Disposition workflow:** Log each review comment (`ID`, `Sheet/Calc Ref`, `Summary`, `Verification`, `Disposition`, `Action / Cloud Rev`); recompute with code citations before dispositioning.
+- **Cross-sheet & equilibrium audit:** Reconcile gravity reactions, base shear, and member/fastener/rebar callouts across memo, schedules, plans, and details.
+- **Net seismic mass, `q(s)` & erection-stage load path:** Account consistently for permanent openings and remaining components in tributary seismic weight per governing criteria. Distinguish `W_px`, `F_px` (equation branch + analysis/transfer forces per §12.10.1.1), and line load `q(s)` (`integral q ds = F_px`) when `L_x != L_y`. During partial erection, verify active bracing/connections/foundations across required distributions (`flexible`/`rigid`/`semi-rigid`). Combine multi-zone semi-rigid shear panels in **series** (`1/G'_eff = sum(alpha_i / G'_i)`) and check mesh convergence near governing limits.
+- **Drawing numbering, index & non-directive comments:** Follow the governing CAD/issue standard for added sheets (pre-bid sequential vs. post-advertisement supplemental designators), keep one single-source sheet index, and classify out-of-authority or closed comments per their governing basis.
 
 ### Common Structural Pitfalls
 | Structural Pitfall | Consequence | Prevention |
@@ -157,8 +158,8 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 | Mixing ASCE 7-16 (`1.6S`/`0.2S`) and 7-22 (`1.0S`/`0.15S`, moved `Kd`) | Distorts snow/seismic combinations or double-counts/omits `Kd` | State governing ASCE 7 edition at top of calcs |
 | Dropping signed inherent torsion or under-applying accidental torsion | Distorts lateral shear distribution on rigid diaphragms | Keep signed `e_actual`, envelope `+/-e_acc` & `A_x` per edition |
 | Omitting `Omega_0` on seismic collectors (SDC C–F) | Premature brittle drag-strut connection failure | Apply `Omega_0 * QE` to collector members & wall ties |
-| Omitting `N_u/(6*A_g)` or ACI size-effect `lambda_s` in shear | Overestimates concrete shear capacity `Vc` | Include axial tension `N_u` & `lambda_s` per ACI Table 22.5.5.1 |
-| Taking `min(Snf, Snb)` before applying AISI S310 `phi/Omega` | Wrong governing diaphragm mode or unconservative factor | Apply AISI S310-20/S1-22 `phi/Omega` per mode & load type first |
+| Omitting `N_u/(6*A_g)` cap, `Vc` cap, or `lambda_s` in shear | Overestimates concrete shear capacity `Vc` | Apply `min(N_u/(6*A_g), 0.05*f'c)` & clamp `Vc in [0, 5*lambda*sqrt(f'c)*bw*d]` |
+| Skipping `Snl` or taking `min(Snf, Snb)` before `phi/Omega` | Misses web buckling or wrong governing diaphragm mode | Set `Snb = min(Sno, Snl)` (§D2) & apply `phi/Omega` per mode first |
 | Checking shoring only for post axial buckling | Punches through or cracks occupied slab below | Model staged slab-shore stiffness, punching & spreader beams |
 | Using `ceil(L / s_max)` without `+ 1` for discrete connectors | Fencepost error; actual spacing `L/(N-1)` exceeds `s_max` | Enforce `N >= max(N_min, ceil(L_eff/s_max) + 1)` (`N >= 2`) |
 | Smearing stepped/sign-reversing loads or stiffness zones | Underestimates peak shear, reactions, or local drift | Integrate piecewise loads & stiffness zones verbatim |

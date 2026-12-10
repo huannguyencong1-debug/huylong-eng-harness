@@ -13,9 +13,10 @@
   - **Groundwater table (GWT) correction:**
     - If GWT is above footing base (`z_w < Df`): overburden `q' = gamma_moist * z_w + gamma' * (Df - z_w)` and soil below footing uses `gamma' = gamma_sat - gamma_w`.
     - If GWT is within depth `B_eff` (verify whether governing method uses `B` or `B'`) below base (`0 <= d_w <= B_eff`): interpolate effective unit weight `gamma_eff = gamma' + (d_w / B_eff) * (gamma_moist - gamma')`.
-  - **Allowable bearing pressure & FOS:**
-    - Net ultimate `q_ult,net = q_ult - q'`; net allowable `q_all,net = q_ult,net / FOS` (`FOS >= 3.0` static dead + live; `>= 2.0` with wind/seismic transient loads). Gross allowable `q_all,gross = q_all,net + q'`.
-    - Sliding: `FOS_slide = (P_v * tan(delta) + c_a * A_base) / P_h >= 1.5` (`delta ≈ 2/3 * phi'` for cast-in-place/precast as specified; neglect passive resistance in front of shallow footing unless permanently confined and mobilized deflection is tolerable). Overturning: `FOS_OT >= 2.0` (static) or `>= 1.5` (transient).
+  - **Allowable bearing pressure & source-governed FOS:**
+    - Always obtain required `FOS` (or LRFD resistance factors) **by failure mode and load combination** from the governing geotechnical report, project specification, or applicable code (e.g., FHWA GEC No. 6 / IBC); if acceptance criteria are omitted from project sources, flag the gate `UNVERIFIED` rather than imposing a fixed default.
+    - Net ultimate `q_ult,net = q_ult - q'`; net allowable `q_all,net = q_ult,net / FOS_bearing` (illustrative static values in typical specs: `3.0` for dead+live, reduced only where the governing spec authorizes lower transient-load factors). Gross allowable `q_all,gross = q_all,net + q'`.
+    - Sliding: `FOS_slide = (P_v * tan(delta) + c_a * A_base) / P_h >= FOS_slide,req` (typical spec value `>= 1.5`; `delta ≈ 2/3 * phi'` where specified; neglect passive resistance in front of shallow footing unless permanently confined and mobilized deflection is tolerable). Overturning: `FOS_OT >= FOS_OT,req` (typical spec values `2.0` static / `1.5` transient when specified).
 
 #### Quick Reference — Vesic Bearing Capacity & Rankine Earth-Pressure Factors
 | `phi'` (deg) | `Nc` | `Nq` | `Ngamma` (Vesic) | `Ka` | `Kp` | Typical Soil |
