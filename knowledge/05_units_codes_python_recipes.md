@@ -21,41 +21,54 @@
 ### Dimensional-Consistency Discipline
 1. **Explicit unit suffixes on every variable:** `P_kips`, `q_psf`, `L_ft`, `f_c_psi`, `v_mps`, `Q_gpm`, `T_C`. Never store ambiguous bare names (`load`, `stress`, `len`).
 2. **Single canonical internal unit system:** Convert every input at the top of your script into ONE consistent system (all US `kips-in` or `lbf-ft`, OR all SI `N-m` / `kN-m`), perform all math, and convert back only when formatting outputs.
-3. **Classic traps:** `sqrt(f'c)` empirical constants (`2*sqrt(f'c [psi]) != 2*sqrt(f'c [MPa])`); `log10` vs. `ln` in consolidation/ICEA/ISO 834; `deg` vs. `rad` in `math.sin`/`tan`; `SY` vs. `SF` (`9x`); `CY` vs. `CF` (`27x`); `kW_AC` vs. `kW_DC`; IFC length unit `mm` vs. `m` (`1000x`).
+3. **Classic traps:** `sqrt(f'c)` empirical constants (`2*sqrt(f'c [psi]) != 2*sqrt(f'c [MPa])`); `log10` vs. `ln` in consolidation/ICEA/ISO 834; `deg` vs. `rad` in `math.sin`/`tan`; `SY` vs. `SF` (`9x`); `CY` vs. `CF` (`27x`); `kW_AC` vs. `kW_DC`; IFC length unit `mm` vs. `m` (`1000x`); meteorological "wind FROM" azimuth vs. mathematical polar angle.
+
+```python
+import math
+
+def compass_from_to_flow_vec(azimuth_from_deg: float) -> tuple[float, float, float]:
+    """Convert meteorological 'wind FROM' azimuth (deg CW from +Y North) to Cartesian unit flow (+X=E, +Y=N)."""
+    rad = math.radians(azimuth_from_deg)
+    return (-math.sin(rad), -math.cos(rad), 0.0)
+
+def ceil_dec(val: float, decimals: int) -> float:
+    """Safety-conservative upward rounding for required minimums (endTime, clearance, thickness, count)."""
+    scale = 10 ** decimals
+    return math.ceil(val * scale - 1e-12) / scale
+
+def floor_dec(val: float, decimals: int) -> float:
+    """Safety-conservative downward rounding for maximum limits (writeInterval, deltaT, maxCo, s_max)."""
+    scale = 10 ** decimals
+    return math.floor(val * scale + 1e-12) / scale
+```
 
 ---
 
-## 2. Excel (`openpyxl`) + LibreOffice Recalculation & Formula Audit
+## 2. Excel (`openpyxl`) + LibreOffice Recalculation & Live Propagation Audit
 
-Always recalculate generated workbooks via headless LibreOffice and inspect BOTH formula text and cached evaluated values so `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, or `#NUM!` never reach delivery:
+Always call the built-in **`inspect_xlsx_live(path)`** tool (or run the pattern below) to recalculate via headless LibreOffice with an isolated user profile (`-env:UserInstallation=file://...`), verify zero formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`, `#SPILL!`, `Err:*`), verify zero uncached (`None`) formula cells on disk, detect hardcoded static floats in calculated/total columns, AND prove live input-perturbation propagation (`propagates == True`, `dead_input_sheets == []`):
 
 ```python
 import subprocess, tempfile
 from pathlib import Path
 import openpyxl
 
-EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
+EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"}
 
-def audit_xlsx(xlsx_path: str) -> list[str]:
-    issues = []
-    with tempfile.TemporaryDirectory() as tmp:
+def recalc_xlsx_inplace(xlsx_path: str) -> None:
+    """Recalculate workbook via isolated headless LibreOffice and save cached values."""
+    p = Path(xlsx_path)
+    with tempfile.TemporaryDirectory(prefix="lo_recalc_") as tmp:
+        prof = Path(tmp) / "prof"
+        out = Path(tmp) / "out"
+        out.mkdir()
         subprocess.run(
-            ["libreoffice", "--headless", "--convert-to", "xlsx", "--outdir", tmp, xlsx_path],
-            check=True, capture_output=True, text=True,
+            ["libreoffice", "--headless", "--norestore", "--nolockcheck",
+             f"-env:UserInstallation=file://{prof}", "--convert-to", "xlsx",
+             "--outdir", str(out), str(p)],
+            check=True, capture_output=True, text=True, timeout=90,
         )
-        recalc_path = Path(tmp) / Path(xlsx_path).name
-        wb_f = openpyxl.load_workbook(recalc_path, data_only=False)
-        wb_v = openpyxl.load_workbook(recalc_path, data_only=True)
-        for name in wb_f.sheetnames:
-            ws_f, ws_v = wb_f[name], wb_v[name]
-            for row in ws_f.iter_rows():
-                for cell in row:
-                    val = ws_v[cell.coordinate].value
-                    if isinstance(val, str) and val.strip() in EXCEL_ERRORS:
-                        issues.append(f"{name}!{cell.coordinate}: error {val} (formula={cell.value})")
-                    if isinstance(cell.value, str) and cell.value.startswith("=") and val is None:
-                        issues.append(f"{name}!{cell.coordinate}: None cached value (formula={cell.value})")
-    return issues
+        p.write_bytes((out / p.name).read_bytes())
 ```
 
 ---
@@ -102,45 +115,55 @@ def extract_pdf_summary(pdf_path: str) -> dict:
 
 ---
 
-## 4. IFC4 (`ifcopenshell`) Unit, Entity & 3D Clash/Clearance Audit
+## 4. IFC4 (`ifcopenshell`) Dual-BVH Clash, Stacked-Headroom & Z-Envelope Audit
+
+Prefer calling the built-in **`inspect_ifc_3d(ifc_path, generator_script=...)`** tool directly. When writing custom scripts, ALWAYS run **both** penetration (`clash_intersection_many`) AND zero-gap coplanar touching (`clash_collision_many(..., allow_touching=False)`) via `ifcopenshell.geom.tree`, plus stacked-run XY-overlap vertical access headroom (`>= 300 mm` overhead AND under-floor) and full Z-envelopes across ALL `IfcProduct` shapes (note: `ifcopenshell.geom` always emits vertices in **metres**):
 
 ```python
 import numpy as np
-import ifcopenshell
-import ifcopenshell.geom
-import ifcopenshell.util.unit
+import ifcopenshell, ifcopenshell.geom, ifcopenshell.util.unit
 
-def check_aabb_clashes(ifc_path: str, clearance_m: float = 0.0) -> dict:
+MEP_DIST = ("IfcCableCarrierSegment", "IfcCableSegment", "IfcPipeSegment", "IfcDuctSegment",
+            "IfcCableCarrierFitting", "IfcPipeFitting", "IfcDuctFitting")
+
+def audit_ifc_3d(ifc_path: str, tol_mm: float = 2.0, clear_h_mm: float = 2600.0, stack_h_mm: float = 300.0) -> dict:
     model = ifcopenshell.open(ifc_path)
-    scale = ifcopenshell.util.unit.calculate_unit_scale(model)  # 1.0=m, 0.001=mm
+    scale = ifcopenshell.util.unit.calculate_unit_scale(model)  # 0.001=mm, 1.0=m
     settings = ifcopenshell.geom.settings()
     settings.set(settings.USE_WORLD_COORDS, True)
-
-    boxes = []  # (guid, ifc_class, name, min_xyz, max_xyz)
-    for elem in model.by_type("IfcProduct"):
-        if not elem.Representation or elem.is_a("IfcOpeningElement") or elem.is_a("IfcSpace"):
-            continue
-        try:
-            shape = ifcopenshell.geom.create_shape(settings, elem)
-            verts = np.array(shape.geometry.verts, dtype=float).reshape(-1, 3)  # meters
-            if len(verts) == 0:
-                continue
-            boxes.append((elem.GlobalId, elem.is_a(), elem.Name or "", verts.min(0), verts.max(0)))
-        except Exception:
-            continue
-
-    clashes = []
-    eps = 1e-4  # 0.1 mm tolerance to ignore exact flush touching
-    for i in range(len(boxes)):
-        g1, c1, n1, lo1, hi1 = boxes[i]
-        for j in range(i + 1, len(boxes)):
-            g2, c2, n2, lo2, hi2 = boxes[j]
-            overlap = np.minimum(hi1 + clearance_m, hi2) - np.maximum(lo1 - clearance_m, lo2)
-            if np.all(overlap > eps):
-                clashes.append((c1, n1, c2, n2, np.round(overlap, 4).tolist()))
-    return {"unit_scale": scale, "geom_elements": len(boxes), "aabb_overlaps": clashes}
+    it, tree = ifcopenshell.geom.iterator(settings, model, 2), ifcopenshell.geom.tree()
+    meta, prods = {}, []
+    if it.initialize():
+        while True:
+            sh = it.get()
+            e = model.by_id(sh.id)
+            if not (e.is_a("IfcOpeningElement") or e.is_a("IfcSpace")):
+                tree.add_element(sh)
+                v = np.asarray(sh.geometry.verts, float).reshape(-1, 3) * 1000.0
+                if len(v):
+                    meta[e.id()] = (e.is_a(), e.Name or f"#{e.id()}", v.min(0), v.max(0))
+                    prods.append(e)
+            if not it.next():
+                break
+    pk = lambda c: tuple(sorted((model.by_guid(c.a.get_guid()).id(), model.by_guid(c.b.get_guid()).id())))
+    pen = {pk(c) for c in tree.clash_intersection_many(prods, prods, tolerance=tol_mm / 1000.0, check_all=True)}
+    pen = {(i, j) for i, j in pen if i != j}
+    col = {pk(c) for c in tree.clash_collision_many(prods, prods, allow_touching=False)}
+    touch = sorted((col - pen) - {(i, i) for i in meta})
+    runs = [(k, v) for k, v in meta.items() if v[0] in MEP_DIST]
+    stacks = []
+    for i in range(len(runs)):
+        _, (_, n1, lo1, hi1) = runs[i]
+        for j in range(i + 1, len(runs)):
+            _, (_, n2, lo2, hi2) = runs[j]
+            if min(hi1[0], hi2[0]) - max(lo1[0], lo2[0]) > 1.0 and min(hi1[1], hi2[1]) - max(lo1[1], lo2[1]) > 1.0:
+                dz = max(lo2[2] - hi1[2], lo1[2] - hi2[2])
+                if 1.0 < dz < stack_h_mm:
+                    stacks.append((n1, n2, round(float(dz), 1)))
+    low = [(c, n, round(float(lo[2]), 1)) for c, n, lo, _ in meta.values() if 1.0 < lo[2] < clear_h_mm]
+    return {"unit_scale": scale, "geom_elements": len(meta), "penetrations": len(pen),
+            "touching_bvh0": len(touch), "stacked_headroom_viols": stacks[:20], "low_elements": low[:20]}
 ```
-*(For L-shaped bends, diagonal braces, or curved pipes, follow broad-phase AABB filtering with exact triangle-mesh / `trimesh` or `ifcopenshell.geom.tree` clash tests, and inflate pipe radii by insulation thickness!)*
 
 ---
 

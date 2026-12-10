@@ -137,15 +137,9 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ## 8. Discrete Spacing, Sign Fidelity & Spatially Varying Loads
 
-- **Discrete Element / Connector Spacing (Fencepost Check):**
-  - Whenever a code or specification enforces a maximum center-to-center spacing `s_max` along a span or length `L` (bolts, tie-down plates, anchors, transverse stirrups, lateral brace points, shear studs), verify actual geometric pitch **`s_actual = L_eff / (N - 1) <= s_max`**, requiring **`N >= max(N_min, ceil(L_eff / s_max) + 1)`** (use `L_eff = L` for end-to-end layouts, or `L_eff = L - 2 * e_end` after subtracting stipulated edge distances while verifying end overhang limits).
-  - **Off-by-one trap:** `ceil(L_eff / s_max)` gives the number of **intervals**, NOT **elements** — omitting `+ 1` under-counts by one connector and silently violates `s_actual <= s_max`.
-- **Spatially Varying / Piecewise Load & Stiffness Fidelity (Quantitative Threshold):**
-  - Probe `min` and `max` load intensity and section/material stiffness along every boundary and segment; whenever **`max / min > 1.10`** or stepped heights, localized equipment, or architectural screen loads exist, **integrate loads piecewise per segment** verbatim as specified.
-  - **No unverified averaging:** NEVER smear piecewise or localized loads into a uniform line average (nor average distinct stiffness zones) unless a direct sensitivity check proves `< 1%` impact on EVERY governing response (support reactions, peak shear, peak moment, chord/collector forces, and maximum drift/deflection).
-- **Data-Driven Sign Convention & Global Equilibrium:**
-  - Verify the sign convention of every input pressure or load table directly against the physical load direction and global static equilibrium (`sum F_x`, `sum F_y`, `sum M`) — especially across **re-entrant corners and non-convex faces**!
-  - NEVER infer pressure or suction signs solely from geometric surface normals without reconciling the actual tabulated/measured data values and confirming net resultant force direction.
+- **Discrete Spacing (Fencepost Check):** For any maximum center-to-center spacing `s_max` along `L` (bolts, tie-downs, anchors, stirrups, braces), enforce `s_actual = L_eff / (N - 1) <= s_max`, requiring `N >= max(N_min, ceil(L_eff / s_max) + 1)` (`L_eff = L` or `L - 2*e_end`; `ceil(L_eff / s_max)` counts intervals, not elements!).
+- **Spatially Varying / Piecewise Loads (`max / min > 1.10`):** Probe `min`/`max` load intensity and stiffness along every boundary/segment; integrate piecewise verbatim whenever `max / min > 1.10` (never smear unless proven `< 1%` across all governing reactions, shear, moment, chords, and drift).
+- **Data-Driven Sign Convention & Global Equilibrium:** Verify raw input pressure/load table signs against physical load direction and global equilibrium (`sum F_x`, `sum F_y`, `sum M`)—especially on re-entrant corners and non-convex faces—never inferring signs from geometry normals alone.
 
 ---
 
@@ -157,6 +151,12 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
   - `Accept with Modification`: explain alternative compliant detail and prove equal/superior safety.
   - `Clarify / Reject`: cite exact code section, load combination, and verified calculation proving compliance.
 - **Cross-sheet & equilibrium audit:** Sum of column/wall vertical reactions must match total gravity load within `< 1–2%`; base shear must match `Cs * W` (or total wind pressure integral); member sizes, bolt counts, weld sizes, and rebar callouts must match identically across calculation memo, schedules, plans, and section details.
+- **Net mass, `w_px` axis convention & staged-erection equilibrium:** Deduct permanent door/louver/dock openings from tributary wall seismic weights consistently with roof-opening deductions unless criteria prescribe gross area. Verify explicitly whether reported distributed load `w_px` (`plf`) divides by perpendicular diaphragm span or load-parallel wall-line length when `L_x != L_y`. During partial erection when a roof zone is unfastened, an erected parallel shear wall **never carries zero force**—it still carries its own in-plane seismic self-inertia (`factor_stage * Cs * W_wall,net`) directly to foundations/bracing, reconciled across every required envelope (`flexible`/`rigid`/`semi-rigid`) so `sum(F_walls) == V_total`. For multi-zone semi-rigid FEA shear panels in series, combine shear stiffnesses in **series** (`1/G'_eff = sum(alpha_i / G'_i)`) and re-verify mesh discretization when competing limit states sit within `5%` DCR.
+- **Issue-state added-sheet numbering, index ordering & void-markup completeness:**
+  - *Pre-advertisement reissue*: number added sheets sequentially in the matching sheet-type series.
+  - *Post-advertisement (`Amendment`/`Addendum`/`Modification`)*: advertised sheet numbers are **frozen**; inserted sheets MUST append an **alphanumeric Supplemental Drawing Designator** (`A`, `B`, `C`...) to the preceding sheet of that type (e.g., `X-101A`) rather than inventing new sequential numbers, and propagate identical sheet IDs from one single-source table across index, register, revision log, and issue plan.
+  - *Canonical drawing index order*: keep front-matter cover/index sheets (`G-001` Cover -> `GI-001` Drawing Index -> `GI-002` General Notes) in order; within technical disciplines, place General Notes (`X-00N`) before Plans/Elevations/Sections/Details and verify discipline order (`S` vs `A`) against the governing CAD standard.
+  - *Non-directive / void markups*: classify EVERY comment unable to legally direct a change—including **comments previously closed/elevated in an earlier review phase and never reopened**, annotations on superseded prints, unauthorized authors, or wrong-discipline reviewers—consistently as `VOID` in both the disposition register and `void_markups` basis table with its governing ground.
 
 ### Common Structural Pitfalls
 | Structural Pitfall | Consequence | Prevention |

@@ -5,10 +5,17 @@ A domain-general, four-phase engineering agent harness for **Physical-Engineerin
 ## Architecture
 
 - **Short-task fast path (`<= SHORT_TASK_SEC`, default `600` s):** Runs `engine.Agent(session).run()` directly in a single phase so smoke, MCP, and cancel checks finish rapidly.
-- **Full engineering tasks (up to 6-hour budget):** Connects to task MCP servers once and shares tool handles across four coordinated phases, with phase-clamped deadlines and isolated delivery summaries:
-  1. **Phase 1 — Reconnaissance (`RECON`, read-only, ~10% budget):** Inventories `/app`, available Python libraries, and MCP tools, then outputs a structured **Engineering Execution Brief** (deliverables manifest, unit system and governing codes, hard safety gates, optimization objective, and verification plan).
-  2. **Phase 2 & 3 — Lead Design Engineer & Optimizer (`ENGINEER`, full tools, ~68% budget):** Performs all calculations in reproducible Python scripts under `/tmp/work/`, satisfies 100% of hard safety and feasibility gates first, writes compliant native binary deliverables early (`.xlsx`, `.docx`, `.pdf`, `.ifc`, `.dxf`), and runs constrained programmatic optimization without regressing any safety gate.
-  3. **Phase 4 — Independent Safety & Quality Audit (`AUDITOR`, fresh context, read-only, ~22% budget, up to `MAX_AUDIT_ROUNDS` fix loops):** Starts from a clean conversation with no write permissions, independently re-checks deliverable paths, file parsing, spreadsheet formulas, units, and hard safety constraints on disk, and returns either `PASS` or prioritized fix items routed back to the Engineer.
+- **Full engineering tasks (up to 6-hour budget):** Connects to task MCP servers once and shares tool handles and learned `EndpointCaps` across four coordinated phases, with phase-clamped deadlines, phase-level fault containment, and isolated delivery summaries:
+  1. **Phase 1 — Reconnaissance (`RECON`, read-only, ~10% budget):** Runs `scan_corpus_obligations`, `view_image`, and local knowledge tools to inventory active vs. superseded files, build chronological revision/overlay tables, and output a Dual-Mode **Engineering Execution Brief**.
+  2. **Phase 2 & 3 — Lead Design Engineer & Optimizer (`ENGINEER`, full tools, ~65% budget):** Computes via Python scripts in `/tmp/work/`, locks hard safety & geometric invariants first, verifies deliverables with `inspect_xlsx_live`, `inspect_ifc_3d`, `scan_corpus_obligations`, and `view_image`, writes compliant native binary deliverables early (`.xlsx`, `.docx`, `.pdf`, `.ifc`, `.dxf`), and optimizes objectives safely.
+  3. **Phase 4 — Independent Safety & Forensic Quality Audit (`AUDITOR`, fresh context on Round 1 with cache-preserving independent session reuse on Rounds 2–3, read-only, ~25% budget, up to `MAX_AUDIT_ROUNDS=3`):** Applies Dual-Mode adversarial QA-QC (Lens A Quantitative/Geometry/Register/Spec + Lens B 5-Point Forensic Peer-Review Falsification) and returns `PASS` or prioritized fix items routed back to the Engineer.
+
+## Deterministic Verification & Multimodal Tools (`audit_tools.py`, `engine.py`)
+
+- **`view_image`:** Native multimodal visual inspection of raster drawings and rendered PDF pages (with normalized/pixel cropping and cache-safe image token accounting) plus automatic degradation on text-only endpoints.
+- **`inspect_xlsx_live`:** Isolated headless LibreOffice recalculation, error/uncached-formula detection, hardcoded total detection, and per-sheet numeric perturbation propagation verification (`propagates == True`).
+- **`inspect_ifc_3d`:** Clean re-execution of generator scripts, schema/profile validation, dual BVH mesh clash checks (`clash_intersection_many` + zero-gap `clash_collision_many(allow_touching=False)`), stacked-run XY-overlap headroom, full Z-envelopes, and sprinkler clearances.
+- **`scan_corpus_obligations`:** Full-corpus revision & 6-pillar obligation crawler, bidirectional compliance-register recall/precision auditor, and CSI MasterFormat `.docx` specification hygiene checker.
 
 ## Bundled Offline Knowledge Loader (`knowledge_loader.py`)
 
@@ -27,13 +34,14 @@ This maps cleanly to `/opt/harness/src/knowledge` inside the PLE serve container
 
 ```text
 submission.yaml      PLE entry configuration (model_api, install, serve, env)
-serve.py             4-phase orchestrator, PhaseAgent, tool filtering, and knowledge tools
-prompts.py           Domain-general system prompts for RECON, ENGINEER, AUDITOR, and compaction
+serve.py             4-phase orchestrator, PhaseAgent, fault containment, and tool routing
+audit_tools.py       Deterministic read-only verifiers (`inspect_xlsx_live`, `inspect_ifc_3d`, `scan_corpus_obligations`)
+prompts.py           Lean Dual-Mode system prompts for RECON, ENGINEER, AUDITOR, and compaction
 knowledge_loader.py  Offline relative-path Markdown loader with section search and traversal guards
-knowledge/           Bundled domain-general engineering reference handbooks (.md)
-engine.py            Streaming, prompt caching, Responses/Chat Completions, MCP, and compaction engine
+knowledge/           Bundled domain-general engineering reference handbooks (.md, <19 KB each)
+engine.py            Resilient streaming, Retry-After backoff, multimodal `view_image`, caching, MCP, and compaction
 taskbridge.py        PLE WebSocket protocol client/server plumbing
-requirements.txt     Pinned Python dependencies (`openai`, `websockets`)
+requirements.txt     Pinned Python dependencies (`openai`, `websockets`, `pillow`)
 tests/               Standalone offline unit tests (`unittest`)
 LICENSE              Apache License 2.0
 ```

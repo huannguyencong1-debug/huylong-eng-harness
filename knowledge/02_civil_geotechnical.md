@@ -38,10 +38,7 @@
 - **Dual-zone failure & settlement check (critical!):**
   1. *Upper-zone (improved):* Pier bulging capacity `q_p,ult = sigma_r,lim * Kp,p` (pier friction angle `phi_p ≈ 45–50°`, lateral confining stress from surrounding soil) AND matrix bearing capacity; upper-zone compression `S_upper = q * H_pier / E_comp`.
   2. *Lower-zone (unimproved clay below pier tips!):* Spread footing load down to pier tip elevation (e.g., 2:1 or Boussinesq from equivalent raft at tip) and compute 1D consolidation settlement in the remaining unimproved compressible clay! **Pitfall:** Stopping piers too short leaves excessive lower-zone consolidation settlement.
-- **Ground Improvement Scope Discipline (Settlement vs. Native Bearing Capacity):**
-  - Strictly distinguish the governing purpose of ground improvement (e.g., aggregate piers/stone columns used primarily to reduce settlement) from the native soil bearing-capacity gate (`q_allow,native` computed with full groundwater buoyancy `gamma'`).
-  - NEVER claim composite shear bearing capacity above `q_allow,native` to shrink footing dimensions unless the geotechnical criteria or formal written project directives explicitly authorize composite bearing credit.
-- Compare total cost, schedule, settlement (`<= 25 mm` / `1 in` total, `<= 12 mm` / `0.5 in` differential), and liquefaction/seismic performance across spread footings, RAPs, over-excavation/replacement, and deep piles.
+- **Ground Improvement Scope (Settlement vs. Native Bearing):** Distinguish settlement-control ground improvement (aggregate piers/stone columns) from the native bearing gate (`q_allow,native` with full groundwater buoyancy `gamma'`). Never claim composite bearing credit above `q_allow,native` unless written criteria explicitly authorize it. Compare total cost, schedule, and settlement (`<= 25 mm` / `1 in` total, `<= 12 mm` / `0.5 in` differential) across options.
 
 ---
 
@@ -128,6 +125,17 @@
   3. Audit all arithmetic (`Qty * Unit_Price`, subtotal ranges, markup percentages) and flag double-counted overhead/profit/tax or omitted indirects (mobilization, traffic control, SWPPP/erosion control, material testing, utility relocation, contingency, inflation escalation).
   4. Document every finding with Bid Item #, Plan Sheet reference, Original vs. Verified Quantity/Unit Cost, Dollar Delta, and engineering justification.
 
+---
+
+## 7. Forensic Peer-Review, Record-Integrity & Entitlement Verification
+
+When reviewing a submittal, hold-point item, plan revision, agency review comment, or cost estimate against a multi-file project record, verify premises and governance **before** validating equations:
+1. **3D Spatial & As-Built Overlay:** Plot existing/completed permanent structures (mats/slabs, pile caps, headroom, utilities, accepted offsite works) and proposed work (excavations, tiebacks, inverts, overflows, equipment) on one `(X, Y, Z)` datum. Separate *inside footprint* vs. *adjacent*, check headroom (`equipment + pile <= clear height`), flag undermined foundations, and reject submittal load cases built on non-existent grades/water/surcharges (plus downstream checks fed by them).
+2. **Record Forensics (Absences, Metadata, Routing & Quarantine):** Check disk existence/signed status for EVERY cited spec, permit, discharge right, determination, sealed design, or QA run record—state absences affirmatively. Audit title-block dates vs. citations, `From/To/Cc` routing vs. contract clauses (flag contractor-only routing bypassing Owner's Rep/EOR), and raw lab appendices (LL, PI, gradations) vs. narrative ranges. Hold dependent calculations OPEN under conflicting inputs and extend stop-work holds to coupled upstream/adjacent pours or milestones.
+3. **Offsite Receiving Works & Plan-Note Carry-Through:** Check agency closeout/acceptance records for offsite curbs, gutters, or drains receiving overflow; explicitly state when no legal discharge right exists. Confirm every governing master-study flow/elevation appears verbatim in revised plan notes.
+4. **Entitlement & Governance Chain:** Explicitly establish ownership (private, HOA-owned common area, public ROW), condition applicability, advisory-board vs. final-commission sequence, mandatory design reviews, and unissued determinations. When a prerequisite determination is unissued, declare target dates **non-committable** and isolate obtaining that written determination as the single immediate blocking action.
+5. **QTO / Estimate Evidence Bar:** Modify/reclassify carried items ONLY with explicit plan/schedule callouts (no speculative swaps), audit unique structure IDs 1-to-1 against double-counting, and keep unrounded decimals through line extensions and subtotals.
+
 ### Common Civil & Geotech Audit Traps
 | Audit Trap | Engineering Consequence | Prevention |
 |---|---|---|
@@ -138,3 +146,6 @@
 | Missing `SY <-> SF` (`9x`) or `CY <-> CF` (`27x`) unit slip | Severe cost estimate error | Enforce unit-suffixed variables and cross-check unit prices |
 | Ignoring clogged principal outlet on emergency spillway | Embankment overtopping failure | Check peak WSE + required freeboard per dam/drainage rules |
 | Crediting unauthorized composite bearing on ground-improved footings | Undersized footings fail native `q_allow,native` gate | Keep `q_net <= q_allow,native` (with GWT) unless written spec permits |
+| Checking submittal math without `(X,Y,Z)` as-built overlay | Endorses impossible grade/water/tieback/headroom premises | Overlay completed mats, pile caps, headroom & offsite works first |
+| Assuming cited specs, discharge rights, or determinations exist | Misses fatal record-absence and legal-gate blockers | Verify every cited doc/right/routing/appendix on disk; state absences |
+| Reclassifying carried QTO items without verbatim plan proof | Speculative subtotal shift or cross-schedule double-counting | Require explicit plan callout, 1-to-1 ID audit & unrounded subtotals |

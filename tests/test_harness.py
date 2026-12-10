@@ -12,7 +12,9 @@ not installed in the local test interpreter, and uses PyYAML when available
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -48,6 +50,18 @@ def _install_missing_dependency_stubs() -> None:
         super().__init__(message)
         self.status_code = status_code
 
+    class APIConnectionError(APIError):
+      pass
+
+    class APITimeoutError(APIConnectionError):
+      pass
+
+    class InternalServerError(APIStatusError):
+      pass
+
+    class RateLimitError(APIStatusError):
+      pass
+
     class AsyncOpenAI:
 
       def __init__(self, **kwargs):
@@ -56,6 +70,10 @@ def _install_missing_dependency_stubs() -> None:
     openai_mod.OpenAIError = OpenAIError
     openai_mod.APIError = APIError
     openai_mod.APIStatusError = APIStatusError
+    openai_mod.APIConnectionError = APIConnectionError
+    openai_mod.APITimeoutError = APITimeoutError
+    openai_mod.InternalServerError = InternalServerError
+    openai_mod.RateLimitError = RateLimitError
     openai_mod.AsyncOpenAI = AsyncOpenAI
     sys.modules["openai"] = openai_mod
 
@@ -88,6 +106,7 @@ def _install_missing_dependency_stubs() -> None:
 
 _install_missing_dependency_stubs()
 
+import audit_tools  # noqa: E402
 import engine  # noqa: E402
 import knowledge_loader  # noqa: E402
 import prompts  # noqa: E402
@@ -198,6 +217,7 @@ class _FakeSession:
     self.logs: list[str] = []
     self.exec_calls: list[tuple[str, int]] = []
     self.write_calls: list[tuple[str, str]] = []
+    self.files: dict[str, bytes] = {}
 
   def time_left(self) -> float | None:
     return self._time_left_sec
@@ -219,7 +239,7 @@ class _FakeSession:
     return {"exit_code": 0, "output": "ok", "timed_out": False}
 
   async def read_file(self, path: str) -> bytes:
-    return b"sample content"
+    return self.files.get(path, b"sample content")
 
   async def write_file(
       self, path: str, data: bytes | str, append: bool = False
@@ -1211,21 +1231,23 @@ class TestPhaseAgentAndServe(unittest.TestCase):
           return None
 
       agent = engine.Agent(session)
-      agent.tools = serve._with_knowledge_tools(agent.tools)
+      agent.tools = serve._with_local_tools(agent.tools)
       with mock.patch.object(engine, "MCPServer", _FakeMCPServer):
         note = asyncio.run(agent.connect_mcp())
       return agent.tools, note
 
-    # 4 built-in + 3 knowledge + 121 MCP = 128 -> direct mode fits MAX_TOOLS.
-    tools_121, note_121 = _run_with_mcp_count(121)
-    self.assertEqual(len(tools_121), engine.MAX_TOOLS)
-    self.assertEqual(note_121, engine.MCP_DIRECT)
+    # Dynamic boundary: 5 built-in (incl. view_image) + 3 knowledge + 3 audit = 11 local tools
+    local_count = len(serve._with_local_tools(list(engine.TOOLS)))
+    direct_slots = engine.MAX_TOOLS - local_count
 
-    # 4 built-in + 3 knowledge + 122 MCP = 129 > 128 -> catalog mode (mcp_find/mcp_call).
-    tools_122, note_122 = _run_with_mcp_count(122)
-    self.assertLessEqual(len(tools_122), engine.MAX_TOOLS)
-    self.assertEqual(len(tools_122), 4 + 3 + 2)
-    self.assertIn("mcp_find", note_122)
+    tools_fit, note_fit = _run_with_mcp_count(direct_slots)
+    self.assertEqual(len(tools_fit), engine.MAX_TOOLS)
+    self.assertEqual(note_fit, engine.MCP_DIRECT)
+
+    tools_over, note_over = _run_with_mcp_count(direct_slots + 1)
+    self.assertLessEqual(len(tools_over), engine.MAX_TOOLS)
+    self.assertEqual(len(tools_over), local_count + 2)
+    self.assertIn("mcp_find", note_over)
 
   def test_engineer_gets_full_tools_and_knowledge(self) -> None:
     session = _FakeSession(time_left_sec=10000.0)
@@ -1331,70 +1353,32 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       self.assertIn("list_knowledge", role_prompt)
       self.assertIn("search_knowledge", role_prompt)
       self.assertIn("read_knowledge", role_prompt)
+      self.assertIn("view_image", role_prompt)
+      self.assertIn("scan_corpus_obligations", role_prompt)
+      self.assertIn("inspect_xlsx_live", role_prompt)
+      self.assertIn("inspect_ifc_3d", role_prompt)
 
-    # Verify the 7 V2.1 + 4 V2.2 + 3 V2.3 universal engineering principles are encoded cleanly.
-    self.assertIn("PropertySet", prompts.RECON_SYSTEM)
-    self.assertIn("atomic", prompts.RECON_SYSTEM.lower())
+    # Verify V3.0 Dual-Mode (A + B) universal principles are cleanly encoded.
+    self.assertIn("Mode A", prompts.RECON_SYSTEM)
+    self.assertIn("Mode B", prompts.RECON_SYSTEM)
     self.assertIn("max / min > 1.10", prompts.RECON_SYSTEM)
-    self.assertIn("re-entrant corners", prompts.RECON_SYSTEM)
-    self.assertIn("physical values", prompts.RECON_SYSTEM)
-    self.assertIn("parent-section", prompts.RECON_SYSTEM)
-    self.assertIn(
-        "Loaded/Windward-Face Direction Precedence", prompts.RECON_SYSTEM
-    )
+    self.assertIn("Zero-Unvisited-File", prompts.RECON_SYSTEM)
 
     self.assertIn("L / (N - 1)", prompts.ENGINEER_SYSTEM)
-    self.assertIn("uniform averages", prompts.ENGINEER_SYSTEM)
     self.assertIn("3–5%", prompts.ENGINEER_SYSTEM)
-    self.assertIn("re-entrant corners", prompts.ENGINEER_SYSTEM)
     self.assertIn("max / min > 1.10", prompts.ENGINEER_SYSTEM)
-    self.assertIn("physical values", prompts.ENGINEER_SYSTEM)
-    self.assertIn(
-        "Loaded/Windward-Face Direction Precedence", prompts.ENGINEER_SYSTEM
-    )
-    self.assertIn(
-        "Reporting Averages != Solver Inputs", prompts.ENGINEER_SYSTEM
-    )
-    self.assertIn(
-        "No Thousands-Separator Commas in Registers", prompts.ENGINEER_SYSTEM
-    )
-    self.assertIn(
-        "Hard Geometric & Schema Invariants Inside Optimizer",
-        prompts.ENGINEER_SYSTEM,
-    )
-    self.assertIn(
-        "No Unverified Credit Beyond Spec Scope", prompts.ENGINEER_SYSTEM
-    )
-    self.assertIn(
-        "Full Overhead Clear-Height & Upper-Boundary Headroom",
-        prompts.ENGINEER_SYSTEM,
-    )
+    self.assertIn("Zero-Forfeit Register Gate", prompts.ENGINEER_SYSTEM)
+    self.assertIn("propagates == True", prompts.ENGINEER_SYSTEM)
+    self.assertIn("allow_touching=False", prompts.ENGINEER_SYSTEM)
+    self.assertIn("Premise-First Falsification", prompts.ENGINEER_SYSTEM)
+    self.assertIn("(-sin(az), -cos(az), 0)", prompts.ENGINEER_SYSTEM)
 
     self.assertIn("Zero-Fitting Mandate", prompts.AUDITOR_SYSTEM)
-    self.assertIn("L / (N - 1)", prompts.AUDITOR_SYSTEM)
-    self.assertIn("Bidirectional Source-to-Register Audit", prompts.AUDITOR_SYSTEM)
-    self.assertIn("Backward (source -> deliverables)", prompts.AUDITOR_SYSTEM)
-    self.assertIn("max / min > 1.10", prompts.AUDITOR_SYSTEM)
-    self.assertIn("re-entrant corners", prompts.AUDITOR_SYSTEM)
-    self.assertIn(
-        "Loaded/Windward-Face Direction Precedence", prompts.AUDITOR_SYSTEM
-    )
-    self.assertIn("Reporting Averages != Solver Inputs", prompts.AUDITOR_SYSTEM)
-    self.assertIn("MUST NOT reply `PASS`", prompts.AUDITOR_SYSTEM)
-    self.assertIn(
-        "No Thousands-Separator Commas in Registers", prompts.AUDITOR_SYSTEM
-    )
-    self.assertIn(
-        "Hard Geometric & Schema Invariants Inside Optimizer",
-        prompts.AUDITOR_SYSTEM,
-    )
-    self.assertIn(
-        "No Unverified Credit Beyond Spec Scope", prompts.AUDITOR_SYSTEM
-    )
-    self.assertIn(
-        "Full Overhead Clear-Height & Upper-Boundary Headroom",
-        prompts.AUDITOR_SYSTEM,
-    )
+    self.assertIn("Anti-Rubber-Stamp Rule", prompts.AUDITOR_SYSTEM)
+    self.assertIn("Lens A", prompts.AUDITOR_SYSTEM)
+    self.assertIn("Lens B", prompts.AUDITOR_SYSTEM)
+    self.assertIn("[CRITICAL-FORENSIC]", prompts.AUDITOR_SYSTEM)
+    self.assertIn("N - 1", prompts.AUDITOR_SYSTEM)
 
     self.assertIn("Pinned critical warnings", prompts.SUMMARY_PROMPT)
     self.assertIn("max / min > 1.10", prompts.SUMMARY_PROMPT)
@@ -1495,7 +1479,7 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       self.assertNotIn("${", v)
       self.assertNotIn("\n", v)
 
-    expected_v22_env = {
+    expected_v30_env = {
         "MAX_OUTPUT_TOKENS": "32000",
         "COMPACT_AT_TOKENS": "500000",
         "RECON_EFFORT": "medium",
@@ -1505,12 +1489,14 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
         "ENGINEER_MAX_TURNS": "140",
         "AUDITOR_MAX_TURNS": "55",
         "FIX_MAX_TURNS": "50",
-        "MAX_AUDIT_ROUNDS": "2",
+        "MAX_AUDIT_ROUNDS": "3",
         "PLAN_TIME_SHARE": "0.10",
-        "AUDIT_TIME_SHARE": "0.22",
+        "AUDIT_TIME_SHARE": "0.25",
+        "RETRY_MAX_ATTEMPTS": "12",
+        "RETRY_MAX_WAIT_SEC": "180",
     }
     self.assertNotIn("WORK_EFFORT", env)
-    for key, val in expected_v22_env.items():
+    for key, val in expected_v30_env.items():
       self.assertEqual(
           env.get(key), val, f"Expected env.{key}={val!r}, got {env.get(key)!r}"
       )
@@ -1556,7 +1542,7 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       if not path.is_file():
         continue
       rel_parts = path.relative_to(HARNESS_DIR).parts
-      if any(part in ("__pycache__", ".git") for part in rel_parts):
+      if any(part in ("__pycache__", ".git", "artifacts") for part in rel_parts):
         continue
 
       # 100% of tracked/text repo files (including tests/ and requirements.txt) must be LF.
@@ -1596,22 +1582,498 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
     for rel in (
         "serve.py",
         "prompts.py",
+        "audit_tools.py",
         "knowledge_loader.py",
         "tests/test_harness.py",
     ):
-      head = (HARNESS_DIR / rel).read_text(encoding="utf-8")[:200]
+      head = (HARNESS_DIR / rel).read_text(encoding="utf-8")[:220]
       self.assertIn("SPDX-License-Identifier: Apache-2.0", head, rel)
       self.assertIn("Copyright 2026 Contributors", head, rel)
+    eng_head = (HARNESS_DIR / "engine.py").read_text(encoding="utf-8")[:350]
+    self.assertIn("Copyright 2026 Google LLC", eng_head)
+    self.assertIn("Modified 2026 by Contributors", eng_head)
 
   def test_py_compile_all_python_files(self) -> None:
     py_files = [
         p
         for p in sorted(HARNESS_DIR.rglob("*.py"))
-        if "__pycache__" not in p.parts and ".git" not in p.parts
+        if "__pycache__" not in p.parts
+        and ".git" not in p.parts
+        and "artifacts" not in p.parts
     ]
-    self.assertGreaterEqual(len(py_files), 6)
+    self.assertGreaterEqual(len(py_files), 7)
     for py_file in py_files:
       py_compile.compile(str(py_file), doraise=True)
+
+
+class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
+  """Comprehensive V3.0 unit & E2E tests for retry, vision, reuse, and tools."""
+
+  def _make_tiny_png(self, w: int = 32, h: int = 24) -> bytes:
+    if engine._PILImage is not None:
+      buf = io.BytesIO()
+      im = engine._PILImage.new("RGB", (w, h), (40, 120, 200))
+      im.save(buf, format="PNG")
+      return buf.getvalue()
+    # Minimal valid 1x1 PNG fallback if Pillow is absent locally
+    return base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    )
+
+  def test_retry_after_header_parsing_and_backoff(self) -> None:
+    class _FakeResp:
+      def __init__(self, headers):
+        self.headers = headers
+
+    class _FakeExc(Exception):
+      def __init__(self, headers):
+        self.response = _FakeResp(headers)
+
+    self.assertAlmostEqual(
+        engine._parse_retry_after(_FakeExc({"Retry-After": "45"})), 45.0
+    )
+    self.assertAlmostEqual(
+        engine._parse_retry_after(_FakeExc({"retry-after-ms": "12000"})), 12.0
+    )
+    self.assertIsNone(engine._parse_retry_after(_FakeExc({})))
+    w = engine._retry_wait_sec(0, _FakeExc({"Retry-After": "60"}))
+    self.assertGreaterEqual(w, 60.5)
+    self.assertLessEqual(w, 183.0)
+
+  def test_stream_transport_error_retried_and_succeeds(self) -> None:
+    session = _FakeSession(time_left_sec=3600.0)
+    agent = engine.Agent(session)
+    agent.messages = [{"role": "user", "content": "hi"}]
+    calls = {"n": 0}
+
+    async def _flaky_stream(*args, **kwargs):
+      calls["n"] += 1
+      if calls["n"] <= 6:
+        raise engine.StreamCut("stream transport error: ConnectionError")
+      return _make_reply(text="recovered after 6 cuts")
+
+    with (
+        mock.patch.object(agent, "stream", _flaky_stream),
+        mock.patch.object(engine.asyncio, "sleep", new=mock.AsyncMock()),
+    ):
+      reply = asyncio.run(agent.complete())
+    self.assertEqual(calls["n"], 7)
+    self.assertEqual(reply.text, "recovered after 6 cuts")
+
+  def test_view_image_raster_crop_and_validation(self) -> None:
+    png_bytes = self._make_tiny_png(64, 48)
+    session = _FakeSession(time_left_sec=3600.0)
+    session.files["/app/plan.png"] = png_bytes
+    session.files["/app/data.bin"] = b"\x00\x01\x02notanimage"
+    agent = engine.Agent(session)
+
+    # Reject bad types / bools / inverted crop
+    self.assertIn("error:", asyncio.run(agent.view_image("")))
+    self.assertIn("error:", asyncio.run(agent.view_image("plan.png", page=True)))
+    self.assertIn(
+        "error:",
+        asyncio.run(agent.view_image("plan.png", crop=[0.5, 0.5, 0.2, 0.8])),
+    )
+    self.assertIn("error:", asyncio.run(agent.view_image("data.bin")))
+
+    # Valid direct raster + normalized crop
+    crop_arg = [0.0, 0.0, 0.5, 0.5] if engine._PILImage is not None else None
+    out = asyncio.run(agent.view_image("plan.png", crop=crop_arg, max_dim=1024))
+    self.assertIn("Image queued", out)
+    self.assertEqual(len(agent._pending_images), 1)
+    agent.messages = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Check plan"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": out},
+    ]
+    agent._flush_pending_images()
+    self.assertEqual(agent.messages[-1]["role"], "user")
+    self.assertIsInstance(agent.messages[-1]["content"], list)
+    self.assertEqual(agent.messages[-1]["content"][1]["type"], "image_url")
+
+  def test_multimodal_tokens_marked_responses_and_compact(self) -> None:
+    session = _FakeSession(time_left_sec=3600.0)
+    agent = engine.Agent(session)
+    huge_b64 = "A" * 1_200_000  # 1.2M chars would be 300k fake tokens if naive!
+    agent.messages = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Task"},
+        {"role": "assistant", "content": "ok"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Attached image"},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/png;base64,{huge_b64}",
+                        "detail": "high",
+                    },
+                },
+            ],
+        },
+    ]
+    # 1. Token estimate stays tiny (~1600 + text), NOT 300,000!
+    est = agent.estimate_prompt_tokens()
+    self.assertLess(est, 3000)
+
+    # 2. Claude marked() puts cache_control on content[-1], never top-level
+    with mock.patch.object(engine, "CACHE_MARK", True):
+      mk = engine.marked(agent.messages)
+      self.assertNotIn("cache_control", mk[-1])
+      self.assertEqual(mk[-1]["content"][-1]["cache_control"], {"type": "ephemeral"})
+      # Original message not mutated
+      self.assertNotIn("cache_control", agent.messages[-1]["content"][-1])
+
+    # 3. Responses API maps image_url dict -> flat input_image string
+    ri = engine.response_input(agent.messages)
+    user_parts = ri[-1]["content"]
+    self.assertEqual(user_parts[0]["type"], "input_text")
+    self.assertEqual(user_parts[1]["type"], "input_image")
+    self.assertIsInstance(user_parts[1]["image_url"], str)
+
+    # 4. drop_vision disables vision, strips images, flattens user turns to str
+    self.assertTrue(agent.drop_vision("model does not support image_url"))
+    self.assertFalse(agent.vision_supported)
+    self.assertIsInstance(agent.messages[-1]["content"], str)
+    self.assertFalse(agent._has_active_images())
+
+  def test_remedy_413_evicts_images_without_killing_vision(self) -> None:
+    session = _FakeSession(time_left_sec=3600.0)
+    agent = engine.Agent(session)
+    agent.messages = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Task"},
+        {"role": "assistant", "content": "Looking"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "img"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        },
+    ]
+    fixed = asyncio.run(agent.remedy("Payload too large", status_code=413))
+    self.assertTrue(fixed)
+    self.assertTrue(agent.vision_supported)
+    self.assertFalse(agent._has_active_images())
+
+  def test_pass_verdict_extended_and_negative_cases(self) -> None:
+    for ok in ("PASS", "## PASS", "**Audit Verdict:** PASS.", "Verdict: `PASS`!"):
+      self.assertTrue(serve._is_pass_verdict(ok), ok)
+    for bad in ("NOT PASS", "Cannot PASS", "PASS\n1. Fix X", "FAIL", ""):
+      self.assertFalse(serve._is_pass_verdict(bad), bad)
+
+  def test_read_only_allows_v3_tools_and_blocks_unknown(self) -> None:
+    session = _FakeSession(time_left_sec=3600.0)
+    aud = serve.PhaseAgent(
+        session,
+        role_name="AUDITOR-1",
+        read_only=True,
+        shared_mcp={},
+        shared_tools=serve._with_local_tools(list(engine.TOOLS)),
+        mcp_note="",
+        deadline_epoch=time.monotonic() + 1800.0,
+    )
+    names = {t["function"]["name"] for t in aud.tools}
+    for allowed in (
+        "bash",
+        "read_file",
+        "view_image",
+        "list_knowledge",
+        "inspect_xlsx_live",
+        "inspect_ifc_3d",
+        "scan_corpus_obligations",
+    ):
+      self.assertIn(allowed, names)
+    self.assertNotIn("write_file", names)
+    self.assertNotIn("edit_file", names)
+    res = asyncio.run(aud.run_tool("mutate_something", {}))
+    self.assertIn("not permitted", res)
+
+  def test_audit_round_3_reuses_auditor_and_gates_final_fix(self) -> None:
+    session = _FakeSession(time_left_sec=21600.0)
+    calls = []
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      calls.append((self_agent.role_name, len(self_agent.messages)))
+      if self_agent.role_name == "RECON":
+        return _make_reply(text="Brief ready")
+      if self_agent.role_name == "ENGINEER":
+        return _make_reply(text="Initial delivery")
+      if self_agent.role_name == "AUDITOR-1":
+        return _make_reply(text="1. [CRITICAL-SAFETY] Fix clearance")
+      if self_agent.role_name == "ENGINEER-FIX-1":
+        return _make_reply(text="Fixed clearance")
+      if self_agent.role_name == "AUDITOR-2":
+        return _make_reply(text="1. [MISSING-DELIVERABLE] Missing sheet")
+      if self_agent.role_name == "ENGINEER-FIX-2":
+        return _make_reply(text="Added sheet")
+      if self_agent.role_name == "AUDITOR-3":
+        # Non-critical note only -> should stop cleanly without ENGINEER-FIX-3
+        return _make_reply(text="1. [OPTIMIZATION] Optional minor polish")
+      return _make_reply(text="PASS")
+
+    with mock.patch.object(serve.PhaseAgent, "complete", _fake_complete):
+      out = asyncio.run(serve.solve(session))
+    roles = [r for r, _ in calls]
+    self.assertEqual(
+        roles,
+        [
+            "RECON",
+            "ENGINEER",
+            "AUDITOR-1",
+            "ENGINEER-FIX-1",
+            "AUDITOR-2",
+            "ENGINEER-FIX-2",
+            "AUDITOR-3",
+        ],
+    )
+    # AUDITOR-2 and AUDITOR-3 reused the independent auditor session (messages grew!)
+    aud_lens = [n for r, n in calls if r.startswith("AUDITOR-")]
+    self.assertLess(aud_lens[0], aud_lens[1])
+    self.assertLess(aud_lens[1], aud_lens[2])
+    self.assertEqual(out, "Added sheet")
+
+  def test_phase_fault_containment_preserves_deliverables_and_propagates_cancel(
+      self,
+  ) -> None:
+    # 1. Exhausted transient failure during ENGINEER-FIX-1 falls back cleanly
+    session = _FakeSession(time_left_sec=21600.0)
+    fix_attempts = {"n": 0}
+
+    async def _fail_fix(self_agent: serve.PhaseAgent, **kwargs):
+      if self_agent.role_name == "RECON":
+        return _make_reply(text="Brief")
+      if self_agent.role_name == "ENGINEER":
+        return _make_reply(text="Solid verified delivery")
+      if self_agent.role_name == "AUDITOR-1":
+        return _make_reply(text="1. [CONSISTENCY] Update typo")
+      if self_agent.role_name == "ENGINEER-FIX-1":
+        fix_attempts["n"] += 1
+        raise engine.StreamCut("persistent 429")
+      return _make_reply(text="PASS")
+
+    with (
+        mock.patch.object(serve.PhaseAgent, "complete", _fail_fix),
+        mock.patch.object(serve.asyncio, "sleep", new=mock.AsyncMock()),
+    ):
+      out = asyncio.run(serve.solve(session))
+    self.assertEqual(fix_attempts["n"], 2)  # initial + 1 stepped-down retry
+    self.assertEqual(out, "Solid verified delivery")
+
+    # 2. taskbridge.Cancelled is NEVER swallowed
+    cancel_session = _FakeSession(time_left_sec=21600.0)
+
+    async def _raise_cancel(self_agent: serve.PhaseAgent, **kwargs):
+      raise taskbridge.Cancelled("cancelled by host")
+
+    with mock.patch.object(serve.PhaseAgent, "complete", _raise_cancel):
+      with self.assertRaises(taskbridge.Cancelled):
+        asyncio.run(serve.solve(cancel_session))
+
+  def test_audit_register_rows_catches_all_precision_and_recall_traps(self) -> None:
+    active_docs = {
+        "specs/criteria.pdf": "section 3.1 minimum factor of safety 3.0. section 5.2 capital cap 395000 usd.",
+        "drawings/asbuilt_plan.pdf": "parapet height 3 ft along north wall.",
+    }
+    superseded_docs = {
+        "archive/old_rev0.pdf": "superseded preliminary criteria 1.5",
+    }
+    rows = [
+        {
+            "row_num": 2,
+            "document": "specs/criteria.pdf",
+            "clause": "Section 3.1",
+            "requirement": "Min FOS",
+            "value": "3.0",
+            "applies_to": "all",
+        },
+        {
+            "row_num": 3,
+            "document": "archive/old_rev0.pdf",
+            "clause": "Section 1.0",
+            "requirement": "Old cap 125,000 USD",
+            "value": "SCREW-10 1 2 3 4 5 6 7",
+            "applies_to": "all",
+        },
+        {
+            "row_num": 4,
+            "document": "specs/criteria.pdf",
+            "clause": "#1422",
+            "requirement": "Summary tables",
+            "value": "12 panels",
+            "applies_to": "roof",
+        },
+    ]
+    res = audit_tools.audit_register_rows(rows, active_docs, superseded_docs)
+    self.assertEqual(res["zero_citation_active_files"], ["drawings/asbuilt_plan.pdf"])
+    codes = set(res["precision_counts_by_code"].keys())
+    for expected in (
+        "SUPERSEDED_OR_NON_GOVERNING_DOC",
+        "THOUSANDS_COMMA",
+        "NUMBER_COUNT_EXCEEDED",
+        "AMBIGUOUS_HYPHEN_NUMBER",
+        "INSTANCE_ID_OR_GUID_AS_CLAUSE",
+        "COLLAPSED_COUNT_ROW",
+        "PLACEHOLDER_OR_GENERIC",
+    ):
+      self.assertIn(expected, codes)
+
+  def test_audit_csi_spec_paragraphs_catches_parity_and_criteria_leaks(self) -> None:
+    paras = [
+        "PART 1 GENERAL",
+        "1.1 REFERENCES",
+        "UL 67 Panelboards",
+        "ANSI C12.1 Meters",
+        "1.2 SUBMITTALS",
+        "SD-03 Product Data",
+        "Panelboards; G, WRONG",
+        "PART 2 PRODUCTS",
+        "2.1 PANELBOARDS",
+        "Comply with UL 67 and NEMA PB 1 per UFC 3-501-01 and Section 26 36 23 WRONG TITLE.",
+        "Also see Section 26 08 00 and [insert rating] for115 amps:.",
+    ]
+    res = audit_tools.audit_csi_spec_paragraphs(
+        paras,
+        filename="26 20 00.docx",
+        project_toc={"26 36 23": "AUTOMATIC TRANSFER SWITCHES"},
+        expected_submittal_codes={"G, AE", "G, RO"},
+    )
+    self.assertEqual(res["listed_not_cited"], ["ANSI C12.1"])
+    self.assertEqual(res["cited_not_listed"], ["NEMA PB 1", "UFC 3-501-01"])
+    self.assertTrue(res["prohibited_hits"])
+    self.assertEqual(len(res["xref_issues"]), 2)
+    self.assertEqual(len(res["bad_submittal_codes"]), 1)
+    self.assertIn("[insert rating]", res["unresolved_brackets"])
+    self.assertTrue(res["fused_word_glitches"])
+    self.assertTrue(res["dangling_colons"])
+
+  def test_compact_with_images_and_role_alternation(self) -> None:
+    session = _FakeSession(time_left_sec=3600.0)
+    agent = engine.Agent(session)
+    img_part = lambda tag: {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{tag}" * 20, "detail": "high"},
+    }
+    agent.messages = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Solve task"},
+        {"role": "assistant", "content": "turn 1"},
+        {"role": "user", "content": [{"type": "text", "text": "i1"}, img_part("A")]},
+        {"role": "assistant", "content": "turn 2"},
+        {"role": "user", "content": [{"type": "text", "text": "i2"}, img_part("B")]},
+        {"role": "assistant", "content": "turn 3"},
+        {"role": "user", "content": [{"type": "text", "text": "i3"}, img_part("C")]},
+        {"role": "assistant", "content": "turn 4"},
+        {"role": "user", "content": [{"type": "text", "text": "unread"}, img_part("U")]},
+    ]
+    did = asyncio.run(agent.compact(force=False))
+    self.assertTrue(did)
+    # Oldest read image i1 evicted (KEEP_RECENT=2 read images i2, i3 kept), unread U preserved!
+    self.assertNotIn("image_url", str(agent.messages[3]["content"]))
+    self.assertIn("image_url", str(agent.messages[5]["content"]))
+    self.assertIn("image_url", str(agent.messages[7]["content"]))
+    self.assertIn("image_url", str(agent.messages[9]["content"]))
+    _assert_no_consecutive_user_turns(self, agent.messages)
+
+  def test_embedded_container_scripts_ast_and_live_corpus_scan(self) -> None:
+    import ast as _ast
+    import inspect as _inspect
+    import subprocess as _subprocess
+    import textwrap as _textwrap
+
+    for attr in ("_XLSX_LIVE_SCRIPT", "_IFC_3D_SCRIPT", "_CORPUS_SCAN_SCRIPT"):
+      src = getattr(audit_tools, attr)
+      _ast.parse(src, filename=attr)
+
+    # Also AST-verify engine.Agent._render_in_container embedded Python payload
+    eng_tree = _ast.parse((HARNESS_DIR / "engine.py").read_text(encoding="utf-8"))
+    payloads = []
+    for node in _ast.walk(eng_tree):
+      if isinstance(node, _ast.AsyncFunctionDef) and node.name == "_render_in_container":
+        for sub in _ast.walk(node):
+          if (
+              isinstance(sub, _ast.Assign)
+              and any(isinstance(t, _ast.Name) and t.id == "payload" for t in sub.targets)
+              and isinstance(sub.value, _ast.Constant)
+              and isinstance(sub.value.value, str)
+          ):
+            payloads.append(sub.value.value)
+    self.assertEqual(len(payloads), 1)
+    _ast.parse(payloads[0], filename="_render_in_container.payload")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      (tp / "criteria.md").write_text(
+          "Section 3.1: Minimum FOS shall be 3.0. Capital cap shall not exceed"
+          " 250000 USD.\n",
+          encoding="utf-8",
+      )
+      (tp / "asbuilt_notes.txt").write_text(
+          "Parapet height 3 ft along north wall.\n", encoding="utf-8"
+      )
+      (tp / "archive").mkdir()
+      (tp / "archive" / "old_rev0.txt").write_text(
+          "Superseded preliminary factor 1.5\n", encoding="utf-8"
+      )
+      (tp / "register.csv").write_text(
+          "document,clause,requirement,value,applies_to\n"
+          "criteria.md,Section 3.1,Min FOS,3.0,all\n"
+          'archive/old_rev0.txt,Section 1.0,"Bad cap 125,000",SCREW-10 1 2 3 4 5 6 7,all\n',
+          encoding="utf-8",
+      )
+      cfg = json.dumps({
+          "root_dir": str(tp),
+          "register_path": str(tp / "register.csv"),
+      })
+      res = _subprocess.run(
+          [sys.executable, "-c", audit_tools._CORPUS_SCAN_SCRIPT, cfg],
+          capture_output=True,
+          text=True,
+          check=True,
+      )
+      data = json.loads(res.stdout)
+      ra = data["register_audit"]
+      self.assertEqual(ra["zero_citation_active_files"], ["asbuilt_notes.txt"])
+      codes = ra["precision_counts_by_code"]
+      self.assertIn("SUPERSEDED_OR_NON_GOVERNING_DOC", codes)
+      self.assertIn("THOUSANDS_COMMA", codes)
+      self.assertIn("NUMBER_COUNT_EXCEEDED", codes)
+
+  def test_auditor_reuse_transient_retry_uses_full_fresh_prompt(self) -> None:
+    session = _FakeSession(
+        time_left_sec=21600.0, instruction="UNIQUE_TASK_INSTRUCTION_MARKER"
+    )
+    aud2_prompts = []
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      if self_agent.role_name == "RECON":
+        return _make_reply(text="UNIQUE_RECON_BRIEF_MARKER")
+      if self_agent.role_name == "ENGINEER":
+        return _make_reply(text="Delivery v1")
+      if self_agent.role_name == "AUDITOR-1":
+        return _make_reply(text="1. [CONSISTENCY] Fix item")
+      if self_agent.role_name == "ENGINEER-FIX-1":
+        return _make_reply(text="Delivery v2")
+      if self_agent.role_name == "AUDITOR-2":
+        aud2_prompts.append(str(self_agent.messages))
+        if len(aud2_prompts) == 1:
+          raise engine.StreamCut("transient 429 on reused AUDITOR-2")
+        return _make_reply(text="PASS")
+      return _make_reply(text="PASS")
+
+    with (
+        mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
+        mock.patch.object(serve.asyncio, "sleep", new=mock.AsyncMock()),
+    ):
+      out = asyncio.run(serve.solve(session))
+    self.assertEqual(out, "Delivery v2")
+    self.assertEqual(len(aud2_prompts), 2)
+    # Fresh retry must carry BOTH the full task instruction and Phase 1 brief!
+    self.assertIn("UNIQUE_TASK_INSTRUCTION_MARKER", aud2_prompts[1])
+    self.assertIn("UNIQUE_RECON_BRIEF_MARKER", aud2_prompts[1])
 
 
 if __name__ == "__main__":
