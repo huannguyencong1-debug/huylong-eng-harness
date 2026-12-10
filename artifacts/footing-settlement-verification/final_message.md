@@ -1,0 +1,19 @@
+All four audit findings from Round 1 have been resolved and programmatically verified in the updated Verification Memorandum saved at `/filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx`.
+
+### Summary of Corrections Applied
+1. **Thelbridge Disposition Terminology & Prohibition on `"approved"` (`Thelbridge_Verification_Register_PkgA.xlsx`, `COVER` Row 28):**
+   - Updated Section 5 (Disposition Callout Box and Closure Action Matrix) to use strictly **`NOT VERIFIED`** (design-review disposition; Register Status: **`Open`**; Hold-Point Not Released) for Item 051 and `CB-GEO-007` (Rev.0), removing all instances of `REJECTED` (reserved for materials acceptance).
+   - Replaced `"approved submittals"` in the Closure Action Matrix (Row 5) with `"EOR-reviewed remediation work plans verified by Thelbridge"`. Programmatically confirmed zero occurrences of `"approved"` or `"rejected"` anywhere in the document.
+2. **Exact Document Issue Dates & Metadata in Section 2 (`DOCUMENTS REVIEWED`):**
+   - Updated `KGI-2024-0417 App. A` (`Appendix A — Boring Logs and Groundwater Monitoring Record`) to reflect compilation issue date **`06/30/2026`**, compiled by **Thomas Kilbray, Geotechnical Field Technician (Kelbrook Geotechnical, Inc.)**, covering `11/2024` boring logs and groundwater readings through `06/28/2026` (companion to `KGI-2024-0417 Rev.2` dated `02/14/2025`).
+   - Split the combined progress report / meeting minutes row into two distinct rows with exact references and issue dates: **`Thelbridge-BVEP-A-MPR-014`** (`Monthly Progress Report to the Owner — Report No. 14`, June 2026, issued **`07/06/2026`**) and **`PMM-026`** (`Progress Meeting Minutes — Meeting No. 26`, held `07/09/2026`, issued **`07/10/2026`**).
+3. **Reconciled `07/22/2026` Level-3 Placement Scope (`Block A/B`) vs. Block C Mandatory Load Hold (Sections 1, 4.6, and 5):**
+   - Reconciled `Settlement_Monitoring_BlockC.xlsx` (`Notes` Rows 10–11: Block C Level-3 framing/roof steel erected `03/2026–05/2026`; podium slab-on-grade placed `06/2026`) and `Thelbridge_Verification_Register_PkgA.xlsx` (`COVER` Row 23; `SCHEDULE` Row 5: `07/22/2026` contractual hold-point logged for **`Level-3 concrete placement, Block A/B`**).
+   - Explicitly stated that under **`Spec 31 20 00 Rev.3 Article 3.6.B`**, an immediate mandatory load hold prohibits applying **any additional load** to Block C foundations (concrete/topping, cladding/masonry, MEP, finishes, staging, or shared-podium transfer loads) until EOR written disposition is issued, while under the Owner's `07/06/2026` Verification Directive Item 051 is reported `NOT VERIFIED` for the `07/20/2026` pre-pour hold-point review and EOR written confirmation of **zero load transfer** across the shared Block A/B/C podium interface into Block C is required prior to any Block A/B loading.
+4. **Exact 6-Decimal `log10` Intermediate Values & Single-Line Footer (Section 4.2 & Footer):**
+   - Updated the three intermediate `log10` values in Section 4.2 to **`0.011582`**, **`0.160579`**, and **`0.172161`** (computed settlements `Sc = 5.12 in` OC Case 2 / `5.42 in` GIR §8.1 NC and `S_total = 6.02–6.32 in` unchanged).
+   - Tightened footer formatting (`Thelbridge Verification Memo — Package A Item 051 (Block C)  |  07/20/2026  |  Page X of Y`, 7.8 pt) and verified via LibreOffice PDF export + `pymupdf` that every page (`Page 1 of 9` through `Page 9 of 9`) renders cleanly on a single line with zero wrapping.
+
+### Final Verification Status
+- Deliverable: **`/filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx`** (25,773 bytes; 9 balanced pages in LibreOffice PDF export).
+- Hard-Gate & Audit Assertion Suite (`/tmp/work/assert_gates.py`): **ALL 11 CHECKS PASSED**.

@@ -1,0 +1,28 @@
+The technical note addressing Peer-Review Checklist Item 4 (LES resolution basis for Phase 1 Report rev B) has been prepared strictly from existing file-server artifacts (no new CFD runs executed) and saved to:
+
+- **Deliverable**: `/filesystem/CFDME-2025-041_resolution_note_revA.docx` (4-page executive Word technical note, SI units throughout per `CFDME_Units_SOP_rev2.pdf`, verified via Python hard-gate assertion script and LibreOffice PDF render)
+
+### Summary of Key Findings & Engineering Values
+
+1. **Plume Resolution Index (`D*/dx`) & Band Compliance**
+   - **Result the report rests on**: The **fluid-only fine grid** (`11,196,000 cells`, domain top `z = 60 m`, no conjugate wall/cavity/ties) in `three_grid_study_outputs.txt` (`T_peak = 1461 K`, `U_z,peak = 12.4 m/s`, puffing period `1.15 s`, Pope resolved-TKE `84 %` at `t = 40.00 s`). The **production multi-region mesh** (`log.snappyHexMesh_20251009.txt`, `11,214,862 cells`, domain top `z = 40 m`) has **no transient LES solve** on the file server (only Mulshi's stalled steady `RAS kEpsilon` SIMPLE bring-up in `log.solve_20251009_attempt3.txt`).
+   - **Plume length scale (`D*`)**: At `Q_dot = 30.1 MW` (`3.0 m` front segment × `10,040 kW/m` reported; `10,044 kW/m` exact) and standard room air (`ρ_∞ = 1.204 kg/m³`, `c_p = 1005 J/(kg·K)`, `T_∞ = 293.15 K`, `g = 9.81 m/s²`), the scoping memo and rev B cite **`D* = 3.76 m`**, whereas exact recomputation gives **`D* = 3.742 m`** (`+0.018 m` / `+0.47 %` arithmetic error in evaluating `27.08^(2/5)`).
+   - **Region-by-region `D*/dx` vs. `[5, 10]` band (`QA Verification Standard rev 3 §5.1`)**:
+     - Fluid-only fine background (`dx_bg = 0.500 m`, `9,939,360 cells`): `D*/dx = 7.52` dimensionless (`7.48` exact) → **PASS (`[5, 10]` met)**.
+     - Fluid-only fine `fireRefinementZone` (`+2` levels, `dx_fire = 0.125 m`, `1,256,640 cells`): `D*/dx = 30.08` dimensionless (`29.94` exact) → **FAIL (`3.0×` above upper cap of `10`)**.
+     - Production multi-region mesh (unrun): `L3` (`0.500 m`, `128,872 cells`) gives `7.52` (`7.48` exact, **PASS**); `L4` (`0.250 m`, `refinementBox_plume`) gives `15.04` (`14.97` exact, **FAIL**); `L5` (`0.125 m`, within `3.00 m` of `plumeSource.eMesh`) gives `30.08` (`29.94` exact, **FAIL**).
+
+2. **Resolution Acceptance Basis & Decisions Needed from Marguerite Falk, PE**
+   - Under `CFDME_QA_Verification_Standard_rev3.pdf §§3–6`, meeting **either** `D*/dx ∈ [5, 10]` (§5.1) **or** Pope resolved-TKE `k_res / (k_res + k_sgs) ≥ 80 %` over `≥ 10` puffing cycles (§5.2) is sufficient alone, though **both are preferred** (and default for AHJ/life-safety deliverables). GCI and RANS-style three-grid tables are prohibited as LES verification (§4, §6), and all required numerical evidence (including the currently omitted LES SGS closure—Dynamic Smagorinsky vs. WALE per `Modeling Standards Fire rev 4 §3.2`) must appear in the Verification section in the report body ahead of Results and Validation.
+   - **Four specific dispositions** are tabulated for Marguerite (Table 2): (1) §5 waiver for `D*/dx > 10` in refined fire/near-wall boxes vs. coarsening for Sprint 2; (2) single-criterion (Pope `≥ 80 %`) vs. dual-criterion AHJ/life-safety expectation; (3) accepting fluid-only verification for interim rev B vs. holding Item 4 for Sprint 2 multi-region LES; and (4) adopting exact `D* = 3.742 m` vs. site-ambient `D* = 3.88 m`.
+
+3. **Pope Resolved-TKE Probe Mismatch & Site Ambient Impact**
+   - **Probe region mismatch**: **No** — the `84 %` Pope figure was sampled at `z = 0.75·D* = 2.82 m` (`2.81 m` exact) above the source top surface, which sits inside `fireRefinementZone` (`dx = 0.125 m`, `D*/dx ≈ 30.1`)—not the `dx = 0.5 m` (`D*/dx = 7.5`) background region. No Pope TKE evidence exists on the file server for the `dx = 0.5 m` region.
+   - **Site ambient conditions**: **No** — standard sea-level air (`20.0 °C`, `101.325 kPa`, `1.204 kg/m³`) does not represent Avra Valley (`35–42 °C`, `10–25 % RH`, `~750 m` elevation → `p_∞ = 92.63 kPa`, `ρ_∞ = 1.015–1.047 kg/m³`, `13–15.7 %` lower density). Temperature alone cancels in `ρ_∞·T_∞ = p_∞ / R_air`, but the `~750 m` elevation lowers `p_∞` by `8.58 %`, increasing `D*` by **`+3.51 %` to `+3.65 %` to `3.874–3.879 m`**. That shifts `D*/dx` upward slightly (`7.48 → 7.75–7.76` at `0.5 m`; `29.94 → 30.99–31.03` at `0.125 m`) with **no change to any `[5, 10]` pass/fail outcome**.
+
+4. **Item 4 Closure Determination & Path to Settle**
+   - **Status**: **Cannot close as-is.**
+   - **Path to settle**: Split cleanly in Section 5 into **Part A** (immediate rev B report revisions requiring zero new runs: relocate Verification ahead of Results, promote all metrics out of Appendix C into the body, move the three-grid table to an informational sensitivity appendix, disclose fluid-only scope and probe region) and **Part B** (confirm SGS closure from `borrego`'s archived `case_fine` `turbulenceProperties`; resolve the probe-region mismatch either by post-processing archived `case_fine` `k_res`/`k_sgs` fields at `dx = 0.5 m` + §5 waiver, or by completing Sprint 2 production multi-region LES runs at site-ambient conditions; and record Marguerite's Table 2 dispositions).
+
+### Verification Confirmed
+- All 18 hard-gate content, physics, citation, and Units SOP checks in `/tmp/work/assert_deliverable.py` returned **ALL PASS**, and the LibreOffice PDF render confirmed a clean 4-page layout with zero overflow or formatting defects.
