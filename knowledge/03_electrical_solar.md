@@ -8,21 +8,21 @@
   - Full-load current:
     - 1-Phase: `I = P / (V_LL * PF)` or `S / V_LL`
     - 3-Phase: `I = P / (sqrt(3) * V_LL * PF)` or `S / (sqrt(3) * V_LL)`
-  - Motor circuits (NEC 430.22 / 430.24): single motor `1.25 * FLA` (from NEC Tables 430.247–430.250, NOT motor nameplate, for conductor sizing!); multi-motor feeder `1.25 * FLA_largest + sum(FLA_others)`.
-- **Dual-check termination temperature rule (NEC 110.14(C)) — CRITICAL TRAP:**
-  1. *Terminal limit check:* Select cable so its **un-derated** ampacity in the **75°C column** (for circuits `> 100 A` or `> #1 AWG`, or `<= 100 A` when equipment terminals are listed 75°C; otherwise **60°C column**) is `>= I_amp_req`.
-  2. *Derated ambient/fill check:* Start from the **90°C column** (for THHN/THWN-2/XHHW-2 insulated conductors), multiply by all derating factors (`I_derated = I_90C * F_temp * F_fill`), and verify `I_derated >= I_load_actual`. Then apply **NEC 240.4(B) / 240.4(C)** for OCPD coordination: for **OCPD `<= 800 A`** (NEC 240.4(B), when eligible), you **may round up** to the next higher standard OCPD rating (`I_OCPD > I_derated` allowed); for **OCPD `> 800 A`** (NEC 240.4(C)), rounding up is **prohibited** and **`I_derated >= I_OCPD`** is mandatory!
-  3. Effective allowable ampacity is `I_eff = min(I_term_col, I_90C * F_temp * F_fill)`. Never exceed the terminal temperature rating!
+  - Motor circuits (NEC Art. 430): use **NEC Table FLC** (430.247–430.250 per 430.6(A)(1)) for branch/feeder conductor and short-circuit protection sizing (`1.25 * FLC` single motor; `1.25 * FLC_largest + sum(FLC_others)` multi-motor), and use **motor nameplate FLA** specifically for overload protection (430.6(A)(2) / 430.32).
+- **Dual-check termination temperature & OCPD protection rule (NEC 110.14(C), 210.19/215.2, 240.4) — CRITICAL TRAP:**
+  1. *Pre-adjustment terminal limit check:* Select conductor so its **un-derated** ampacity in the governing terminal column (**75°C** for `> 100 A` or `> #1 AWG`, or listed 75°C `<= 100 A`; else **60°C**) is `>= I_amp_req`.
+  2. *Adjusted ambient/fill check:* Compute `I_adjusted = I_90C * F_temp * F_fill` (for 90°C insulation) and effective ampacity **`I_eff = min(I_term_col, I_adjusted)`**. Verify `I_eff >= I_load_actual` (and `>= I_amp_req` where required by 210.19/215.2).
+  3. *OCPD coordination:* For general branch/feeder circuits (separate from Art. 430 motors), **NEC 240.4(B)** allows rounding up to the next standard OCPD `<= 800 A` ONLY when all three conditions of 240.4(B)(1)–(3) hold (not multi-outlet receptacle branch, ampacity does not match a standard rating, next rating `<= 800 A`, and `I_eff` still serves the calculated load). Above `800 A` (240.4(C)), **`I_eff >= I_OCPD`** is mandatory.
 
 ### Ampacity Correction & Adjustment Factors
 - **Ambient temperature `F_temp` (NEC Table 310.15(B)(1), 30°C base):**
   - 90°C insulation: `31–35°C -> 0.96`, `36–40°C -> 0.91`, `41–45°C -> 0.87`, `46–50°C -> 0.82`, `51–55°C -> 0.76`.
-  - Rooftop exposed conduit: verify whether NEC 310.15(B)(2) ambient adder (`+33°C` if `< 7/8 in` above roof in older editions; NEC 2017/2020/2023 keeps `+33°C` ONLY when `<= 7/8 in` above roof).
+  - Rooftop exposed conduit: check governing NEC edition! NEC 2017/2020/2023 applies the `+33°C` (`+60°F`) adder only when raceway is **`<= 7/8 in`** (2017/2020) or **`< 3/4 in`** (2023 NEC 310.15(B)(2), noting the XHHW-2 exception!).
 - **Conduit bundling `F_fill` (NEC Table 310.15(C)(1)):**
   - `1–3` current-carrying conductors (CCC): `1.00`; `4–6`: `0.80`; `7–9`: `0.70`; `10–20`: `0.50`; `21–30`: `0.45`.
-  - **Neutral conductor trap (NEC 310.15(E)):** In a 3-phase 4-wire wye circuit supplying mainly nonlinear loads (VFD/IT/LED harmonics), the neutral COUNTS as a CCC (so 4 CCCs per circuit -> `0.80` derating!). In balanced linear 3-phase wye loads, neutral carries only imbalance and is not counted.
-- **Conduit fill area (NEC Ch. 9 Table 1):** `1` wire `<= 53%`, `2` wires `<= 31%`, `3+` wires `<= 40%` of conduit internal area (`60%` for nipples `<= 24 in`). Check jam ratio (`D_conduit / d_cable` between `2.8` and `3.2` for 3 equal cables risks jamming during pulls!).
-- **Equipment Grounding Conductor (EGC — NEC 250.122):** Size from OCPD rating using Table 250.122; **if ungrounded phase conductors are upsized for voltage drop, NEC 250.122(B) requires upsizing the EGC proportionally by circular mil ratio!**
+  - **Neutral conductor trap (NEC 310.15(E)):** In a 3-phase 4-wire wye circuit supplying mainly nonlinear loads (VFD/IT/LED harmonics), the neutral COUNTS as a CCC (4 CCCs per circuit -> `0.80` derating!). In balanced linear 3-phase wye loads, neutral carries only imbalance and is not counted.
+- **Conduit fill area (NEC Ch. 9 Table 1):** `1` wire `<= 53%`, `2` wires `<= 31%`, `3+` wires `<= 40%` of conduit internal area (`60%` for nipples `<= 24 in`). Check jam ratio (`D_conduit / d_cable` between `2.8` and `3.2` for 3 equal cables).
+- **Equipment Grounding Conductor (EGC — NEC 250.122):** Size from OCPD rating via Table 250.122; for motor circuits use **250.122(D)(1)** (or for instantaneous-trip motor circuit protectors, **250.122(D)(2)** based on the maximum permitted dual-element time-delay fuse rating, NOT the instantaneous trip rating!). When phase conductors are upsized (e.g. voltage drop), **250.122(B)** requires proportional circular-mil upsizing (check governing edition and 250.122(A) cap vs. stricter project specs).
 
 ### Quick Reference — NEC Table 310.16 (Copper, 30°C Ambient, <=3 CCC) & Table 250.122 EGC
 | Size (AWG / kcmil) | Area (`kcmil`) | `60°C` (A) | `75°C` (A) | `90°C` (A) | Cu EGC Rating (Table 250.122) |
@@ -50,38 +50,35 @@
 
 *\*NEC 240.4(D) small-conductor OCPD caps: `#14 -> 15 A`, `#12 -> 20 A`, `#10 -> 30 A` (unless motor/HVAC exception applies). For Aluminum/CCA conductors, always use the separate NEC Table 310.16 Al columns (typically ~2 AWG sizes larger than Cu).*
 
-### Medium-Voltage (13.8 kV / 5–35 kV) Cable & Underground Duct-Bank Sizing
-- Governed by **NEC Article 311** (formerly 310.60), **IEEE 835**, and **Neher-McGrath** (`I = sqrt((T_c - (T_a + Delta_T_d)) / (R_dc * (1 + Y_c) * R_ca))`).
-- Key MV parameters for 15 kV class (13.8 kV nominal, 100% vs. 133% insulation level for grounded vs. ungrounded/impedance-grounded systems, MV-105 EPR/XLPE shielded):
-  - Check **soil thermal resistivity `rho`** (`90 °C·cm/W` baseline; higher dry/sandy soil `120–150` drastically cuts ampacity!), minimum cover depth (**NEC Table 300.50** for `> 1,000 V` to `22 kV`: **`30 in`** direct-buried, **`18 in`** rigid nonmetallic conduit encased in `>= 2 in` concrete; check vehicular/driveway `24 in` and `> 22 kV` columns), ambient earth temperature (`20°C` base), **load factor `LF`** (`100%` continuous vs. `75%` cyclic), and **mutual heating** from all loaded circuits in a multi-way duct bank (`3x3`, `2x4`, etc. — center ducts run hottest!).
-  - Account for **shield circulating current losses** when single-conductor shielded cables are solidly bonded at both ends (or specify single-point / cross-bonding with surge voltage limiters on long runs).
-  - Minimum bending radius: `>= 12 * D_overall` for shielded MV cables (ICEA/NEC 300.34).
+### Medium-Voltage (5–35 kV) Cable & Underground Duct-Bank Sizing
+- Governed by **NEC Article 311** (formerly 310.60), **IEEE 835**, and **Neher-McGrath** (`I = sqrt((T_c - (T_a + Delta_T_d)) / (R_dc * (1 + Y_c) * R_ca))`; state installation thermal model conditions explicitly).
+- Key MV parameters (e.g., 15 kV class MV-105 EPR/XLPE shielded; select **100% vs. 133% insulation level** by BOTH grounding method AND fault clearing time — `<= 1 min` for 100%, `<= 1 hr` for 133% per AEIC/ICEA!):
+  - Check **soil thermal resistivity `rho`**, minimum cover depth per exact **NEC Table 300.50** voltage column, raceway type, and traffic/concrete encasement rules, ambient earth temperature, **load factor `LF`**, and **mutual heating** from all loaded circuits in a multi-way duct bank.
+  - Account for **shield circulating current losses** when single-conductor shielded cables are bonded at both ends, and verify cable **pulling tension**, **sidewall bearing pressure (SWBP)**, and **minimum bending radius** per cable listing and ICEA/NEC 300.34.
 
 ---
 
-## 2. Voltage Drop Calculations (1-Phase & 3-Phase with R and X)
+## 2. Voltage Drop Calculations (1-Phase & 3-Phase with Signed Phasor R & X)
 
-- **Effective AC impedance (NEC Ch. 9 Table 9, ohms per 1,000 ft):**
-  - `Z_eff = R_ac * cos(theta) + X_L * sin(theta)`, where `cos(theta) = PF`, `sin(theta) = sqrt(1 - PF^2)`.
-  - **1-Phase (2-wire):** `V_drop = 2 * I * (L / 1000) * Z_eff`, `%VD = (V_drop / V_nominal) * 100%`.
-  - **3-Phase (line-to-line):** `V_drop = sqrt(3) * I * (L / 1000) * Z_eff`, `%VD = (V_drop / V_LL) * 100%`.
-  - **Exact vector check** (needed for large cables with high `X/R` or heavy voltage drop):
-    `V_S = sqrt((V_R * cos(theta) + I*R_tot)^2 + (V_R * sin(theta) + I*X_tot)^2)` (per-phase; multiply by `sqrt(3)` for 3-phase L-L).
-  - **Parallel conductors (`N_p` sets per phase):** Divide `R_ac` and `X_L` by `N_p` (or divide `I` by `N_p` per run).
+- **Signed complex phasor method (exact for BOTH lagging and leading PF!):**
+  - `V_S = V_R + I * (R_tot + j * X_tot)` where phase current angle `phi < 0` for lagging PF and `phi > 0` for leading PF (`I = |I|*(cos(phi) + j*sin(phi))`).
+  - Scalar approximation (lagging loads, `sin(theta) > 0`; invert sign of `X_L * sin(theta)` for leading PF!): `Z_eff = R_ac * cos(theta) + X_L * sin(theta)` (ohms/kft from NEC Ch. 9 Table 9).
+  - **1-Phase (2-wire):** `V_drop ≈ 2 * I * (L / 1000) * Z_eff`, `%VD = (V_drop / V_nominal) * 100%`.
+  - **3-Phase (line-to-line):** `V_drop ≈ sqrt(3) * I * (L / 1000) * Z_eff`, `%VD = (V_drop / V_LL) * 100%`.
+  - **Parallel conductors (`N_p` identical symmetric sets):** Divide `R_ac` and `X_L` by `N_p`; when parallel sets have unequal routing/geometry, model mutual impedance and current sharing explicitly!
 - **Conduit & temperature adjustments:**
   - Steel conduit increases both `X_L` and AC skin/proximity `R_ac` relative to PVC or aluminum conduit! Always pick the matching Table 9 column (PVC vs. Al vs. Steel).
   - Temperature adjustment of conductor resistance from `T_1` (75°C in Table 9) to operating temperature `T_2`:
     `R_T2 = R_T1 * (234.5 + T_2) / (234.5 + T_1)` (Copper); use `228.1` for Aluminum.
-- **NEC recommended limits (Informational Notes 210.19, 215.2):** `<= 3.0%` for feeder or branch circuit individually; `<= 5.0%` combined feeder + branch circuit. Motor starting voltage dip typically limited to `<= 10–15%` at motor terminals.
+- **NEC recommended limits (Informational Notes 210.19, 215.2):** `<= 3.0%` feeder or branch individually; `<= 5.0%` combined; check phase voltage unbalance, harmonics, and motor-starting voltage dip per project criteria.
 
 ---
 
-## 3. Short-Circuit Current & Thermal Withstand
+## 3. Short-Circuit Current, Coordination & Thermal Withstand
 
-- **Available fault current (3-phase bolted):**
-  - Infinite-bus transformer secondary upper bound: `I_sc,sym = I_FLA / Z_pu` (where `Z_pu = %Z / 100`).
-  - Including utility impedance (`MVA_sc`) + transformer + feeder cable: sum `R_pu` and `X_pu` on common `MVA_base` (`Z_base = kV_LL^2 / MVA_base`), then `I_sc = I_base / sqrt(R_tot^2 + X_tot^2)`.
-  - Verify OCPD interrupting rating `AIC >= I_sc,available` (NEC 110.9) and equipment short-circuit current rating `SCCR >= I_sc` (NEC 110.10).
+- **Available fault current (maximum AND minimum fault duty):**
+  - Compute **maximum bolted 3-phase & L-G fault** including utility impedance (`MVA_sc`, `X/R`), transformer `%Z`, **motor and DER fault contributions**, and feeder impedance on common `MVA_base` (`Z_base = kV_LL^2 / MVA_base`). Verify OCPD interrupting/closing duty (`AIC >= I_sc,available`, accounting for high `X/R` asymmetry, NEC 110.9) and equipment `SCCR >= I_sc` (NEC 110.10).
+  - Compute **minimum end-of-line fault** (worst-case weak source / backup generator) to verify protective relays/breakers trip reliably, check **selective coordination** via time-current curves (TCCs), and verify ground-fault return path / touch-and-step voltage where applicable.
 - **Cable adiabatic short-circuit thermal withstand (ICEA P-32-382):**
   - Copper (Cu, temperature constant `234`): `(I_sc / A_cmil)^2 * t = 0.0297 * log10((T_2 + 234) / (T_1 + 234))`
   - Aluminum (Al, temperature constant `228`): `(I_sc / A_cmil)^2 * t = 0.0125 * log10((T_2 + 228) / (T_1 + 228))`
@@ -99,39 +96,35 @@
   - *Part 3 — Execution:* Installation, separation/clearances, labeling/arc-flash placards, Field Quality Control (NETA ATS Megger insulation resistance, hi-pot/VLF testing for MV cables, contact resistance, torque witness), Commissioning.
 - **Core Division 26 numbering:** `26 05 13` MV Cables, `26 05 19` LV Conductors, `26 05 26` Grounding & Bonding, `26 05 33` Raceways & Boxes, `26 05 73` Power System Studies (SC/Coord/Arc Flash), `26 12/13` MV Transformers/Switchgear, `26 24` Switchboards/Panelboards, `26 27/28` Wiring Devices/OCPD, `26 32/36` Generators/ATS, `26 51/56` Lighting.
 - **Electrical BOM device takeoff, underground MV routing & live-workbook discipline:**
-  1. Cross-check 100% of switchgear, transformers, panels, disconnects, VFDs, and feeder schedules between One-Line Diagram, Panel Schedules, Floor Plans, and BOM; verify enclosure ratings (`NEMA 1`/`3R`/`4/4X`), spare vs. space breakers, and pull-box vs. elbow takeoff (**a pull box at a 90° turn replaces rigid elbows—never double-count elbows at pull-box corners**).
-  2. **Underground MV conveyance hard gates:** Cross existing buried utilities near-perpendicular (`>= 60–90°`, never shallow oblique cuts) holding full crossing cover (`>= 12 in` vertical edge-to-edge from verified SUE/pothole depths) for `>= 5 ft` beyond both outer edges; check **continuous segment-to-segment edge-to-edge clearance** (ductbank half-width + utility radius, never vertex-only); place manholes/pull-boxes at sharp deflections (`> 45°`/`> 90°`), within max pulling span (`<= 600 ft`), AND within required proximity to riser poles/transformers/entries (even when total run `< 200 ft`); always re-run ALL geometric/safety gates after any late cost-cutting route edit.
-  3. **Motor-circuit NEC 250.122(B) EGC edge case:** When a motor circuit (`I_des = 1.25 * FLA` < OCPD) is upsized for voltage drop, Table 250.122 base EGC can exceed `min_ampacity_phase`, making literal circular-mil scaling `A_egc * (A_phase / A_min_phase)` exceed `A_phase`. Check the governing project spec verbatim before applying a 250.122(A) cap and document the exact code interpretation in the Basis of Design.
+  1. Cross-check 100% of switchgear, transformers, panels, disconnects, VFDs, and feeder schedules between One-Line Diagram, Panel Schedules, Floor Plans, and BOM; verify enclosure ratings (`NEMA 1`/`3R`/`4/4X`), spare vs. space breakers, and pull-box vs. elbow takeoff (do not double-count rigid elbows at corners where a pull box/manhole makes the turn).
+  2. **Underground MV conveyance hard gates:** Follow the project/utility clearance matrix for crossing angles, vertical/horizontal edge-to-edge clearances (accounting for ductbank half-width + utility outer radius continuously along every segment, not just vertices), manhole/pull-box spacing, pulling tension, bending radius, and sidewall pressure; re-run ALL geometric/safety gates after any late cost-cutting route edit.
+  3. **Motor-circuit EGC verification:** Apply NEC 250.122(D)(1)/(D)(2) first for motor circuits, then 250.122(B) proportional scaling when upsized for voltage drop, checking 250.122(A) vs. any stricter governing project spec and documenting the interpretation in the Basis of Design.
   4. **CSI MasterFormat editing discipline:**
-     - *Never cite design criteria in contract specs*: translate owner design criteria, OPR/BOD, SOW, and criteria manuals (e.g., UFCs) into explicit contractor requirements—never leave criteria IDs or wrong agency names inside edited spec sections.
-     - *Edit Part 2 & Part 3 articles in place*: insert equipment ratings directly inside their own Part 2 product article (never prepend generic summaries or splice by raw paragraph index under the wrong heading) and delete excluded product/study/test articles completely.
-     - *Reference & cross-reference parity*: programmatically verify Part 1 `REFERENCES` equals cited body standards (`listed == cited`, zero orphans), every `Section XX XX XX` cross-reference exists in the project manual with its exact full title verbatim, every submittal line carries the exact required approval/reviewer action code, and zero XML fused-word glitches or unresolved brackets remain.
-  5. **Basis-of-Design & live-spreadsheet completeness:** Explicitly document BOTH active AND non-binding conditional governing rules (e.g., terminal tap-reduction limits, spare capacity `%`, starting-dip limits, rejected superseded revisions/catalogs) in narrative prose, and keep one atomic requirement per compliance-register row. In cost/takeoff workbooks, link every extended cost cell by live Excel formula to rate/markup tabs (never paste static Python floats in Takeoff dollar columns), recalculate via headless LibreOffice, and verify `propagates == True` & `dead_input_sheets == []`.
+     - *Contract-spec authority:* Follow the project manual regarding excluded design-criteria references (translating owner criteria/OPR/SOW into contractor-actionable requirements unless contractually required), edit Part 2/3 articles in place (preserving document styles/XML), and remove excluded articles cleanly.
+     - *Reference, cross-reference & submittal parity:* Programmatically verify Part 1 `REFERENCES` vs. body citations (`listed == cited` per project manual rules), exact TOC section titles, valid submittal action codes, and clean formatting via `scan_corpus_obligations(spec_docx_path=...)`.
+  5. **Basis-of-Design & live-spreadsheet completeness:** Explicitly document both binding and non-binding conditional checks in narrative prose. In cost/takeoff workbooks, link calculated dollar/total cells by live Excel formulas unless static values are specified, recalculate via headless LibreOffice, and verify via `inspect_xlsx_live`.
 
 ---
 
 ## 5. IEEE 1547 & Utility Solar PV Interconnection
 
-- **Capacity rating trap:** Interconnection tiers, utility screening thresholds, and inverter export limits are governed by **aggregate AC inverter nameplate (`kW_AC` / `kVA_AC`)**, NOT DC module array `kW_DC` (typical DC/AC ratio 1.15–1.35). State both explicitly!
-- **IEEE 1547-2018 / FERC SGIP Supplemental Review Screens:**
-  - *Fast Track Penetration Screen:* Aggregate DER `<= 15%` of line section annual peak load (fails -> triggers Supplemental Review).
-  - *Screen M (Minimum Daytime Load — MDL):* Aggregate DER `<= 100%` of minimum daytime load on the line section (avoids reverse power flow through line regulators/reclosers lacking bidirectional sensing).
-  - *Screen N (Voltage & Power Quality):* Steady-state voltage rise `Delta_V <= 3%` (or within ANSI C84.1 Range A `+/-5%`), rapid voltage change/flicker `<= 3%` on cloud transients or inverter trip.
-  - *Screen O (Safety & Reliability):* Fault current contribution (inverter-based DER typically `1.1–1.2x` rated current) must not disrupt utility fuse/recloser coordination (`<= 10%` fault increase) or cause temporary overvoltage (`3V0` effective grounding check on MV utility interconnections); anti-islanding per UL 1741 SA/SB & IEEE 1547.1.
+- **Capacity & export rating check:** Distinguish aggregate AC inverter nameplate (`kW_AC` / `kVA_AC`), DC module array (`kW_DC`), and utility-recognized limited-export capacity under the governing tariff (never substitute `kW_DC` for `kW_AC`!).
+- **Separate technical standard (IEEE 1547-2018) from interconnection tariff / FERC SGIP screens:**
+  - *FERC SGIP / Utility Fast-Track & Supplemental Review Screens (verify governing utility tariff!):* Penetration screen (commonly `<= 15%` line-section annual peak load), Supplemental Review Minimum Daytime Load (MDL), Voltage/Power Quality (steady-state voltage rise / ANSI C84.1 Range A / rapid voltage change), and Safety/Reliability (fault contribution, fuse/recloser coordination, `<= 10%` fault screen where specified, effective grounding `X0/X1` AND `R0/X1` for TOV, and anti-islanding per UL 1741 SB / IEEE 1547.1).
 - **Feeder Hosting Capacity, Witness Test, Backfeed & PTO Checklist:**
-  - *Pre-construction / Engineering package:* PE-stamped three-line/one-line diagram, site plan showing utility-accessible lockable visible-open AC disconnect, UL 1741 SB / IEEE 1547-2018 Category II/III ride-through & Volt-VAR/Volt-Watt setting sheet, transformer winding configuration (`Yg-Yg` vs. `Delta-Yg` — watch ground-fault overvoltage!), relay coordination & trip matrix.
-  - *Commissioning & Witness Test package:* Insulation resistance & polarity tests, AC/DC VOC & IV curves, protective relay injection tests, witnessed **loss-of-grid anti-islanding test** (cease to energize within `<= 2.0 s`), **reconnect delay verification** (`>= 300 s / 5 min` after grid restoration), export curtailment / zero-export controller verification (if limited export).
-  - *Backfeed energization & PTO:* LOTO isolation clearance, utility revenue bidirectional meter installation, AHJ electrical final inspection sign-off, finalized as-built one-line, utility written **Permission to Operate (PTO)** before leaving system energized for commercial export.
+  - *Engineering package:* PE-stamped three-line/one-line diagram, utility-accessible visible-open lockable AC disconnect, UL 1741 SB / IEEE 1547-2018 ride-through & Volt-VAR/Volt-Watt settings, transformer vector group (`Yg-Yg` vs. `Delta-Yg`), and relay coordination/reclose settings per utility spec.
+  - *Commissioning & Witness Test:* Insulation resistance & polarity tests, AC/DC curves, relay injection, witnessed anti-islanding and reconnect-delay tests (per governing IEEE 1547 / utility requirements), and export-control verification if limited export.
+  - *Backfeed & PTO:* LOTO isolation, utility bidirectional meter, AHJ electrical sign-off, as-built one-line, and written utility **Permission to Operate (PTO)** before commercial export.
 
 ### Common Electrical & Solar Audit Traps
 | Audit Trap | Consequence | Prevention |
 |---|---|---|
-| Sizing terminal ampacity from the `90°C` column | Terminal overheating; NEC 110.14(C) violation | Always enforce `I_eff = min(I_75C, I_90C * F_temp * F_fill)` |
-| Ignoring `X_L` or steel conduit in voltage drop | Underestimates VD on `#2/0`–`500 kcmil` feeders by `25–60%` | Always use `R_ac * cos(theta) + X_L * sin(theta)` with conduit column |
-| Forgetting NEC 250.122(B) EGC upsize | Undersized ground fault path on long feeders | Multiply Table 250.122 EGC cmil by `(A_actual / A_min_phase)` |
-| Omitting mutual heating / soil `rho` in MV duct banks | Thermal runaway in center ducts at `13.8 kV` | Apply Neher-McGrath / IEEE 835 with exact `rho`, `LF`, duct layout |
-| Using DC `kW_DC` instead of AC `kW_AC` for screens | Wrong utility tier, wrong MDL penetration ratio | Base all interconnection & tariff checks on aggregate AC inverter kW |
-| Skipping `3V0` grounding check on MV solar tie-in | Temporary overvoltage (TOV) damages utility arresters | Verify transformer vector group and effective grounding ratio (`X0/X1 <= 3`) |
-| Pasting Python floats in Takeoff/BOQ dollar columns | Formulas fail live input-perturbation propagation | Link Takeoff rows via live `INDEX/MATCH` formulas + LibreOffice recalc |
-| Citing design criteria (UFC/OPR) or leaving orphan CSI refs | Hard spec format/exclusion failure (`listed != cited`) | Edit Part 2/3 in place, delete excluded articles, run `scan_corpus_obligations` |
-| Shallow oblique MV crossings or deleting riser manholes | Breaks horizontal clearance / pulling-box hard gates | Cross near `90°`, keep riser/deflection manholes, re-gate after edits |
+| Sizing terminal ampacity from `90°C` or skipping 240.4(B) conditions | Terminal overheating or unprotected conductor | Enforce `I_eff = min(I_term, I_90C*F_temp*F_fill)` & verify 240.4(B)/Art. 430 |
+| Ignoring `X_L`, conduit material, or leading PF sign in VD | Distorts voltage drop magnitude and sign | Use signed phasor `V_S = V_R + I*Z` with matching Table 9 column |
+| Wrong NEC 250.122(D)/(B) motor EGC basis or missing upsize | Undersized ground-fault path | Use 250.122(D)(1)/(D)(2) basis + proportional 250.122(B) scaling |
+| Omitting mutual heating, soil `rho`, or clearing time on MV cables | Thermal runaway or wrong 100%/133% insulation level | Apply Neher-McGrath / IEEE 835 + check fault clearing time & SWBP |
+| Mixing `kW_DC`, `kW_AC`, or IEEE 1547 vs. utility tariff screens | Wrong interconnection tier or screen result | Separate `kW_AC` / export limit and check governing utility tariff |
+| Checking only `X0/X1` without `R0/X1` or omitting motor/DER fault | Misses TOV hazard or understates breaker duty | Verify both `X0/X1`, `R0/X1`, max/min fault & TCC coordination |
+| Static floats in Takeoff/BOQ dollar columns | Formulas fail live input-perturbation propagation | Link Takeoff rows via live Excel formulas + `inspect_xlsx_live` |
+| Orphan CSI refs or wrong-section edits | Spec parity/cross-ref failure (`listed != cited`) | Edit Part 2/3 in place, verify via `scan_corpus_obligations` |
+| Vertex-only MV clearance check or skipping post-edit re-check | Breaks continuous clearance / pulling tension gates | Check segment-to-segment clearances & re-gate after any route edit |

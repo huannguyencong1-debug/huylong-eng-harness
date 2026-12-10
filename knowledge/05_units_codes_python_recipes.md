@@ -25,50 +25,56 @@
 
 ```python
 import math
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
-def compass_from_to_flow_vec(azimuth_from_deg: float) -> tuple[float, float, float]:
-    """Convert meteorological 'wind FROM' azimuth (deg CW from +Y North) to Cartesian unit flow (+X=E, +Y=N)."""
-    rad = math.radians(azimuth_from_deg)
+def compass_from_to_flow_vec(azimuth_from_deg: float, grid_north_cw_deg: float = 0.0) -> tuple[float, float, float]:
+    """Convert meteorological 'wind FROM' azimuth (deg CW from True North) to ENU (+X=E, +Y=N) flow vector."""
+    rad = math.radians(azimuth_from_deg - grid_north_cw_deg)
     return (-math.sin(rad), -math.cos(rad), 0.0)
 
-def ceil_dec(val: float, decimals: int) -> float:
-    """Safety-conservative upward rounding for required minimums (endTime, clearance, thickness, count)."""
-    scale = 10 ** decimals
-    return math.ceil(val * scale - 1e-12) / scale
+def ceil_dec(val: str | int | float | Decimal, decimals: int) -> Decimal:
+    """Exact Decimal upward rounding for required minimums (re-verify inequalities after formatting)."""
+    q = Decimal(1).scaleb(-decimals)
+    return Decimal(str(val)).quantize(q, rounding=ROUND_CEILING)
 
-def floor_dec(val: float, decimals: int) -> float:
-    """Safety-conservative downward rounding for maximum limits (writeInterval, deltaT, maxCo, s_max)."""
-    scale = 10 ** decimals
-    return math.floor(val * scale + 1e-12) / scale
+def floor_dec(val: str | int | float | Decimal, decimals: int) -> Decimal:
+    """Exact Decimal downward rounding for maximum limits (re-verify inequalities after formatting)."""
+    q = Decimal(1).scaleb(-decimals)
+    return Decimal(str(val)).quantize(q, rounding=ROUND_FLOOR)
 ```
 
 ---
 
 ## 2. Excel (`openpyxl`) + LibreOffice Recalculation & Live Propagation Audit
 
-Always call the built-in **`inspect_xlsx_live(path)`** tool (or run the pattern below) to recalculate via headless LibreOffice with an isolated user profile (`-env:UserInstallation=file://...`), verify zero formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`, `#SPILL!`, `Err:*`), verify zero uncached (`None`) formula cells on disk, detect hardcoded static floats in calculated/total columns, AND prove live input-perturbation propagation (`propagates == True`, `dead_input_sheets == []`):
+Always call the built-in **`inspect_xlsx_live(path)`** tool to audit original formulas (`ArrayFormula`/`DataTableFormula`), uncached/lost formulas, Excel error cells (`data_type == "e"`), hardcoded totals, and live perturbation propagation. When recalculating a deliverable workbook in-place before running `inspect_xlsx_live`, use an isolated `/tmp` profile URI, verify the converted output parses with zero formula errors, and replace atomically:
 
 ```python
-import subprocess, tempfile
+import os, subprocess, tempfile
 from pathlib import Path
 import openpyxl
 
-EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"}
-
 def recalc_xlsx_inplace(xlsx_path: str) -> None:
-    """Recalculate workbook via isolated headless LibreOffice and save cached values."""
-    p = Path(xlsx_path)
-    with tempfile.TemporaryDirectory(prefix="lo_recalc_") as tmp:
-        prof = Path(tmp) / "prof"
+    """Recalculate workbook via isolated headless LibreOffice, verify, and replace atomically."""
+    p = Path(xlsx_path).resolve()
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="lo_recalc_") as tmp:
+        prof = (Path(tmp) / "prof").resolve()
         out = Path(tmp) / "out"
         out.mkdir()
         subprocess.run(
             ["libreoffice", "--headless", "--norestore", "--nolockcheck",
-             f"-env:UserInstallation=file://{prof}", "--convert-to", "xlsx",
+             f"-env:UserInstallation={prof.as_uri()}", "--convert-to", "xlsx",
              "--outdir", str(out), str(p)],
             check=True, capture_output=True, text=True, timeout=90,
         )
-        p.write_bytes((out / p.name).read_bytes())
+        rec = out / p.name
+        if not rec.exists() or rec.stat().st_size == 0:
+            raise RuntimeError(f"LibreOffice produced no output for {p.name}")
+        wb = openpyxl.load_workbook(rec, data_only=True)
+        wb.close()
+        tmp_dst = p.with_suffix(".tmp.xlsx")
+        tmp_dst.write_bytes(rec.read_bytes())
+        os.replace(tmp_dst, p)
 ```
 
 ---
@@ -117,20 +123,19 @@ def extract_pdf_summary(pdf_path: str) -> dict:
 
 ## 4. IFC4 (`ifcopenshell`) Dual-BVH Clash, Stacked-Headroom & Z-Envelope Audit
 
-Prefer calling the built-in **`inspect_ifc_3d(ifc_path, generator_script=...)`** tool directly. When writing custom scripts, ALWAYS run **both** penetration (`clash_intersection_many`) AND zero-gap coplanar touching (`clash_collision_many(..., allow_touching=False)`) via `ifcopenshell.geom.tree`, plus stacked-run XY-overlap vertical access headroom (`>= 300 mm` overhead AND under-floor) and full Z-envelopes across ALL `IfcProduct` shapes (note: `ifcopenshell.geom` always emits vertices in **metres**):
+Prefer calling the built-in **`inspect_ifc_3d(ifc_path)`** tool directly (which handles STEP-ID extraction `c.a.id()`, `convert-back-units=False`, `geometry_status` completeness, `allow_touching=True` with intentional IFC port/opening separation, FFL-relative clear height, spatial-indexed stacked headroom, and sprinkler obstructions). Minimal standalone pattern:
 
 ```python
 import numpy as np
 import ifcopenshell, ifcopenshell.geom, ifcopenshell.util.unit
 
-MEP_DIST = ("IfcCableCarrierSegment", "IfcCableSegment", "IfcPipeSegment", "IfcDuctSegment",
-            "IfcCableCarrierFitting", "IfcPipeFitting", "IfcDuctFitting")
-
-def audit_ifc_3d(ifc_path: str, tol_mm: float = 2.0, clear_h_mm: float = 2600.0, stack_h_mm: float = 300.0) -> dict:
+def audit_ifc_3d(ifc_path: str, tol_mm: float = 2.0, ffl_mm: float = 0.0, clear_h_mm: float = 2600.0) -> dict:
     model = ifcopenshell.open(ifc_path)
-    scale = ifcopenshell.util.unit.calculate_unit_scale(model)  # 0.001=mm, 1.0=m
+    scale = ifcopenshell.util.unit.calculate_unit_scale(model)
     settings = ifcopenshell.geom.settings()
     settings.set(settings.USE_WORLD_COORDS, True)
+    try: settings.set("convert-back-units", False)
+    except Exception: pass
     it, tree = ifcopenshell.geom.iterator(settings, model, 2), ifcopenshell.geom.tree()
     meta, prods = {}, []
     if it.initialize():
@@ -145,29 +150,19 @@ def audit_ifc_3d(ifc_path: str, tol_mm: float = 2.0, clear_h_mm: float = 2600.0,
                     prods.append(e)
             if not it.next():
                 break
-    pk = lambda c: tuple(sorted((model.by_guid(c.a.get_guid()).id(), model.by_guid(c.b.get_guid()).id())))
-    pen = {pk(c) for c in tree.clash_intersection_many(prods, prods, tolerance=tol_mm / 1000.0, check_all=True)}
-    pen = {(i, j) for i, j in pen if i != j}
-    col = {pk(c) for c in tree.clash_collision_many(prods, prods, allow_touching=False)}
-    touch = sorted((col - pen) - {(i, i) for i in meta})
-    runs = [(k, v) for k, v in meta.items() if v[0] in MEP_DIST]
-    stacks = []
-    for i in range(len(runs)):
-        _, (_, n1, lo1, hi1) = runs[i]
-        for j in range(i + 1, len(runs)):
-            _, (_, n2, lo2, hi2) = runs[j]
-            if min(hi1[0], hi2[0]) - max(lo1[0], lo2[0]) > 1.0 and min(hi1[1], hi2[1]) - max(lo1[1], lo2[1]) > 1.0:
-                dz = max(lo2[2] - hi1[2], lo1[2] - hi2[2])
-                if 1.0 < dz < stack_h_mm:
-                    stacks.append((n1, n2, round(float(dz), 1)))
-    low = [(c, n, round(float(lo[2]), 1)) for c, n, lo, _ in meta.values() if 1.0 < lo[2] < clear_h_mm]
+    sid = lambda n: n.id() if callable(getattr(n, "id", None)) else model.by_guid(n.get_guid()).id()
+    pk = lambda c: tuple(sorted((sid(c.a), sid(c.b))))
+    pen = {pk(c) for c in tree.clash_intersection_many(prods, prods, tolerance=tol_mm / 1000.0, check_all=True) if sid(c.a) != sid(c.b)}
+    col = {pk(c) for c in tree.clash_collision_many(prods, prods, allow_touching=True) if sid(c.a) != sid(c.b)}
+    touch = sorted(col - pen)  # filter intentional IfcRelConnectsPorts / IfcRelFillsElement pairs!
+    low = [(c, n, round(float(lo[2] - ffl_mm), 1)) for c, n, lo, _ in meta.values() if 0.0 <= (lo[2] - ffl_mm) < clear_h_mm]
     return {"unit_scale": scale, "geom_elements": len(meta), "penetrations": len(pen),
-            "touching_bvh0": len(touch), "stacked_headroom_viols": stacks[:20], "low_elements": low[:20]}
+            "touching_contacts": len(touch), "low_elements": low[:20]}
 ```
 
 ---
 
-## 5. DXF (`ezdxf`) Geometry & Layer Audit
+## 5. DXF (`ezdxf`) Geometry, Layout & Block Audit
 
 ```python
 import ezdxf
@@ -178,27 +173,31 @@ def audit_dxf(dxf_path: str) -> dict:
     msp = doc.modelspace()
     by_type = Counter(e.dxftype() for e in msp)
     by_layer = Counter(e.dxf.layer for e in msp)
+    inserts = [(e.dxf.name, round(e.dxf.xscale, 4), round(e.dxf.yscale, 4)) for e in msp if e.dxftype() == "INSERT"]
     return {"dxf_version": doc.dxfversion, "insunits": doc.header.get("$INSUNITS"),
-            "entity_counts": dict(by_type), "layer_counts": dict(by_layer)}
+            "layouts": [l.name for l in doc.layouts], "entity_counts": dict(by_type),
+            "layer_counts": dict(by_layer), "block_inserts_sample": inserts[:20]}
 ```
 
 ---
 
-## 6. Hard-Safety-Gated Optimization Pattern (`scipy` & Discrete Catalog Sweep)
+## 6. Finite, Hard-Safety-Gated Optimization Pattern (`scipy` & Discrete Catalog Sweep)
 
-Never accept an optimized parameter or catalog choice unless EVERY hard safety gate passes with `assert`:
+Never rely on `assert` alone (Python `-O` strips `assert`), and ALWAYS check `math.isfinite()` on inputs, solver states, and objectives (because `NaN < 3.0` and `NaN > 1.0` both evaluate `False`!):
 
 ```python
-from scipy.optimize import minimize
+import math
+from scipy.optimize import minimize, differential_evolution
 
 def hard_safety_violations(x) -> list[str]:
-    """Return list of violated constraints (empty list == 100% safe, G = 1)."""
+    """Return list of violated constraints (empty list == 100% finite & safe, G = 1)."""
     errs = []
-    # Example gates: FOS >= FOS_min, DCR <= 1.0, VD <= 3.0%, clash_count == 0
-    if compute_fos(x) < 3.0:
-        errs.append(f"FOS={compute_fos(x):.3f} < 3.0")
-    if compute_max_dcr(x) > 1.0:
-        errs.append(f"DCR={compute_max_dcr(x):.4f} > 1.0")
+    fos = compute_fos(x)
+    dcr = compute_max_dcr(x)
+    if not math.isfinite(fos) or fos < 3.0:
+        errs.append(f"FOS={fos!r} < 3.0 or non-finite")
+    if not math.isfinite(dcr) or dcr > 1.0:
+        errs.append(f"DCR={dcr!r} > 1.0 or non-finite")
     return errs
 
 def optimize_catalog_safely(candidates, objective_fn):
@@ -206,13 +205,16 @@ def optimize_catalog_safely(candidates, objective_fn):
     for cand in candidates:
         errs = hard_safety_violations(cand)
         if not errs:
-            feasible.append((objective_fn(cand), cand))
-    assert feasible, "No feasible candidate satisfied all hard safety constraints!"
+            obj = objective_fn(cand)
+            if math.isfinite(obj):
+                feasible.append((obj, cand))
+    if not feasible:
+        raise ValueError("No feasible finite candidate satisfied all hard safety constraints!")
     best_obj, best_cand = min(feasible, key=lambda t: t[0])
-    # Final non-negotiable safety gate before exporting deliverables
     final_errs = hard_safety_violations(best_cand)
-    assert not final_errs, f"SAFETY GATE FAILED: {final_errs}"
+    if final_errs:
+        raise ValueError(f"SAFETY GATE FAILED: {final_errs}")
     return best_cand, best_obj
 ```
-- **Discrete optimization tip:** For catalog sizes (wire gauges, wide-flange shapes, footing increments, deck fasteners), exhaustive enumeration or branch-and-bound over feasible discrete choices guarantees the global optimum without rounding bugs.
-- **Continuous optimization tip:** Run `scipy.optimize.minimize` (SLSQP/COBYLA/differential_evolution) from multiple feasible starting points, round to practical constructible increments, and RE-RUN `assert not hard_safety_violations(rounded_solution)` after rounding!
+- **Discrete optimization tip:** Exhaustive evaluation over a finite feasible catalog guarantees the optimum within that set; for branch-and-bound, verify valid lower bounds and optimality gap explicitly.
+- **Continuous optimization tip:** Use `scipy.optimize.minimize` (SLSQP/COBYLA) from multiple feasible starting points or `scipy.optimize.differential_evolution(...)` (standalone function, NOT a `minimize` method!), verify `res.success` and `math.isfinite`, round to constructible increments, and RE-RUN `hard_safety_violations(rounded_solution)` (raising `ValueError` on any violation) on the final serialized values!

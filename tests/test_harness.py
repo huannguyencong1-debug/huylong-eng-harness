@@ -753,11 +753,19 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       self.assertGreater(budget, 0.0)
       self.assertGreaterEqual(rem - budget, 2 * 180)
 
-    # Final round (2 of 2): only needs 1 * MIN_PHASE_SEC wrap-up reserve.
+    # Insufficient time for BOTH min fix and next audit returns 0.0 (M10).
+    self.assertEqual(
+        serve._compute_fix_budget(
+            rem_after=400.0, round_idx=1, max_rounds=2, min_phase_sec=180
+        ),
+        0.0,
+    )
+
+    # Final round (2 of 2): reserves min_phase_sec + 30s for mandatory recheck (H11).
     final_budget = serve._compute_fix_budget(
         rem_after=1000.0, round_idx=2, max_rounds=2, min_phase_sec=180
     )
-    self.assertEqual(final_budget, 820.0)
+    self.assertEqual(final_budget, 790.0)
 
     # Unlimited session stays None.
     self.assertIsNone(
@@ -1337,12 +1345,18 @@ class TestPhaseAgentAndServe(unittest.TestCase):
   def test_short_task_uses_single_phase_engine_agent(self) -> None:
     for budget in (420.0, 600.0):
       session = _FakeSession(time_left_sec=budget)
-      with mock.patch.object(
-          engine.Agent, "run", new=mock.AsyncMock(return_value="done")
-      ) as mock_run:
+      roles = []
+
+      async def _fake_run_phase(self_agent: serve.PhaseAgent, *args, **kwargs):
+        roles.append((self_agent.role_name, len(self_agent.tools)))
+        return "done"
+
+      with mock.patch.object(serve.PhaseAgent, "run_phase", new=_fake_run_phase):
         res = asyncio.run(serve.solve(session))
         self.assertEqual(res, "done")
-        mock_run.assert_awaited_once()
+      self.assertEqual(len(roles), 1)
+      self.assertEqual(roles[0][0], "ENGINEER-FAST")
+      self.assertGreaterEqual(roles[0][1], 10)
 
   def test_prompts_mention_knowledge_tools(self) -> None:
     for role_prompt in (
@@ -1358,30 +1372,29 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       self.assertIn("inspect_xlsx_live", role_prompt)
       self.assertIn("inspect_ifc_3d", role_prompt)
 
-    # Verify V3.0 Dual-Mode (A + B) universal principles are cleanly encoded.
+    # Verify V3.1 Dual-Mode (A + B) domain-general principles & verdict contract.
     self.assertIn("Mode A", prompts.RECON_SYSTEM)
     self.assertIn("Mode B", prompts.RECON_SYSTEM)
-    self.assertIn("max / min > 1.10", prompts.RECON_SYSTEM)
-    self.assertIn("Zero-Unvisited-File", prompts.RECON_SYSTEM)
+    self.assertIn("piecewise", prompts.RECON_SYSTEM)
+    self.assertIn("extract_status", prompts.RECON_SYSTEM)
 
     self.assertIn("L / (N - 1)", prompts.ENGINEER_SYSTEM)
-    self.assertIn("3–5%", prompts.ENGINEER_SYSTEM)
-    self.assertIn("max / min > 1.10", prompts.ENGINEER_SYSTEM)
-    self.assertIn("Zero-Forfeit Register Gate", prompts.ENGINEER_SYSTEM)
+    self.assertIn("math.isfinite()", prompts.ENGINEER_SYSTEM)
     self.assertIn("propagates == True", prompts.ENGINEER_SYSTEM)
-    self.assertIn("allow_touching=False", prompts.ENGINEER_SYSTEM)
-    self.assertIn("Premise-First Falsification", prompts.ENGINEER_SYSTEM)
+    self.assertIn("geometry_status", prompts.ENGINEER_SYSTEM)
+    self.assertIn("Premise-First Verification", prompts.ENGINEER_SYSTEM)
     self.assertIn("(-sin(az), -cos(az), 0)", prompts.ENGINEER_SYSTEM)
 
-    self.assertIn("Zero-Fitting Mandate", prompts.AUDITOR_SYSTEM)
-    self.assertIn("Anti-Rubber-Stamp Rule", prompts.AUDITOR_SYSTEM)
+    self.assertIn("Independent Clean-Room Verification", prompts.AUDITOR_SYSTEM)
+    self.assertIn("VERDICT: PASS", prompts.AUDITOR_SYSTEM)
+    self.assertIn("VERDICT: FIX", prompts.AUDITOR_SYSTEM)
     self.assertIn("Lens A", prompts.AUDITOR_SYSTEM)
     self.assertIn("Lens B", prompts.AUDITOR_SYSTEM)
     self.assertIn("[CRITICAL-FORENSIC]", prompts.AUDITOR_SYSTEM)
     self.assertIn("N - 1", prompts.AUDITOR_SYSTEM)
 
     self.assertIn("Pinned critical warnings", prompts.SUMMARY_PROMPT)
-    self.assertIn("max / min > 1.10", prompts.SUMMARY_PROMPT)
+    self.assertIn("piecewise", prompts.SUMMARY_PROMPT)
 
 
 class TestSubmissionComplianceAndHygiene(unittest.TestCase):
@@ -1902,7 +1915,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
             "row_num": 4,
             "document": "specs/criteria.pdf",
             "clause": "#1422",
-            "requirement": "Summary tables",
+            "requirement": "TBD verify slope",
             "value": "12 panels",
             "applies_to": "roof",
         },
@@ -2028,12 +2041,17 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
           "root_dir": str(tp),
           "register_path": str(tp / "register.csv"),
       })
-      res = _subprocess.run(
-          [sys.executable, "-c", audit_tools._CORPUS_SCAN_SCRIPT, cfg],
-          capture_output=True,
-          text=True,
-          check=True,
-      )
+      runner_py = tp.parent / f"_hl_test_corpus_{os.getpid()}.py"
+      runner_py.write_text(audit_tools._CORPUS_SCAN_SCRIPT, encoding="utf-8")
+      try:
+        res = _subprocess.run(
+            [sys.executable, str(runner_py), cfg],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+      finally:
+        runner_py.unlink(missing_ok=True)
       data = json.loads(res.stdout)
       ra = data["register_audit"]
       self.assertEqual(ra["zero_citation_active_files"], ["asbuilt_notes.txt"])
@@ -2074,6 +2092,118 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
     # Fresh retry must carry BOTH the full task instruction and Phase 1 brief!
     self.assertIn("UNIQUE_TASK_INSTRUCTION_MARKER", aud2_prompts[1])
     self.assertIn("UNIQUE_RECON_BRIEF_MARKER", aud2_prompts[1])
+
+  def test_v31_stale_pass_cleared_and_inconclusive_no_blind_fix(self) -> None:
+    v_inc = serve._parse_audit_verdict("VERDICT: PASS", completed=False, round_num=2)
+    self.assertEqual(v_inc.status, "INCONCLUSIVE")
+    v_ok = serve._parse_audit_verdict(
+        "Audit Evidence Summary:\n- inspect_xlsx_live: PASS\n\nVERDICT: PASS",
+        completed=True,
+        round_num=2,
+    )
+    self.assertEqual(v_ok.status, "PASS")
+    v_prose = serve._parse_audit_verdict(
+        "Audit Summary: no [CRITICAL-SAFETY] found, only 1 minor note.\n1. [OPTIMIZATION] Trim cost.",
+        completed=True,
+        round_num=3,
+    )
+    self.assertEqual(v_prose.status, "FIX")
+    self.assertEqual(v_prose.critical_tags, [])
+    v_crit = serve._parse_audit_verdict(
+        "VERDICT: FIX\n1. [CRITICAL-FORENSIC] Missing spatial overlay.",
+        completed=True,
+        round_num=3,
+    )
+    self.assertEqual(v_crit.status, "FIX")
+    self.assertEqual(len(v_crit.critical_tags), 1)
+
+  def test_v31_read_only_allows_open_document_and_blocks_generator_script(self) -> None:
+    self.assertTrue(serve._is_tool_permitted("docs__open_document", read_only=True))
+    self.assertFalse(serve._is_tool_permitted("docs__neutral_tool", read_only=True))
+    self.assertFalse(serve._is_tool_permitted("docs__write_doc", read_only=True))
+    session = _FakeSession(time_left_sec=3600.0)
+    auditor = serve.PhaseAgent(
+        session,
+        role_name="AUDITOR-1",
+        read_only=True,
+        shared_mcp={},
+        shared_tools=list(engine.TOOLS),
+        mcp_note="",
+        deadline_epoch=None,
+    )
+    res = asyncio.run(
+        auditor.run_tool(
+            "inspect_ifc_3d",
+            {"ifc_path": "output/model.ifc", "generator_script": "output/gen.py"},
+        )
+    )
+    self.assertIn("blocked in read-only Auditor mode", res)
+
+  def test_v31_parse_arguments_rejects_1e309_and_413_evicts_single_unread(self) -> None:
+    call = {"arguments": '{"x": 1e309}'}
+    parsed = engine.parse_arguments(call)
+    self.assertIsInstance(parsed, str)
+    self.assertIn("not a finite JSON number", parsed)
+    self.assertEqual(call["arguments"], "{}")
+
+    session = _FakeSession(time_left_sec=3600.0)
+    agent = engine.Agent(session)
+    agent.messages = [
+        {"role": "system", "content": "SYS"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "imgs"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA", "detail": "high"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB", "detail": "high"}},
+            ],
+        },
+    ]
+    self.assertTrue(asyncio.run(agent.remedy("invalid field image_url.detail unsupported", status_code=400)))
+    self.assertTrue(agent.vision_supported)
+    self.assertFalse(agent.caps.image_detail_supported)
+    self.assertEqual(len(agent._active_image_positions(include_unread=True)), 2)
+
+    self.assertTrue(asyncio.run(agent.remedy("payload too large", status_code=413)))
+    self.assertEqual(len(agent._active_image_positions(include_unread=True)), 1)
+    self.assertTrue(agent.vision_supported)
+
+  def test_v31_register_signed_decimal_and_csi_std_ref_strictness(self) -> None:
+    active = {"specs/thermal_spec.txt": "section 2.1: minimum temperature is 25 c and max load 25 kn."}
+    sup = {"archive/thermal_spec_rev0.txt": "section 2.1: legacy limit 10."}
+    rows = [
+        {"row_num": 1, "document": "thermal_spec_rev0.txt", "clause": "Section 2.1", "requirement": "Old", "value": "10", "applies_to": "all"},
+        {"row_num": 2, "document": "thermal_spec.txt", "clause": "Section 2.1", "requirement": "Temp", "value": "-25", "applies_to": "all"},
+        {"row_num": 3, "document": "thermal_spec.txt", "clause": "Section 2.1", "requirement": "Load", "value": "2500", "applies_to": "all"},
+    ]
+    res = audit_tools.audit_register_rows(rows, active, sup)
+    by_row = {f["row"]: f["code"] for f in res["precision_findings"]}
+    self.assertEqual(by_row.get(1), "SUPERSEDED_OR_NON_GOVERNING_DOC")
+    self.assertEqual(by_row.get(2), "CROSS_CLAUSE_VALUE_MISMATCH")
+    self.assertEqual(by_row.get(3), "CROSS_CLAUSE_VALUE_MISMATCH")
+
+    csi = audit_tools.audit_csi_spec_paragraphs(
+        [
+            "1.1 REFERENCES",
+            "ASTM INTERNATIONAL publishes ASTM A36 steel.",
+            "2.1 MATERIALS",
+            "Use ASTM A36 per UFC 3-501-01 and CUSTOM_BAN.",
+        ],
+        prohibited_patterns=[r"\bCUSTOM_BAN\b"],
+    )
+    self.assertEqual(csi["listed_not_cited"], [])
+    self.assertEqual(csi["cited_not_listed"], ["UFC 3-501-01"])
+    self.assertEqual(len(csi["prohibited_hits"]), 2)
+
+  def test_v31_retry_after_floor_and_bounded_jitter(self) -> None:
+    fake_exc = Exception("429")
+    for att in range(10):
+      w = engine._retry_wait_sec(att, fake_exc)
+      self.assertLessEqual(w, engine.RETRY_MAX_WAIT_SEC)
+    with mock.patch.object(engine, "MODEL_API", "google-cloud/gemini-4-neon"):
+      ag = engine.Agent(_FakeSession(time_left_sec=3600.0))
+      self.assertFalse(ag.use_responses("use /v1/responses instead"))
+      self.assertFalse(ag.responses)
 
 
 if __name__ == "__main__":

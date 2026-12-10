@@ -37,6 +37,7 @@ from dataclasses import dataclass
 import email.utils
 import io
 import json
+import math
 import os
 import posixpath
 import random
@@ -49,22 +50,36 @@ from typing import Any
 import openai
 import taskbridge
 
-try:
-  import httpx  # type: ignore
-  _TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
-      httpx.HTTPError,
-      ConnectionError,
-  )
-except ImportError:
-  _TRANSPORT_ERRORS = (ConnectionError,)
+_transport_err_list: list[type[BaseException]] = [ConnectionError]
+for _mod_name in ("httpx2", "httpx"):
+  try:
+    _mod = __import__(_mod_name)
+    for _cls_name in ("HTTPError", "TransportError", "TimeoutException"):
+      _cls = getattr(_mod, _cls_name, None)
+      if isinstance(_cls, type) and issubclass(_cls, BaseException):
+        if _cls not in _transport_err_list:
+          _transport_err_list.append(_cls)
+  except ImportError:
+    pass
+_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = tuple(_transport_err_list)
 
 try:
   from PIL import Image as _PILImage  # type: ignore
   from PIL import ImageOps as _PILImageOps  # type: ignore
+  _PILImage.MAX_IMAGE_PIXELS = 40_000_000
 except ImportError:
   _PILImage = None
   _PILImageOps = None
 
+try:
+  import pymupdf as _fitz  # type: ignore
+except ImportError:
+  try:
+    import fitz as _fitz  # type: ignore
+  except ImportError:
+    _fitz = None
+
+MODEL_API = os.environ.get("MODEL_API", "")
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
@@ -74,9 +89,11 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
 # OpenAI's GPT-6 models only support function tools combined with
-# reasoning_effort on the Responses API. Other models also switch to
-# /v1/responses if /v1/chat/completions returns a 400 directing them there.
+# reasoning_effort on the Responses API. Google-sponsored models in PLE
+# (`google-cloud/<id>`) use Chat Completions and must never flip to
+# /v1/responses on unrelated error text.
 RESPONSES_MODELS = ("gpt-6",)
+CHAT_ONLY_PROVIDERS = ("google-cloud/",)
 RESPONSES_ONLY = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
 )
@@ -99,14 +116,22 @@ MAX_REMEDY_ATTEMPTS = 8
 IMAGE_TOKEN_ESTIMATE = 1600
 MAX_VIEW_IMAGE_BYTES = 1_200_000
 PNG_PREFERRED_MAX_BYTES = 750_000
+MAX_IMAGE_PIXELS_CAP = 40_000_000
 MAX_ACTIVE_IMAGES = 10
 MAX_ACTIVE_IMAGE_B64_CHARS = 12_000_000
+MAX_COMPACT_SUMMARY_CHARS = 4_000_000
+COMPACT_SUMMARY_MAX_OUTPUT = 4096
 KEEP_RECENT_IMAGES = 4
 COMPACT_KEEP_RECENT_IMAGES = 2
+IMAGE_DETAIL_UNSUPPORTED = re.compile(
+    r"(?:image_url\.detail|['\"]detail['\"].{0,40}(?:unsupported|invalid|unknown|not allowed|extra))",
+    re.I,
+)
 IMAGE_UNSUPPORTED = re.compile(
-    r"image[_\s-]?url|input[_\s-]?image|multimodal|does not support images?"
+    r"multimodal.{0,30}not supported|does not support images?"
     r"|images? (?:are |is )?not supported|vision is not supported"
-    r"|content must be a string|invalid content type.*image",
+    r"|content must be a string|invalid content type.*image"
+    r"|(?:image[_\s-]?url|input[_\s-]?image).{0,40}(?:not supported|unsupported|not allowed|invalid type)",
     re.I,
 )
 PAYLOAD_TOO_LARGE = re.compile(
@@ -358,17 +383,26 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
   )
 
 
+def _assert_finite_json(obj: Any, _depth: int = 0) -> None:
+  """Raises ValueError if any nested float is NaN/Inf or nesting is excessive."""
+  if _depth > 64:
+    raise ValueError("JSON arguments exceed maximum nesting depth")
+  if isinstance(obj, float):
+    if not math.isfinite(obj):
+      raise ValueError(f"{obj} is not a finite JSON number")
+  elif isinstance(obj, dict):
+    for v in obj.values():
+      _assert_finite_json(v, _depth + 1)
+  elif isinstance(obj, list):
+    for v in obj:
+      _assert_finite_json(v, _depth + 1)
+
+
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
   """Parses a tool call's arguments into a dict or returns an error string.
 
-  Rewrites `call["arguments"]` as canonical JSON (`"{}"` when invalid) because
-  endpoints reject conversations containing malformed tool-call arguments.
-
-  Args:
-    call: Tool-call dictionary with an `arguments` JSON string field.
-
-  Returns:
-    The parsed arguments dictionary, or an error string for the model.
+  Rewrites `call["arguments"]` as canonical strict JSON (`"{}"` when invalid)
+  and returns the sanitized canonical object so history and dispatch match.
   """
 
   def reject(constant):
@@ -378,13 +412,16 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     args = json.loads(call["arguments"] or "{}", parse_constant=reject)
     if not isinstance(args, dict):
       raise ValueError("the arguments must be a JSON object")
-    call["arguments"] = (
-        json.dumps(args, ensure_ascii=False)
+    _assert_finite_json(args)
+    canon = (
+        json.dumps(args, ensure_ascii=False, allow_nan=False)
         .encode("utf-8", "replace")
         .decode("utf-8")
     )
-    return args
-  except ValueError as exc:
+    sanitized = json.loads(canon, parse_constant=reject)
+    call["arguments"] = canon
+    return sanitized
+  except (ValueError, OverflowError, RecursionError) as exc:
     call["arguments"] = "{}"
     return (
         f"error: the arguments are not a valid JSON object ({exc}); send the"
@@ -625,12 +662,14 @@ def _parse_retry_after(exc: BaseException) -> float | None:
 
 
 def _retry_wait_sec(attempt: int, exc: BaseException) -> float:
-  """Computes equal-jittered capped exponential backoff honoring Retry-After."""
+  """Computes bounded equal-jittered exponential backoff honoring Retry-After."""
   base = min(RETRY_MAX_WAIT_SEC, RETRY_BASE_SEC * (2**attempt))
-  wait = base * (0.75 + 0.5 * random.random())
+  wait = min(RETRY_MAX_WAIT_SEC, base * (0.5 + 0.5 * random.random()))
   ra = _parse_retry_after(exc)
-  if ra is not None and ra > 0:
-    wait = max(wait, min(ra, RETRY_MAX_WAIT_SEC)) + random.uniform(0.5, 2.5)
+  if ra is not None and math.isfinite(ra) and ra > 0:
+    # Honor explicit Retry-After as a strict floor (never send early), capped
+    # at RETRY_MAX_WAIT_SEC only when Retry-After itself is within cap.
+    wait = max(wait, ra + random.uniform(0.5, 2.0))
   return round(wait, 2)
 
 
@@ -645,7 +684,8 @@ def is_transient_error(exc: BaseException) -> bool:
           openai.APITimeoutError,
           openai.InternalServerError,
           openai.RateLimitError,
-      ),
+      )
+      + _TRANSPORT_ERRORS,
   ):
     return True
   if isinstance(exc, openai.APIStatusError):
@@ -659,6 +699,7 @@ class EndpointCaps:
 
   effort_dropped: bool = False
   vision_supported: bool = True
+  image_detail_supported: bool = True
   responses: bool | None = None
   token_limit: str = "max_completion_tokens"
   output_ceiling: int | None = None
@@ -904,7 +945,7 @@ class Reply:
         and self._another_call(self.calls[key], name)
     ):
       key = None
-    if key is None and call_id:
+    if key is None and call_id and index is None:
       key = self._by_id.get(call_id)
     if (
         key is None
@@ -1071,6 +1112,7 @@ class Agent:
     self.effort = {} if self.caps.effort_dropped else {"reasoning_effort": EFFORT}
     self.finish_margin = FINISH_MARGIN_SEC
     self._pending_images: list[dict[str, Any]] = []
+    self._read_watermark: int = 0
 
   @property
   def output_ceiling(self) -> int:
@@ -1135,24 +1177,37 @@ class Agent:
         ),
     }]
     for img in imgs:
+      url_obj: dict[str, Any] = {"url": img["url"]}
+      if self.caps.image_detail_supported:
+        url_obj["detail"] = "high"
       parts.append({
           "type": "image_url",
-          "image_url": {"url": img["url"], "detail": "high"},
+          "image_url": url_obj,
       })
     self._append_user_message(parts)
     self._enforce_image_budget()
+
+  def _read_boundary_idx(self) -> int:
+    """Returns highest message index confirmed delivered to the model."""
+    last_real_asst = max(
+        (
+            n
+            for n, m in enumerate(self.messages)
+            if m.get("role") == "assistant"
+            and m.get("content") != "(acknowledged; continuing)"
+        ),
+        default=-1,
+    )
+    return max(self._read_watermark - 1, last_real_asst)
 
   def _active_image_positions(
       self, *, include_unread: bool = True
   ) -> list[tuple[int, int, int]]:
     """Returns `(msg_idx, part_idx, b64_len)` for every active image block."""
-    last_asst = max(
-        (n for n, m in enumerate(self.messages) if m.get("role") == "assistant"),
-        default=-1,
-    )
+    boundary = self._read_boundary_idx()
     out: list[tuple[int, int, int]] = []
     for n, m in enumerate(self.messages):
-      if not include_unread and n > last_asst:
+      if not include_unread and n > boundary:
         continue
       content = m.get("content")
       if not isinstance(content, list):
@@ -1169,6 +1224,21 @@ class Agent:
 
   def _has_active_images(self) -> bool:
     return bool(self._active_image_positions(include_unread=True))
+
+  def _strip_image_detail(self) -> int:
+    """Strips `image_url.detail` fields from active image parts."""
+    stripped = 0
+    for m in self.messages:
+      content = m.get("content")
+      if not isinstance(content, list):
+        continue
+      for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+          img = part.get("image_url")
+          if isinstance(img, dict) and "detail" in img:
+            img.pop("detail", None)
+            stripped += 1
+    return stripped
 
   def evict_images(
       self, *, keep_recent: int = 0, include_unread: bool = False, flatten: bool = False
@@ -1207,8 +1277,27 @@ class Agent:
       self.prompt_tokens = self.estimate_prompt_tokens()
     return count
 
+  def evict_one_unread_image(self) -> bool:
+    """Evicts only the single oldest active image block (preserves newer ones)."""
+    positions = self._active_image_positions(include_unread=True)
+    if not positions:
+      return False
+    target = (positions[0][0], positions[0][1])
+    m = self.messages[target[0]]
+    content = m.get("content")
+    if not isinstance(content, list):
+      return False
+    new_parts = list(content)
+    new_parts[target[1]] = {
+        "type": "text",
+        "text": "[image omitted due to payload size limit; call view_image with smaller crop/max_dim if needed]",
+    }
+    m["content"] = new_parts
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    return True
+
   def _enforce_image_budget(self) -> None:
-    """Batch-evicts oldest read images only when exceeding hard budget caps."""
+    """Enforces active image count and byte ceilings (evicting read images first)."""
     active = self._active_image_positions(include_unread=True)
     total_b64 = sum(sz for _, _, sz in active)
     if (
@@ -1216,6 +1305,16 @@ class Agent:
         or total_b64 > MAX_ACTIVE_IMAGE_B64_CHARS
     ):
       self.evict_images(keep_recent=KEEP_RECENT_IMAGES, include_unread=False)
+      active = self._active_image_positions(include_unread=True)
+      total_b64 = sum(sz for _, _, sz in active)
+      while (
+          len(active) > MAX_ACTIVE_IMAGES
+          or total_b64 > MAX_ACTIVE_IMAGE_B64_CHARS
+      ):
+        if not self.evict_one_unread_image():
+          break
+        active = self._active_image_positions(include_unread=True)
+        total_b64 = sum(sz for _, _, sz in active)
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1244,7 +1343,7 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    nudges, head, continuations = 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -1258,6 +1357,20 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      # Reject truncated or content-filtered tool-call batches rather than
+      # dispatching partially-emitted mutating calls (H9).
+      if reply.calls and reply.finish in ("length", "content_filter"):
+        truncated_msg = reply.text
+        if truncated_msg:
+          self.messages.append({"role": "assistant", "content": truncated_msg})
+        self._append_user_message(
+            f"Your previous tool-call turn was stopped early (finish={reply.finish})"
+            " and was NOT executed. Re-emit smaller, complete tool calls (write"
+            " large files in parts)."
+        )
+        if max(self.prompt_tokens, self.estimate_prompt_tokens()) > self.compact_at():
+          await self.compact()
+        continue
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -1268,15 +1381,17 @@ class Agent:
       if text:
         self.session.final_message = text
       if not reply.calls:
-        if visible(reply.text) and reply.finish == "length":
+        if visible(reply.text) and reply.finish == "length" and continuations < 6:
           # cut off at the output limit: ask for the rest, and reset the
           # empty-turn count
-          nudges, head = 0, head + reply.text
+          nudges, head, continuations = 0, head + reply.text, continuations + 1
           self._append_user_message(
               f"Your reply was cut off at the {self.max_output}-token"
               " output limit. Continue where it stopped, and put long"
               " content in files with write_file rather than in a reply."
           )
+          if max(self.prompt_tokens, self.estimate_prompt_tokens()) > self.compact_at():
+            await self.compact()
           continue
         if visible(reply.text) or nudges >= 2:
           return text or self.session.final_message
@@ -1286,18 +1401,20 @@ class Agent:
             "your summary of the deliverables."
         )
         continue
-      nudges, head = 0, ""
+      nudges, head, continuations = 0, "", 0
       for call, args in zip(reply.calls.values(), arguments):
-        result = (
-            await self.run_tool(call["name"], args)
-            if isinstance(args, dict)
-            else args
-        )
-        if reply.finish == "length" and isinstance(args, str):
-          result += (
-              f" Your reply hit the {self.max_output}-token output limit; write"
-              " large files in parts."
-          )
+        left_now = self.session.time_left()
+        if left_now is not None and left_now < self.finish_margin:
+          result = "skipped: task time limit reached before executing this tool call."
+        elif isinstance(args, dict):
+          try:
+            result = await self.run_tool(call["name"], args)
+          except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            result = f"error: unexpected tool failure ({type(exc).__name__}: {exc})"
+        else:
+          result = args
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
@@ -1438,6 +1555,26 @@ class Agent:
       found.pop()
     return "\n\n".join(found)
 
+  def _payload_fingerprint(self) -> tuple[Any, ...]:
+    """Snapshot of request dimensions used to ensure remedy() actually changes it."""
+    img_pos = self._active_image_positions(include_unread=True)
+    total_chars = sum(
+        len(m["content"]) if isinstance(m.get("content"), str) else len(_content_as_text(m.get("content")))
+        for m in self.messages
+    )
+    return (
+        len(self.messages),
+        total_chars,
+        len(img_pos),
+        sum(sz for _, _, sz in img_pos),
+        self.output_limit(),
+        self.responses,
+        self.token_limit,
+        bool(self.effort),
+        self.vision_supported,
+        self.caps.image_detail_supported,
+    )
+
   async def complete(
       self,
       tool_choice: str = "auto",
@@ -1449,39 +1586,23 @@ class Agent:
     Stops streaming `reserve` seconds before the task deadline. Automatically
     adapts token limit parameters, shrinks output ceilings, or compacts the
     conversation when the endpoint reports a context-length error.
-
-    Args:
-      tool_choice: OpenAI `tool_choice` value (`"auto"` or `"none"`).
-      reserve: Seconds before the task deadline at which to cut off the call.
-      head: Prefix text from a prior length-truncated reply, if continuing.
-
-    Returns:
-      The completed `Reply` object.
-
-    Raises:
-      OutOfTime: If a transient error occurs and there is not enough time left
-        to wait and retry.
-      CutOff: If the response is still streaming when `reserve` is reached.
-      openai.APIError: If a non-retryable API error occurs or retries are
-        exhausted.
-      StreamCut: If every stream, retries included, ends without a finish
-        reason.
     """
     reserve = self.finish_margin if reserve is None else reserve
     attempt = 0
     remedy_attempts = 0
     while True:
+      fp_before = self._payload_fingerprint()
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
-        await self.record(reply)
-        return reply
+        self._read_watermark = len(self.messages)
       except openai.APIStatusError as exc:
         if (
             exc.status_code in (400, 413, 422)
             and remedy_attempts < MAX_REMEDY_ATTEMPTS
             and await self.remedy(str(exc), status_code=exc.status_code)
+            and self._payload_fingerprint() != fp_before
         ):
           remedy_attempts += 1
           continue
@@ -1492,22 +1613,44 @@ class Agent:
         if (
             remedy_attempts < MAX_REMEDY_ATTEMPTS
             and await self.remedy(str(exc), status_code=400)
+            and self._payload_fingerprint() != fp_before
         ):
           remedy_attempts += 1
           continue
         raise
       # a connection error, a timeout, or a stream that errored or ended early
-      except (openai.APIError, StreamCut) as exc:
+      except (openai.APIError, StreamCut) + _TRANSPORT_ERRORS as exc:
         failure = exc
+      else:
+        # Telemetry is isolated outside retry loop so reporting glitches never
+        # replay an already-completed inference turn (H1).
+        try:
+          await self.record(reply)
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+          raise
+        except Exception as rec_exc:  # pylint: disable=broad-exception-caught
+          print(f"usage record warning: {rec_exc}", file=sys.stderr)
+        return reply
       if attempt >= RETRY_MAX_ATTEMPTS:
         raise failure
       wait = _retry_wait_sec(attempt, failure)
+      ra = _parse_retry_after(failure)
       attempt += 1
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         room = left - reserve
+        # Never send earlier than an explicit Retry-After floor (M3).
+        if ra is not None and math.isfinite(ra) and ra > 0 and room < ra + 15:
+          await self.session.log(
+              f"model call failed ({str(failure)[:300]}); Retry-After {ra:.1f}s"
+              f" exceeds remaining phase room {max(0.0, room):.1f}s"
+          )
+          raise OutOfTime(str(failure)[:300]) from failure
         if room >= 30:
-          wait = round(max(5.0, min(wait, room * 0.4)), 2)
+          min_wait = max(5.0, (ra + 0.5) if (ra and math.isfinite(ra) and ra > 0) else 5.0)
+          wait = round(max(min_wait, min(wait, room * 0.4)), 2)
+          if left - wait < reserve + 10:
+            raise OutOfTime(str(failure)[:300]) from failure
         else:
           await self.session.log(
               f"model call failed ({str(failure)[:300]}); no time left to wait"
@@ -1521,29 +1664,15 @@ class Agent:
       await asyncio.sleep(wait)
 
   async def remedy(self, error: str, *, status_code: int = 400) -> bool:
-    """Adjusts request parameters for the next call after a bad request.
-
-    Args:
-      error: The error message returned by a 400/413/422 response or stream.
-      status_code: HTTP status code associated with the failure.
-
-    Returns:
-      True if the request parameters were adjusted and the call can be retried.
-    """
+    """Adjusts request parameters for the next call after a bad request."""
     if status_code == 413 or PAYLOAD_TOO_LARGE.search(error):
       if self.evict_images(include_unread=False) > 0:
         return True
-      if self.evict_images(include_unread=True) > 0:
+      # Evict one oldest unread image at a time rather than wiping all fresh evidence (H3).
+      if self.evict_one_unread_image():
         return True
       return bool(await self.compact(force=True) or self.cut_unread())
     if CONTEXT_FULL.search(error):
-      # The conversation does not fit. Try in this order:
-      # 1. fewer output tokens, when the error shows that alone makes room
-      #    (restored as the prompt shrinks);
-      # 2. compact() what the model has already read;
-      # 3. fewer output tokens anyway, when the error did not give the
-      #    prompt's size;
-      # 4. cut_unread(), the tool results/images the model has not read yet.
       sent, measured = self.max_output, self.learn_context(error)
       if (
           measured
@@ -1551,11 +1680,16 @@ class Agent:
           and self.output_limit() < sent
       ):
         return True
-      return bool(
-          await self.compact(force=True)
-          or (not measured and self.output_limit() < sent)
-          or self.cut_unread()
-      )
+      if await self.compact(force=True):
+        return True
+      if not measured and self.max_output > MIN_OUTPUT:
+        new_ceil = max(MIN_OUTPUT, self.max_output // 2)
+        if new_ceil < self.output_ceiling:
+          self.output_ceiling = new_ceil
+          return True
+      if not measured and self.output_limit() < sent:
+        return True
+      return bool(self.cut_unread())
     return (
         self.drop_vision(error)
         or self.use_responses(error)
@@ -1565,23 +1699,28 @@ class Agent:
     )
 
   def drop_vision(self, error: str) -> bool:
-    """Disables vision and flattens image turns if endpoint rejects images."""
-    if not self._has_active_images() or not IMAGE_UNSUPPORTED.search(error):
+    """Handles image-field or vision-unsupported 400s without over-disabling."""
+    if not self._has_active_images():
+      return False
+    # Granular fix first: if only image_url.detail is rejected, strip detail
+    # and keep vision enabled across all phases (H7).
+    if self.caps.image_detail_supported and IMAGE_DETAIL_UNSUPPORTED.search(error):
+      self.caps.image_detail_supported = False
+      if self._strip_image_detail() > 0:
+        return True
+    if not IMAGE_UNSUPPORTED.search(error):
       return False
     self.vision_supported = False
     self.evict_images(keep_recent=0, include_unread=True, flatten=True)
     return True
 
   def use_responses(self, error: str) -> bool:
-    """Switches to the Responses API if a Chat Completions 400 points there.
-
-    Args:
-      error: Error message string from a 400 `APIStatusError`.
-
-    Returns:
-      `True` if calls now go to the Responses API.
-    """
+    """Switches to the Responses API only for Responses-capable endpoints."""
     if self.responses or not RESPONSES_ONLY.search(error):
+      return False
+    # Google-sponsored PLE endpoints (`google-cloud/<id>`) serve Chat Completions
+    # and must never flip to /v1/responses on incidental error wording (H13).
+    if any(MODEL_API.lower().startswith(p) for p in CHAT_ONLY_PROVIDERS):
       return False
     self.responses = True
     return True
@@ -1715,8 +1854,10 @@ class Agent:
     )
 
   def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count without over-counting base64 images."""
-    return sum(_estimate_message_tokens(m) for m in self.messages)
+    """Estimates prompt token count including tool schema overhead."""
+    msg_toks = sum(_estimate_message_tokens(m) for m in self.messages)
+    tool_toks = len(json.dumps(self.tools, ensure_ascii=False)) // 4 if self.tools else 0
+    return msg_toks + tool_toks
 
   async def stream(
       self,
@@ -1724,46 +1865,22 @@ class Agent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      *,
+      max_output_override: int | None = None,
   ) -> Reply:
-    """Streams a single chat completion call up to `reserve` seconds before end.
-
-    If `head` is provided and the stream is cut off or cancelled, updates
-    `self.session.final_message` with `visible(head + reply.text)`.
-
-    Args:
-      messages: Conversation message list to send.
-      tool_choice: OpenAI `tool_choice` setting (`"auto"` or `"none"`).
-      reserve: Seconds to hold back before the session deadline.
-      head: Prefix text from an earlier truncated response, or `None`.
-
-    Returns:
-      The accumulated `Reply` instance.
-
-    Raises:
-      CutOff: If the stream times out at `left - reserve`.
-      asyncio.CancelledError: If the task is cancelled during streaming.
-    """
+    """Streams a single chat completion call up to `reserve` seconds before end."""
     left = self.session.time_left()
     if left is not None and left - reserve <= 0:
       raise CutOff()
-    self.max_output = self.output_limit()
+    self.max_output = (
+        min(self.output_limit(), max_output_override)
+        if max_output_override is not None
+        else self.output_limit()
+    )
     reply = Reply()
 
-    async def read():
-      if self.responses:
-        await self.respond(reply, messages, tool_choice)
-        return
-      stream = await client.chat.completions.create(
-          model=MODEL,
-          messages=marked(messages),
-          tools=self.tools,
-          tool_choice=tool_choice,
-          stream=True,
-          stream_options={"include_usage": True},
-          **self.effort,
-          **{self.token_limit: self.max_output},
-      )
-      async for chunk in stream:
+    async def _consume_chat(stream_obj: Any) -> None:
+      async for chunk in stream_obj:
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
@@ -1779,6 +1896,26 @@ class Agent:
         for part in delta.tool_calls or []:
           reply.add_call(part)
 
+    async def read():
+      if self.responses:
+        await self.respond(reply, messages, tool_choice)
+        return
+      stream_obj = await client.chat.completions.create(
+          model=MODEL,
+          messages=marked(messages),
+          tools=self.tools,
+          tool_choice=tool_choice,
+          stream=True,
+          stream_options={"include_usage": True},
+          **self.effort,
+          **{self.token_limit: self.max_output},
+      )
+      if hasattr(stream_obj, "__aenter__"):
+        async with stream_obj as s:
+          await _consume_chat(s)
+      else:
+        await _consume_chat(stream_obj)
+
     try:
       await asyncio.wait_for(read(), None if left is None else left - reserve)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
@@ -1790,9 +1927,15 @@ class Agent:
         raise
       raise CutOff() from None
     except _TRANSPORT_ERRORS as exc:
-      raise StreamCut(
-          f"stream transport error: {type(exc).__name__}: {exc}"
-      ) from exc
+      # If the model already delivered a valid finish_reason (stop/tool_calls)
+      # and transport dropped only while awaiting trailing usage/EOF, accept
+      # the completed turn instead of replaying inference (H1).
+      if reply.finish in ("stop", "tool_calls") and (reply.text or reply.calls):
+        pass
+      else:
+        raise StreamCut(
+            f"stream transport error: {type(exc).__name__}: {exc}"
+        ) from exc
     except openai.APIError as exc:
       # the SDK raises an error sent inside a chat stream as an APIError
       said = {
@@ -1806,38 +1949,30 @@ class Agent:
         raise
       raise StreamBadRequest(said["message"]) from exc
     seen_ids: set[str] = set()
+    cleaned_calls: dict[int, dict[str, Any]] = {}
     for n, call in reply.calls.items():
+      # some open models leak chat-template tokens into tool names
+      cname = call["name"].split("<|")[0].strip()
+      if not cname:
+        continue
       cid = call["id"] or f"call_{n}_{len(self.messages)}"
-      if cid in seen_ids:
-        cid = f"{cid}_{n}"
+      suffix = 0
+      while cid in seen_ids:
+        suffix += 1
+        cid = f"{call['id'] or 'call'}_{n}_{suffix}"
       seen_ids.add(cid)
       call["id"] = cid
-      # some open models leak chat-template tokens into it
-      call["name"] = call["name"].split("<|")[0].strip()
+      call["name"] = cname
+      cleaned_calls[len(cleaned_calls)] = call
+    reply.calls = cleaned_calls
     return reply
 
   async def respond(
       self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
   ) -> None:
-    """Streams a single Responses API call into `reply`.
-
-    Keeps the conversation in Chat Completions format and converts it on each
-    call via `response_input`. Because `store=False`, each response's output
-    items (including encrypted reasoning) are saved and echoed back on
-    subsequent turns. If the stream ends before `response.completed` or
-    `response.incomplete`, `reply.finish` remains `None` so the call is retried.
-
-    Args:
-      reply: The `Reply` to populate as events arrive.
-      messages: Conversation message list to send.
-      tool_choice: `"auto"` or `"none"`.
-
-    Raises:
-      StreamCut: If the stream reports a transient error.
-      StreamBadRequest: If the stream reports a non-retryable bad request.
-    """
+    """Streams a single Responses API call into `reply`."""
     effort = self.effort.get("reasoning_effort")
-    stream = await client.responses.create(
+    stream_obj = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
         tools=[
@@ -1851,40 +1986,49 @@ class Agent:
         max_output_tokens=self.max_output,
         **({"reasoning": {"effort": effort}} if effort else {}),
     )
-    async for event in stream:
-      kind = getattr(event, "type", "")
-      if kind == "response.output_text.delta":
-        reply.text += event.delta or ""
-      elif kind in ("error", "response.failed"):
-        raise stream_error(
-            getattr(getattr(event, "response", None), "error", None) or event
-        )
-      elif kind in ("response.completed", "response.incomplete"):
-        done = event.response
-        items = [i.model_dump(exclude_none=True) for i in done.output or []]
-        reply.extra = {"output_items": items}
-        reply.text = "".join(
-            part.get("text", "")
-            for item in items
-            if item.get("type") == "message"
-            for part in item.get("content") or []
-            if part.get("type") == "output_text"
-        )
-        for item in items:
-          if item.get("type") == "function_call":
-            reply.calls[len(reply.calls)] = {
-                "id": item.get("call_id") or "",
-                "name": item.get("name") or "",
-                "arguments": item.get("arguments") or "",
-                "extra": {},
-                "function_extra": {},
-            }
-        reply.usage = chat_usage(done.usage)
-        reason = getattr(done.incomplete_details, "reason", None)
-        if kind == "response.completed":
-          reply.finish = "tool_calls" if reply.calls else "stop"
-        else:
-          reply.finish = reason if reason == "content_filter" else "length"
+
+    async def _consume_resp(s: Any) -> None:
+      async for event in s:
+        kind = getattr(event, "type", "")
+        if kind == "response.output_text.delta":
+          reply.text += event.delta or ""
+        elif kind in ("error", "response.failed"):
+          raise stream_error(
+              getattr(getattr(event, "response", None), "error", None) or event
+          )
+        elif kind in ("response.completed", "response.incomplete"):
+          done = event.response
+          items = [i.model_dump(exclude_none=True) for i in done.output or []]
+          reply.extra = {"output_items": items}
+          reply.text = "".join(
+              part.get("text", "")
+              for item in items
+              if item.get("type") == "message"
+              for part in item.get("content") or []
+              if part.get("type") == "output_text"
+          )
+          for item in items:
+            if item.get("type") == "function_call":
+              reply.calls[len(reply.calls)] = {
+                  "id": item.get("call_id") or "",
+                  "name": item.get("name") or "",
+                  "arguments": item.get("arguments") or "",
+                  "extra": {},
+                  "function_extra": {},
+              }
+          reply.usage = chat_usage(done.usage)
+          reason = getattr(done.incomplete_details, "reason", None)
+          if kind == "response.completed":
+            reply.finish = "tool_calls" if reply.calls else "stop"
+          else:
+            reply.finish = reason if reason == "content_filter" else "length"
+          break
+
+    if hasattr(stream_obj, "__aenter__"):
+      async with stream_obj as s:
+        await _consume_resp(s)
+    else:
+      await _consume_resp(stream_obj)
 
   async def record(self, reply: Reply) -> None:
     """Updates `prompt_tokens` from `reply` and reports token usage.
@@ -1960,6 +2104,7 @@ class Agent:
         TypeError,
         ValueError,
         RuntimeError,
+        OSError,
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
 
@@ -2084,6 +2229,83 @@ class Agent:
     return None
 
   @staticmethod
+  def _clamp_crop_box(
+      crop: list[float], orig_w: int, orig_h: int
+  ) -> tuple[int, int, int, int]:
+    """Converts normalized [0..1] or pixel crop to clamped pixel box (>= 4x4)."""
+    x0, y0, x1, y1 = crop
+    if all(0.0 <= v <= 1.0 for v in crop):
+      px0 = int(round(x0 * orig_w))
+      py0 = int(round(y0 * orig_h))
+      px1 = int(round(x1 * orig_w))
+      py1 = int(round(y1 * orig_h))
+    else:
+      px0 = max(0, min(orig_w, int(round(x0))))
+      py0 = max(0, min(orig_h, int(round(y0))))
+      px1 = max(0, min(orig_w, int(round(x1))))
+      py1 = max(0, min(orig_h, int(round(y1))))
+    if px1 - px0 < 4 or py1 - py0 < 4:
+      raise ValueError(
+          f"crop box ({px0},{py0},{px1},{py1}) is smaller than 4x4 px"
+      )
+    return px0, py0, px1, py1
+
+  @staticmethod
+  def _render_pdf_bytes_locally(
+      pdf_bytes: bytes,
+      *,
+      page: int,
+      crop: list[float] | None,
+      max_dim: int,
+      dpi: int,
+  ) -> tuple[bytes, dict[str, Any]]:
+    """Renders a PDF page locally in-process via PyMuPDF without task exec."""
+    if _fitz is None:
+      raise RuntimeError("local PyMuPDF unavailable")
+    doc = _fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+      pages = len(doc)
+      if page < 1 or page > pages:
+        raise ValueError(f"page {page} out of range 1..{pages}")
+      pg = doc[page - 1]
+      rect = pg.rect
+      zoom = dpi / 72.0
+      full_w = max(1, int(round(rect.width * zoom)))
+      full_h = max(1, int(round(rect.height * zoom)))
+      clip = None
+      already_cropped = False
+      if crop is not None:
+        px0, py0, px1, py1 = Agent._clamp_crop_box(crop, full_w, full_h)
+        clip = _fitz.Rect(
+            rect.x0 + (px0 / full_w) * rect.width,
+            rect.y0 + (py0 / full_h) * rect.height,
+            rect.x0 + (px1 / full_w) * rect.width,
+            rect.y0 + (py1 / full_h) * rect.height,
+        )
+        already_cropped = True
+      target_r = clip if clip is not None else rect
+      max_side = max(target_r.width, target_r.height) * zoom
+      cap_px = max(max_dim * 2, 3200)
+      if max_side > cap_px and max_side > 0:
+        zoom *= cap_px / max_side
+      est_pixels = (target_r.width * zoom) * (target_r.height * zoom)
+      if est_pixels > MAX_IMAGE_PIXELS_CAP and est_pixels > 0:
+        zoom *= math.sqrt(MAX_IMAGE_PIXELS_CAP / est_pixels)
+      pix = pg.get_pixmap(matrix=_fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
+      png_bytes = pix.tobytes("png")
+      return png_bytes, {
+          "ok": True,
+          "kind": "pdf",
+          "page": page,
+          "pages": pages,
+          "orig_w": pix.width,
+          "orig_h": pix.height,
+          "already_cropped": already_cropped,
+      }
+    finally:
+      doc.close()
+
+  @staticmethod
   def _encode_image_bytes(
       data: bytes,
       *,
@@ -2103,25 +2325,17 @@ class Agent:
       return data, mime, 0, 0, (0, 0)
 
     with _PILImage.open(io.BytesIO(data)) as raw_im:
+      hdr_w, hdr_h = raw_im.size
+      if hdr_w * hdr_h > MAX_IMAGE_PIXELS_CAP:
+        raise ValueError(
+            f"image pixel count {hdr_w}x{hdr_h} exceeds safe limit"
+            f" ({MAX_IMAGE_PIXELS_CAP} px)"
+        )
+      src_fmt = (raw_im.format or "").upper()
       im = _PILImageOps.exif_transpose(raw_im)
       orig_w, orig_h = im.size
-      src_fmt = (raw_im.format or "").upper()
       if crop is not None and not already_cropped:
-        x0, y0, x1, y1 = crop
-        if all(0.0 <= v <= 1.0 for v in crop):
-          px0 = int(round(x0 * orig_w))
-          py0 = int(round(y0 * orig_h))
-          px1 = int(round(x1 * orig_w))
-          py1 = int(round(y1 * orig_h))
-        else:
-          px0 = max(0, min(orig_w, int(round(x0))))
-          py0 = max(0, min(orig_h, int(round(y0))))
-          px1 = max(0, min(orig_w, int(round(x1))))
-          py1 = max(0, min(orig_h, int(round(y1))))
-        if px1 - px0 < 4 or py1 - py0 < 4:
-          raise ValueError(
-              f"crop box ({px0},{py0},{px1},{py1}) is smaller than 4x4 px"
-          )
+        px0, py0, px1, py1 = Agent._clamp_crop_box(crop, orig_w, orig_h)
         im = im.crop((px0, py0, px1, py1))
 
       w, h = im.size
@@ -2154,6 +2368,7 @@ class Agent:
         rgb = rgb.convert("RGB")
 
       cur = rgb
+      out = b""
       for dim_cap in (max_dim, min(max_dim, 1200)):
         if max(cur.size) > dim_cap:
           sc = dim_cap / float(max(cur.size))
@@ -2182,15 +2397,11 @@ class Agent:
       dpi: int,
       is_pdf: bool,
   ) -> tuple[bytes, dict[str, Any]]:
-    """Renders a PDF page or oversized raster to `/tmp/_hl_view_buf.png`."""
+    """Renders an oversized PDF/raster inside task container with isolated /tmp cleanup."""
     payload = r"""
-import json, os, shutil, subprocess, sys
+import json, math, os, re, shutil, subprocess, sys, tempfile
 cfg = json.loads(sys.argv[1])
 src = cfg["path"]
-out_png = "/tmp/_hl_view_buf.png"
-for fn in ("/tmp/_hl_view_buf.png", "/tmp/_hl_view_buf.jpg"):
-    try: os.remove(fn)
-    except OSError: pass
 if not os.path.exists(src):
     print(json.dumps({"ok": False, "error": f"file not found: {src}"}))
     sys.exit(0)
@@ -2202,69 +2413,114 @@ is_pdf = cfg["is_pdf"]
 if not is_pdf:
     with open(src, "rb") as fh:
         is_pdf = fh.read(5) == b"%PDF-"
-if is_pdf:
-    try:
-        import fitz
-        doc = fitz.open(src)
-        pages = len(doc)
-        if page < 1 or page > pages:
-            print(json.dumps({"ok": False, "error": f"page {page} out of range 1..{pages}"}))
-            sys.exit(0)
-        pg = doc[page - 1]
-        rect = pg.rect
-        already_cropped = False
-        clip = None
-        if crop:
-            x0, y0, x1, y1 = crop
-            if all(0.0 <= v <= 1.0 for v in crop):
-                clip = fitz.Rect(rect.x0 + x0 * rect.width, rect.y0 + y0 * rect.height,
-                                 rect.x0 + x1 * rect.width, rect.y0 + y1 * rect.height)
-                already_cropped = True
-        zoom = dpi / 72.0
-        target_r = clip if clip is not None else rect
-        max_side = max(target_r.width, target_r.height) * zoom
-        cap_px = max(max_dim * 2, 3200)
-        if max_side > cap_px and max_side > 0:
-            zoom *= cap_px / max_side
-        pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
-        pix.save(out_png)
-        doc.close()
-        print(json.dumps({"ok": True, "tmp": out_png, "page": page, "pages": pages,
-                          "orig_w": pix.width, "orig_h": pix.height, "already_cropped": already_cropped}))
+tmp_dir = tempfile.mkdtemp(dir="/tmp", prefix="hl_view_")
+out_path = os.path.join(tmp_dir, "render.png")
+def _clamp(c, ow, oh):
+    x0, y0, x1, y1 = c
+    if all(0.0 <= v <= 1.0 for v in c):
+        px0, py0, px1, py1 = int(round(x0*ow)), int(round(y0*oh)), int(round(x1*ow)), int(round(y1*oh))
+    else:
+        px0, py0, px1, py1 = max(0, min(ow, int(round(x0)))), max(0, min(oh, int(round(y0)))), max(0, min(ow, int(round(x1)))), max(0, min(oh, int(round(y1))))
+    if px1 - px0 < 4 or py1 - py0 < 4:
+        raise ValueError(f"crop box ({px0},{py0},{px1},{py1}) smaller than 4x4 px")
+    return px0, py0, px1, py1
+try:
+    if is_pdf:
+        try:
+            import fitz
+            doc = fitz.open(src)
+            try:
+                pages = len(doc)
+                if page < 1 or page > pages:
+                    print(json.dumps({"ok": False, "error": f"page {page} out of range 1..{pages}"}))
+                    sys.exit(0)
+                pg = doc[page - 1]
+                rect = pg.rect
+                zoom = dpi / 72.0
+                fw, fh = max(1, int(round(rect.width * zoom))), max(1, int(round(rect.height * zoom)))
+                already_cropped = False
+                clip = None
+                if crop:
+                    px0, py0, px1, py1 = _clamp(crop, fw, fh)
+                    clip = fitz.Rect(rect.x0 + (px0/fw)*rect.width, rect.y0 + (py0/fh)*rect.height,
+                                     rect.x0 + (px1/fw)*rect.width, rect.y0 + (py1/fh)*rect.height)
+                    already_cropped = True
+                target_r = clip if clip is not None else rect
+                max_side = max(target_r.width, target_r.height) * zoom
+                cap_px = max(max_dim * 2, 3200)
+                if max_side > cap_px and max_side > 0:
+                    zoom *= cap_px / max_side
+                est_px = (target_r.width * zoom) * (target_r.height * zoom)
+                if est_px > 25_000_000 and est_px > 0:
+                    zoom *= math.sqrt(25_000_000 / est_px)
+                pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
+                pix.save(out_path)
+                if os.path.getsize(out_path) > 8_500_000:
+                    out_jpg = os.path.join(tmp_dir, "render.jpg")
+                    pix.pil_save(out_jpg, format="JPEG", quality=80)
+                    out_path = out_jpg
+                print(json.dumps({"ok": True, "kind": "pdf", "tmp": out_path, "tmp_dir": tmp_dir,
+                                  "page": page, "pages": pages, "orig_w": pix.width, "orig_h": pix.height,
+                                  "already_cropped": already_cropped}))
+                sys.exit(0)
+            finally:
+                doc.close()
+        except ImportError:
+            pass
+        if shutil.which("pdftoppm"):
+            eff_dpi = dpi
+            pages = None
+            if shutil.which("pdfinfo"):
+                pi = subprocess.run(["pdfinfo", src], capture_output=True, text=True, timeout=15)
+                mp = re.search(r"Pages:\s+(\d+)", pi.stdout or "")
+                if mp: pages = int(mp.group(1))
+                ms = re.search(r"Page size:\s+([\d.]+)\s+x\s+([\d.]+)\s+pts", pi.stdout or "")
+                if ms:
+                    pw_pt, ph_pt = float(ms.group(1)), float(ms.group(2))
+                    max_pt = max(pw_pt, ph_pt)
+                    if max_pt > 0 and (max_pt * eff_dpi / 72.0) > 4000:
+                        eff_dpi = max(72, int(4000 * 72.0 / max_pt))
+            stem = os.path.join(tmp_dir, "render")
+            r = subprocess.run(["pdftoppm", "-png", "-r", str(eff_dpi), "-f", str(page), "-l", str(page),
+                                "-singlefile", src, stem], capture_output=True, text=True, timeout=45)
+            if r.returncode == 0 and os.path.exists(out_path):
+                print(json.dumps({"ok": True, "kind": "pdf", "tmp": out_path, "tmp_dir": tmp_dir,
+                                  "page": page, "pages": pages, "already_cropped": False}))
+                sys.exit(0)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        print(json.dumps({"ok": False, "error": "neither pymupdf (fitz) nor pdftoppm available to render PDF"}))
         sys.exit(0)
-    except ImportError:
-        pass
-    if shutil.which("pdftoppm"):
-        r = subprocess.run(["pdftoppm", "-png", "-r", str(dpi), "-f", str(page), "-l", str(page),
-                            "-singlefile", src, "/tmp/_hl_view_buf"], capture_output=True, text=True, timeout=60)
-        if r.returncode == 0 and os.path.exists(out_png):
-            print(json.dumps({"ok": True, "tmp": out_png, "page": page, "pages": None, "already_cropped": False}))
-            sys.exit(0)
-    print(json.dumps({"ok": False, "error": "neither pymupdf (fitz) nor pdftoppm available to render PDF"}))
-    sys.exit(0)
-else:
-    try:
-        from PIL import Image, ImageOps
-        with Image.open(src) as raw:
-            im = ImageOps.exif_transpose(raw)
-            ow, oh = im.size
-            already_cropped = False
-            if crop:
-                x0, y0, x1, y1 = crop
-                if all(0.0 <= v <= 1.0 for v in crop):
-                    box = (int(round(x0*ow)), int(round(y0*oh)), int(round(x1*ow)), int(round(y1*oh)))
-                else:
-                    box = (max(0,int(x0)), max(0,int(y0)), min(ow,int(x1)), min(oh,int(y1)))
-                im = im.crop(box)
-                already_cropped = True
-            if max(im.size) > max_dim:
-                sc = max_dim / float(max(im.size))
-                im = im.resize((max(1, int(im.size[0]*sc)), max(1, int(im.size[1]*sc))), Image.Resampling.LANCZOS)
-            im.save(out_png, format="PNG", optimize=True)
-            print(json.dumps({"ok": True, "tmp": out_png, "page": None, "pages": None,
-                              "orig_w": ow, "orig_h": oh, "already_cropped": already_cropped}))
-    except Exception as exc:
-        print(json.dumps({"ok": False, "error": f"oversized raster render failed: {exc}"}))
+    else:
+        try:
+            from PIL import Image, ImageOps
+            Image.MAX_IMAGE_PIXELS = 40_000_000
+            with Image.open(src) as raw:
+                if raw.size[0] * raw.size[1] > 40_000_000:
+                    raise ValueError(f"raster {raw.size} exceeds 40MP pixel cap")
+                im = ImageOps.exif_transpose(raw)
+                ow, oh = im.size
+                already_cropped = False
+                if crop:
+                    box = _clamp(crop, ow, oh)
+                    im = im.crop(box)
+                    already_cropped = True
+                if max(im.size) > max_dim:
+                    sc = max_dim / float(max(im.size))
+                    im = im.resize((max(1, int(im.size[0]*sc)), max(1, int(im.size[1]*sc))), Image.Resampling.LANCZOS)
+                im.save(out_path, format="PNG", optimize=True)
+                if os.path.getsize(out_path) > 8_500_000:
+                    out_jpg = os.path.join(tmp_dir, "render.jpg")
+                    im.convert("RGB").save(out_jpg, format="JPEG", quality=80, optimize=True)
+                    out_path = out_jpg
+                print(json.dumps({"ok": True, "kind": "raster", "tmp": out_path, "tmp_dir": tmp_dir,
+                                  "page": None, "pages": None, "orig_w": ow, "orig_h": oh,
+                                  "already_cropped": already_cropped}))
+        except Exception as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            print(json.dumps({"ok": False, "error": f"oversized raster render failed: {exc}"}))
+except Exception as exc:
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(json.dumps({"ok": False, "error": f"render failed: {exc}"}))
 """
     cfg = {
         "path": resolved,
@@ -2275,13 +2531,15 @@ else:
         "is_pdf": is_pdf,
     }
     sb64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
-    cb64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
+    cb64 = base64.b64encode(json.dumps(cfg, allow_nan=False).encode("utf-8")).decode("ascii")
     cmd = (
-        "python3 -c \"import base64,sys;"
+        "PYTHONDONTWRITEBYTECODE=1 python3 -c \"import base64,sys;"
         f"sys.argv=['hl_view',base64.b64decode('{cb64}').decode()];"
         f"exec(base64.b64decode('{sb64}').decode())\""
     )
     left = self.session.time_left()
+    if left is not None and left - self.finish_margin <= 5:
+      raise ValueError("insufficient phase time remaining for image render")
     to_sec = 60 if left is None else min(60, max(5, int(left - self.finish_margin)))
     res = await self.session.exec(cmd, to_sec)
     raw_out = (res.get("output") or "").strip()
@@ -2296,7 +2554,15 @@ else:
           pass
     if not meta.get("ok"):
       raise ValueError(meta.get("error") or f"render failed: {raw_out[:240]}")
-    data = await self.session.read_file(meta["tmp"])
+    tmp_dir = meta.get("tmp_dir")
+    try:
+      data = await self.session.read_file(meta["tmp"])
+    finally:
+      if isinstance(tmp_dir, str) and tmp_dir.startswith("/tmp/hl_view_"):
+        try:
+          await self.session.exec(f"rm -rf -- {json.dumps(tmp_dir)}", 5)
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
     return data, meta
 
   async def view_image(
@@ -2308,6 +2574,11 @@ else:
       dpi: int = 150,
   ) -> str:
     """Reads an image or renders a PDF page and queues it for multimodal input."""
+    if not self.vision_supported:
+      return (
+          "error: the model endpoint does not support image inputs; inspect"
+          " files via bash/python3 instead."
+      )
     if not isinstance(path, str) or not path.strip():
       return "error: view_image requires a non-empty 'path' string."
     if page is not None:
@@ -2325,14 +2596,23 @@ else:
           not isinstance(crop, list)
           or len(crop) != 4
           or any(
-              isinstance(v, bool) or not isinstance(v, (int, float))
+              isinstance(v, bool)
+              or not isinstance(v, (int, float))
+              or not math.isfinite(float(v))
               for v in crop
           )
       ):
-        return "error: crop must be a 4-number array [x0, y0, x1, y1]."
+        return "error: crop must be a 4-number finite array [x0, y0, x1, y1]."
       crop_vals = [float(v) for v in crop]
       if crop_vals[2] <= crop_vals[0] or crop_vals[3] <= crop_vals[1]:
         return "error: crop must satisfy x1 > x0 and y1 > y0."
+
+    # Enforce per-batch and total image cap before doing expensive I/O (H2).
+    if len(self._pending_images) >= MAX_ACTIVE_IMAGES:
+      return (
+          f"error: image batch limit ({MAX_ACTIVE_IMAGES}) reached in one turn;"
+          " inspect the queued images first, then call view_image for more."
+      )
 
     resolved = self.path(path.strip())
     is_pdf = resolved.lower().endswith(".pdf") or page is not None
@@ -2340,11 +2620,49 @@ else:
     meta: dict[str, Any] = {"already_cropped": False}
     raw_bytes: bytes | None = None
 
-    if not is_pdf:
-      try:
-        candidate = await self.session.read_file(resolved)
+    # Use structured read_result() when available to distinguish oversize
+    # (>10 MB) cleanly from missing/unreadable files (L3).
+    read_res: dict[str, Any] | None = None
+    if hasattr(self.session, "read_result"):
+      read_res = await self.session.read_result(resolved)
+      if not read_res.get("ok"):
+        return f"error: {read_res.get('error') or f'cannot read {path}'}"
+      if read_res.get("truncated"):
+        raw_bytes, meta = await self._render_in_container(
+            resolved,
+            page=page_num,
+            crop=crop_vals,
+            max_dim=max_dim,
+            dpi=dpi,
+            is_pdf=is_pdf,
+        )
+      else:
+        candidate = base64.b64decode(read_res.get("content_b64") or "")
         if candidate.startswith(b"%PDF-"):
           is_pdf = True
+          if _fitz is not None:
+            raw_bytes, meta = await asyncio.to_thread(
+                self._render_pdf_bytes_locally,
+                candidate,
+                page=page_num,
+                crop=crop_vals,
+                max_dim=max_dim,
+                dpi=dpi,
+            )
+          else:
+            raw_bytes, meta = await self._render_in_container(
+                resolved,
+                page=page_num,
+                crop=crop_vals,
+                max_dim=max_dim,
+                dpi=dpi,
+                is_pdf=True,
+            )
+        elif page is not None:
+          return (
+              f"error: page={page} was requested, but {path} is not a PDF"
+              " (missing %PDF- header)."
+          )
         elif self._detect_image_mime(candidate) is None:
           return (
               f"error: {path} is not a supported raster image or PDF"
@@ -2352,41 +2670,71 @@ else:
               " in /tmp first."
           )
         else:
+          is_pdf = False
           raw_bytes = candidate
-      except taskbridge.TaskError as exc:
-        if "too large" in str(exc).lower() or "10" in str(exc):
-          raw_bytes, meta = await self._render_in_container(
-              resolved,
-              page=page_num,
-              crop=crop_vals,
-              max_dim=max_dim,
-              dpi=dpi,
-              is_pdf=False,
-          )
-        else:
-          raise
+    else:
+      # Fallback for mock sessions that implement read_file() only
+      if not is_pdf:
+        try:
+          candidate = await self.session.read_file(resolved)
+          if candidate.startswith(b"%PDF-"):
+            is_pdf = True
+            if _fitz is not None:
+              raw_bytes, meta = await asyncio.to_thread(
+                  self._render_pdf_bytes_locally,
+                  candidate,
+                  page=page_num,
+                  crop=crop_vals,
+                  max_dim=max_dim,
+                  dpi=dpi,
+              )
+          elif self._detect_image_mime(candidate) is None:
+            return (
+                f"error: {path} is not a supported raster image or PDF"
+                f" ({len(candidate)} bytes). Convert office/CAD files to"
+                " PDF/PNG in /tmp first."
+            )
+          else:
+            raw_bytes = candidate
+        except taskbridge.TaskError as exc:
+          msg_l = str(exc).lower()
+          if "over the 10 mb" in msg_l or "too large" in msg_l:
+            raw_bytes, meta = await self._render_in_container(
+                resolved,
+                page=page_num,
+                crop=crop_vals,
+                max_dim=max_dim,
+                dpi=dpi,
+                is_pdf=False,
+            )
+          else:
+            raise
+      if is_pdf and raw_bytes is None:
+        raw_bytes, meta = await self._render_in_container(
+            resolved,
+            page=page_num,
+            crop=crop_vals,
+            max_dim=max_dim,
+            dpi=dpi,
+            is_pdf=True,
+        )
 
-    if is_pdf:
-      raw_bytes, meta = await self._render_in_container(
-          resolved,
-          page=page_num,
-          crop=crop_vals,
-          max_dim=max_dim,
-          dpi=dpi,
-          is_pdf=True,
-      )
+    if raw_bytes is None:
+      return f"error: failed to load image bytes from {path}"
 
-    assert raw_bytes is not None
-    out_bytes, mime, w, h, orig_sz = self._encode_image_bytes(
+    out_bytes, mime, w, h, orig_sz = await asyncio.to_thread(
+        self._encode_image_bytes,
         raw_bytes,
         crop=crop_vals,
         max_dim=max_dim,
         already_cropped=bool(meta.get("already_cropped")),
     )
+    is_pdf_actual = meta.get("kind") == "pdf" or is_pdf
     page_tag = ""
-    if is_pdf:
+    if is_pdf_actual:
       tot_p = meta.get("pages")
-      page_tag = f" page {page_num}/{tot_p}" if tot_p else f" page {page_num}"
+      eff_p = meta.get("page") or page_num
+      page_tag = f" page {eff_p}/{tot_p}" if tot_p else f" page {eff_p}"
     crop_tag = f" crop={crop_vals}" if crop_vals else ""
     dims_tag = f"{w}x{h}" if w and h else "raw"
     label = (
@@ -2394,14 +2742,16 @@ else:
         f" {max(1, len(out_bytes) // 1024)} KB)"
     )
 
-    if not self.vision_supported:
+    b64 = base64.b64encode(out_bytes).decode("ascii")
+    # Enforce active + pending byte cap at enqueue time (H2).
+    pending_b64 = sum(img["b64_len"] for img in self._pending_images)
+    if pending_b64 + len(b64) > MAX_ACTIVE_IMAGE_B64_CHARS:
       return (
-          f"Loaded {label} (source {orig_sz[0]}x{orig_sz[1]}), but note: the"
-          " model endpoint does not support image inputs; inspect via"
-          " bash/python3."
+          f"error: image byte budget ({MAX_ACTIVE_IMAGE_B64_CHARS // 1_000_000}"
+          " MB b64) exceeded for this batch; inspect queued images or retry"
+          " with smaller max_dim/crop."
       )
 
-    b64 = base64.b64encode(out_bytes).decode("ascii")
     self._pending_images.append({
         "label": label,
         "url": f"data:{mime};base64,{b64}",
@@ -2484,27 +2834,48 @@ else:
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts or evicted_imgs)
 
-    # Strip images in the temporary summary prefix and keep role alternation
+    # Strip images in the temporary summary prefix, enforce byte cap, and keep role alternation
     prefix = []
+    prefix_chars = 0
     for m in self.messages[:cut]:
-      if isinstance(m.get("content"), list):
-        prefix.append({**m, "content": _content_as_text(m["content"])})
-      else:
-        prefix.append(m)
+      item = (
+          {**m, "content": _content_as_text(m["content"])}
+          if isinstance(m.get("content"), list)
+          else dict(m)
+      )
+      c = item.get("content")
+      if isinstance(c, str) and len(c) > 20_000 and prefix_chars > MAX_COMPACT_SUMMARY_CHARS // 2:
+        item["content"] = clip(c, 4000)
+      prefix_chars += len(str(item.get("content") or ""))
+      if prefix_chars > MAX_COMPACT_SUMMARY_CHARS and len(prefix) > 4:
+        break
+      prefix.append(item)
     if prefix and prefix[-1].get("role") == "user":
       prefix.append({"role": "assistant", "content": "(acknowledged)"})
+    before_tokens = self.estimate_prompt_tokens()
     try:
       notes = await self.stream(
           prefix + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
+          max_output_override=COMPACT_SUMMARY_MAX_OUTPUT,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    except (
+        openai.APIError,
+        StreamBadRequest,
+        StreamCut,
+        asyncio.TimeoutError,
+    ) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return bool(cuts or evicted_imgs)
-    await self.report(notes)
+    try:
+      await self.report(notes)
+    except (taskbridge.Cancelled, asyncio.CancelledError):
+      raise
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
@@ -2532,9 +2903,19 @@ else:
             + text
         ),
     })
-    self.messages = self.messages[:2] + bridge + self.messages[cut:]
+    candidate_messages = self.messages[:2] + bridge + self.messages[cut:]
+    cand_tokens = sum(_estimate_message_tokens(m) for m in candidate_messages) + (
+        len(json.dumps(self.tools, ensure_ascii=False)) // 4 if self.tools else 0
+    )
+    if cand_tokens >= before_tokens:
+      await self.session.log(
+          "context: summary did not shrink prompt; keeping original turns"
+      )
+      return bool(cuts or evicted_imgs)
+    self.messages = candidate_messages
+    self._read_watermark = min(self._read_watermark, len(self.messages))
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
-    self.prompt_tokens = self.estimate_prompt_tokens()
+    self.prompt_tokens = cand_tokens
     return True
 
   def cut_unread(self) -> bool:

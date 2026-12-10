@@ -27,6 +27,7 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import json
 import os
 import re
@@ -41,6 +42,7 @@ import prompts
 import taskbridge
 
 SHORT_TASK_SEC = int(os.environ.get("SHORT_TASK_SEC", "600"))
+DONE_RESERVE_SEC = float(os.environ.get("DONE_RESERVE_SEC", "25"))
 PLAN_TIME_SHARE = float(os.environ.get("PLAN_TIME_SHARE", "0.10"))
 AUDIT_TIME_SHARE = float(os.environ.get("AUDIT_TIME_SHARE", "0.25"))
 MAX_AUDIT_ROUNDS = int(os.environ.get("MAX_AUDIT_ROUNDS", "3"))
@@ -65,10 +67,29 @@ PASS_RE = re.compile(
     r"[*_`\"']*PASS[*_`\"']*(?:[.!][*_`\"']*)?\s*$",
     re.I,
 )
-CRITICAL_FIX_RE = re.compile(
-    r"\[(?:CRITICAL-SAFETY|CRITICAL-FORENSIC|MISSING-DELIVERABLE)\]",
-    re.I,
+STRUCTURED_PASS_LINE_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s*)?[*_`\"']*(?:audit\s+)?verdict[*_`\"']*\s*[:\-–—]\s*[*_`\"']*PASS[*_`\"']*(?:[.!][*_`\"']*)?\s*$"
 )
+STRUCTURED_FIX_LINE_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s*)?[*_`\"']*(?:audit\s+)?verdict[*_`\"']*\s*[:\-–—]\s*[*_`\"']*FIX[*_`\"']*"
+)
+ANY_FIX_ITEM_RE = re.compile(
+    r"(?im)^\s*(?:[-*•]|\d+[.)]|#{1,6})?\s*[*_`]*\[(?:CRITICAL-SAFETY|CRITICAL-FORENSIC|MISSING-DELIVERABLE|HIGH|MEDIUM|LOW|FIX)[^\]]*\]"
+)
+CRITICAL_FIX_RE = re.compile(
+    r"(?im)^\s*(?:[-*•]|\d+[.)]|#{1,6})?\s*[*_`]*\[(?:CRITICAL-SAFETY|CRITICAL-FORENSIC|MISSING-DELIVERABLE)\]"
+)
+
+
+@dataclass
+class AuditVerdict:
+  """Validated result of one independent Auditor round."""
+
+  status: str  # "PASS" | "FIX" | "INCONCLUSIVE"
+  completed: bool
+  round_num: int
+  critical_tags: list[str] = field(default_factory=list)
+  raw_text: str = ""
 
 KNOWLEDGE_TOOLS = [
     engine.tool(
@@ -158,7 +179,6 @@ _MUTATING_VERBS = (
     "assign",
     "submit",
     "close",
-    "open",
     "cancel",
     "revoke",
     "modify",
@@ -170,6 +190,11 @@ _MUTATING_VERBS = (
     "reply",
     "approve",
     "reject",
+    "drop",
+    "clear",
+    "commit",
+    "apply",
+    "exec",
 )
 _LOWER_VERBS = "|".join(_MUTATING_VERBS)
 _TITLE_VERBS = "|".join(v.capitalize() for v in _MUTATING_VERBS)
@@ -179,22 +204,126 @@ MUTATING_MCP_HINT = re.compile(
     rf"|(?:{_TITLE_VERBS})(?![a-z0-9])"
     rf"|(?<![A-Z])(?:{_UPPER_VERBS})(?![A-Z](?![a-z])|[a-z0-9])"
 )
+_READ_ONLY_MCP_VERBS = (
+    "read",
+    "get",
+    "list",
+    "search",
+    "find",
+    "describe",
+    "inspect",
+    "view",
+    "open",
+    "show",
+    "query",
+    "count",
+    "check",
+    "stat",
+    "info",
+    "schema",
+    "fetch",
+    "lookup",
+    "export",
+    "extract",
+    "parse",
+    "preview",
+    "summary",
+    "summarize",
+    "validate",
+    "verify",
+    "measure",
+    "calc",
+    "compute",
+)
+READ_ONLY_MCP_HINT = re.compile(
+    r"(?i)(?:^|[_\-\s])(?:" + "|".join(_READ_ONLY_MCP_VERBS) + r")(?:$|[_\-\s]|[A-Z])"
+)
 
 
 def _is_pass_verdict(text: str) -> bool:
-  """Returns True iff `text` is a standalone PASS verdict."""
-  return isinstance(text, str) and bool(PASS_RE.fullmatch(text))
+  """Returns True iff `text` is a valid PASS verdict (standalone or structured)."""
+  if not isinstance(text, str) or not text.strip():
+    return False
+  if PASS_RE.fullmatch(text):
+    return True
+  if STRUCTURED_PASS_LINE_RE.search(text) and not ANY_FIX_ITEM_RE.search(text) and not STRUCTURED_FIX_LINE_RE.search(text):
+    return True
+  return False
+
+
+def _parse_audit_verdict(
+    text: str, *, completed: bool, round_num: int
+) -> AuditVerdict:
+  """Parses a completed Auditor round output into a validated AuditVerdict."""
+  if not completed or not isinstance(text, str) or not text.strip():
+    return AuditVerdict(
+        status="INCONCLUSIVE",
+        completed=completed,
+        round_num=round_num,
+        raw_text=text or "",
+    )
+  if _is_pass_verdict(text):
+    return AuditVerdict(
+        status="PASS",
+        completed=True,
+        round_num=round_num,
+        raw_text=text,
+    )
+  crit_tags = [m.group(0).strip() for m in CRITICAL_FIX_RE.finditer(text)]
+  has_actionable = bool(
+      crit_tags
+      or ANY_FIX_ITEM_RE.search(text)
+      or STRUCTURED_FIX_LINE_RE.search(text)
+      or re.search(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+\S", text)
+  )
+  if not has_actionable:
+    return AuditVerdict(
+        status="INCONCLUSIVE",
+        completed=True,
+        round_num=round_num,
+        raw_text=text,
+    )
+  return AuditVerdict(
+      status="FIX",
+      completed=True,
+      round_num=round_num,
+      critical_tags=crit_tags,
+      raw_text=text,
+  )
 
 
 def _is_mutating_mcp_tool(name: str) -> bool:
-  """Inspects only the tool part after `<server>__` for mutating verb tokens."""
+  """Returns True if MCP tool looks mutating or fails read-only verification."""
   tool_part = name.split("__", 1)[-1]
-  return bool(MUTATING_MCP_HINT.search(tool_part))
+  if MUTATING_MCP_HINT.search(tool_part):
+    return True
+  return False
+
+
+def _is_read_only_mcp_allowed(name: str) -> bool:
+  """Strict read-only MCP policy: must not look mutating and must look read-only."""
+  tool_part = name.split("__", 1)[-1]
+  if MUTATING_MCP_HINT.search(tool_part):
+    return False
+  return bool(READ_ONLY_MCP_HINT.search(tool_part))
 
 
 def _is_read_only_local_tool(name: str) -> bool:
   """Returns True iff `name` is an allowed read-only local/inspection tool."""
   return name in READ_ONLY_BUILTIN or name.startswith(INSPECT_TOOL_PREFIXES)
+
+
+def _is_tool_permitted(name: str, *, read_only: bool) -> bool:
+  """Single canonical permission check used by advertisement, mcp_find, and dispatch."""
+  if not read_only:
+    return True
+  if name in MUTATING_BUILTIN:
+    return False
+  if _is_read_only_local_tool(name) or name in ("mcp_find", "mcp_call"):
+    return True
+  if "__" in name:
+    return _is_read_only_mcp_allowed(name)
+  return False
 
 
 def _compute_fix_budget(
@@ -206,9 +335,9 @@ def _compute_fix_budget(
   """Computes the time budget (seconds) for an ENGINEER-FIX round.
 
   When another AUDITOR round will follow (`round_idx < max_rounds`), reserves
-  at least `2 * min_phase_sec` (plus a small 15 s safety buffer) so the next
-  audit round still clears its `2 * MIN_PHASE_SEC` entry gate. On the final
-  round, reserves `min_phase_sec` for wrap-up.
+  at least `2 * min_phase_sec + 15` so the next audit round clears its entry
+  gate. If remaining time cannot afford BOTH a minimum fix and the mandatory
+  next audit reserve, returns `0.0` so no unverified fix mutates deliverables.
   """
   if rem_after is None:
     return None
@@ -216,9 +345,14 @@ def _compute_fix_budget(
     next_audit_reserve = max(
         min_phase_sec * 2 + 15.0, min(rem_after * 0.35, 1800.0)
     )
-    if rem_after > next_audit_reserve:
-      return rem_after - next_audit_reserve
-  return max(float(min_phase_sec), rem_after - min_phase_sec)
+    if rem_after < min_phase_sec + next_audit_reserve:
+      return 0.0
+    return rem_after - next_audit_reserve
+  # On final round, reserve enough time for mandatory final re-verification + done.
+  recheck_reserve = float(min_phase_sec + 30)
+  if rem_after < min_phase_sec + recheck_reserve:
+    return 0.0
+  return rem_after - recheck_reserve
 
 
 def _with_knowledge_tools(
@@ -251,17 +385,16 @@ def _with_local_tools(
 def _filter_tools(
     all_tools: list[dict[str, Any]], *, read_only: bool
 ) -> list[dict[str, Any]]:
-  """Returns either full tools or a read-only subset for RECON / AUDITOR."""
+  """Returns either full tools or a read-only subset using canonical policy."""
   if not read_only:
     return list(all_tools)
-  filtered: list[dict[str, Any]] = []
-  for spec in all_tools:
-    fn_name = spec.get("function", {}).get("name", "")
-    if _is_read_only_local_tool(fn_name) or fn_name in ("mcp_find", "mcp_call"):
-      filtered.append(spec)
-    elif "__" in fn_name and not _is_mutating_mcp_tool(fn_name):
-      filtered.append(spec)
-  return filtered
+  return [
+      spec
+      for spec in all_tools
+      if _is_tool_permitted(
+          spec.get("function", {}).get("name", ""), read_only=True
+      )
+  ]
 
 
 class _PhaseSessionProxy:
@@ -323,6 +456,8 @@ class PhaseAgent(engine.Agent):
     self.deadline_epoch = deadline_epoch
     self._update_final_message = False
     self._last_phase_tool_turns = 0
+    self._last_phase_clean_finish = False
+    self._last_phase_mutated = False
     super().__init__(_PhaseSessionProxy(session, self), caps=caps)
     if reasoning_effort is not _UNSET:
       self.set_effort(reasoning_effort)
@@ -356,8 +491,9 @@ class PhaseAgent(engine.Agent):
     return dropped
 
   def _phase_left(self) -> float | None:
-    """Returns remaining seconds in the current phase, clamped by the session."""
-    sess_left = self._raw_session.time_left()
+    """Returns remaining seconds in the current phase, reserving done buffer."""
+    raw_sess = self._raw_session.time_left()
+    sess_left = None if raw_sess is None else max(0.0, raw_sess - DONE_RESERVE_SEC)
     phase_left = (
         None
         if self.deadline_epoch is None
@@ -368,6 +504,27 @@ class PhaseAgent(engine.Agent):
     if phase_left is None:
       return sess_left
     return min(sess_left, phase_left)
+
+  def find_mcp(self, query: str) -> str:
+    """Filters MCP catalog search through the same read-only permission registry."""
+    if not self.read_only:
+      return super().find_mcp(query)
+    orig_mcp = self.mcp
+    try:
+      self.mcp = {
+          k: v
+          for k, v in orig_mcp.items()
+          if _is_tool_permitted(k, read_only=True)
+      }
+      return super().find_mcp(query)
+    finally:
+      self.mcp = orig_mcp
+
+  async def bash(self, command: str, timeout_sec: int = 120) -> str:
+    """Runs bash with bytecode writes disabled during read-only phases."""
+    if self.read_only:
+      command = f"PYTHONDONTWRITEBYTECODE=1 {command}"
+    return await super().bash(command, timeout_sec=timeout_sec)
 
   def _run_knowledge_tool(self, name: str, args: dict[str, Any]) -> str:
     """Executes one local read-only knowledge tool inside the serve container."""
@@ -400,43 +557,33 @@ class PhaseAgent(engine.Agent):
       return f"error: {type(exc).__name__}: {exc}"
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    if self.read_only:
+      if not _is_tool_permitted(name, read_only=True):
+        return (
+            f"error: tool {name!r} is disabled (blocked / not permitted) in"
+            f" {self.role_name} (read-only) phase."
+        )
+      if name == "mcp_call":
+        target = str(args.get("tool", ""))
+        if not _is_tool_permitted(target, read_only=True):
+          return (
+              f"error: MCP tool {target!r} is disabled (blocked / not"
+              f" permitted) in {self.role_name} (read-only) phase."
+          )
     if name in KNOWLEDGE_TOOL_NAMES:
       await self.session.log(f"{name} {json.dumps(args)[:400]}")
       return engine.clip(self._run_knowledge_tool(name, args))
     if name in AUDIT_TOOL_NAMES:
       await self.session.log(f"{name} {json.dumps(args)[:400]}")
       return engine.clip(await audit_tools.run_audit_tool(self, name, args))
-    if self.read_only:
-      if name in MUTATING_BUILTIN:
-        return (
-            f"error: {name} is disabled in {self.role_name} (read-only) phase."
-        )
-      if name == "mcp_call":
-        target = str(args.get("tool", ""))
-        if _is_mutating_mcp_tool(target):
-          return (
-              f"error: MCP tool {target!r} appears mutating and is blocked in"
-              f" {self.role_name} (read-only) phase."
-          )
-      elif "__" in name:
-        if _is_mutating_mcp_tool(name):
-          return (
-              f"error: MCP tool {name!r} appears mutating and is blocked in"
-              f" {self.role_name} (read-only) phase."
-          )
-      elif name != "mcp_find" and not _is_read_only_local_tool(name):
-        return (
-            f"error: tool {name!r} is not permitted in {self.role_name}"
-            " (read-only) phase."
-        )
+    if not self.read_only and name in ("write_file", "edit_file", "bash"):
+      self._last_phase_mutated = True
     return await super().run_tool(name, args)
 
   async def finish(self, why: str) -> str:
     """Prompts the model to wrap up the current phase without tool calls.
 
-    Always leaves `self.messages` ending on an `assistant` turn so a subsequent
-    `run_phase(..., continue_existing=True)` call never sends consecutive `user`
-    messages to the model endpoint.
+    Always leaves `self.messages` ending on a clean tool-free `assistant` turn.
     """
     if self._update_final_message:
       wrap_prompt = (
@@ -445,9 +592,9 @@ class PhaseAgent(engine.Agent):
       )
     elif self.role_name.startswith("AUDITOR"):
       wrap_prompt = (
-          f"{why} Stop calling tools now and output your audit verdict: reply"
-          " `PASS` if all deliverables hold, or a concise numbered list of"
-          " concrete FIX ITEMS."
+          f"{why} Stop calling tools now and output your structured audit"
+          " report ending with `VERDICT: PASS` (only if all checked deliverables"
+          " hold) or `VERDICT: FIX` followed by numbered concrete FIX ITEMS."
       )
     else:
       wrap_prompt = (
@@ -467,19 +614,28 @@ class PhaseAgent(engine.Agent):
       text = engine.visible(reply.text)
     except (engine.CutOff, engine.openai.OpenAIError, engine.OutOfTime):
       text = ""
-    out = text or self.session.final_message
+    clean_wrap = bool(
+        reply is not None
+        and reply.finish == "stop"
+        and not reply.calls
+        and bool(text.strip())
+    )
+    self._last_phase_clean_finish = clean_wrap
+    out = text if clean_wrap else (text or self.session.final_message)
     if self.messages and self.messages[-1].get("role") == "user":
-      if reply is not None and text:
-        self.messages.append(reply.message())
-      else:
-        self.messages.append({
-            "role": "assistant",
-            "content": (
-                out
-                or "(phase time limit reached; partial deliverables saved on"
-                " disk)"
-            ),
-        })
+      # Never append dangling tool_calls returned contrary to tool_choice=none (M5).
+      self.messages.append({
+          "role": "assistant",
+          "content": (
+              text
+              if text
+              else (
+                  out
+                  or "(phase time limit reached; partial deliverables saved on"
+                  " disk)"
+              )
+          ),
+      })
     return out
 
   async def run_phase(
@@ -494,7 +650,11 @@ class PhaseAgent(engine.Agent):
     """Runs or continues a tool-calling loop until completion, time, or turn budget."""
     self._update_final_message = update_final_message
     self._last_phase_tool_turns = 0
-    if not continue_existing and not update_final_message:
+    self._last_phase_clean_finish = False
+    self._last_phase_mutated = False
+    # Always clear non-delivery phase verdict state at the start of EVERY round,
+    # including reused Auditor rounds, so stale PASS text can never leak (C3).
+    if not update_final_message:
       self.session.final_message = ""
 
     left = self._phase_left()
@@ -524,7 +684,7 @@ class PhaseAgent(engine.Agent):
         f" reuse={continue_existing})"
     )
 
-    nudges, head, tool_turns = 0, "", 0
+    nudges, head, tool_turns, continuations = 0, "", 0, 0
     while True:
       left = self._phase_left()
       if left is not None and left <= self.finish_margin:
@@ -557,23 +717,48 @@ class PhaseAgent(engine.Agent):
           self._raw_session.final_message = out
         return out
 
+      # Reject truncated or content-filtered tool-call batches (H9).
+      if reply.calls and reply.finish in ("length", "content_filter"):
+        if reply.text:
+          self.messages.append({"role": "assistant", "content": reply.text})
+        self._append_user_message(
+            f"Your previous tool-call turn was stopped early (finish={reply.finish})"
+            " and was NOT executed. Re-emit smaller, complete tool calls."
+        )
+        if (
+            max(self.prompt_tokens, self.estimate_prompt_tokens())
+            > self.compact_at()
+        ):
+          await self.compact()
+        continue
+
       arguments = [engine.parse_arguments(c) for c in reply.calls.values()]
       if reply.text or reply.calls:
         self.messages.append(reply.message())
       text = engine.visible(head + reply.text)
-      if text:
+      # Only record final_message for non-delivery phases on tool-free turns so
+      # mid-tool prose mentioning PASS can never be returned as a verdict (C3).
+      if text and (update_final_message or not reply.calls):
         self.session.final_message = text
 
       if not reply.calls:
-        if engine.visible(reply.text) and reply.finish == "length":
-          nudges, head = 0, head + reply.text
+        if engine.visible(reply.text) and reply.finish == "length" and continuations < 6:
+          nudges, head, continuations = 0, head + reply.text, continuations + 1
           self._append_user_message(
               f"Your reply was cut off at the {self.max_output}-token output"
               " limit. Continue where it stopped, and put long content in"
               " files rather than in a reply."
           )
+          if (
+              max(self.prompt_tokens, self.estimate_prompt_tokens())
+              > self.compact_at()
+          ):
+            await self.compact()
           continue
         if engine.visible(reply.text) or nudges >= 2:
+          self._last_phase_clean_finish = bool(
+              reply.finish == "stop" and bool(text.strip())
+          )
           return text or self.session.final_message
         nudges += 1
         self._append_user_message(
@@ -582,20 +767,25 @@ class PhaseAgent(engine.Agent):
         )
         continue
 
-      nudges, head = 0, ""
+      nudges, head, continuations = 0, "", 0
       tool_turns += 1
       self._last_phase_tool_turns = tool_turns
       for call, args in zip(reply.calls.values(), arguments):
-        result = (
-            await self.run_tool(call["name"], args)
-            if isinstance(args, dict)
-            else args
-        )
-        if reply.finish == "length" and isinstance(args, str):
-          result += (
-              f" Your reply hit the {self.max_output}-token output limit;"
-              " write large files in parts."
+        left_now = self._phase_left()
+        if left_now is not None and left_now <= self.finish_margin:
+          result = (
+              f"skipped: {self.role_name} phase deadline reached before"
+              " executing this tool call."
           )
+        elif isinstance(args, dict):
+          try:
+            result = await self.run_tool(call["name"], args)
+          except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            result = f"error: unexpected tool failure ({type(exc).__name__}: {exc})"
+        else:
+          result = args
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
@@ -645,12 +835,7 @@ async def solve(session: taskbridge.Session) -> str:
       file=sys.stderr,
   )
 
-  # Fast single-phase mode for short smoke/MCP/cancel checks
-  if total_left is not None and total_left <= SHORT_TASK_SEC:
-    return await engine.Agent(session).run()
-
-  # Register local knowledge + audit tools before connect_mcp so MAX_TOOLS
-  # accounts for them, then connect MCP once and share across all phases.
+  # Shared bootstrap for BOTH short smoke tasks and full 4-phase tasks (M9).
   caps = engine.EndpointCaps()
   bootstrap = engine.Agent(session, caps=caps)
   bootstrap.tools = _with_local_tools(bootstrap.tools)
@@ -658,9 +843,32 @@ async def solve(session: taskbridge.Session) -> str:
   shared_mcp = bootstrap.mcp
   shared_tools = bootstrap.tools
 
+  # Fast single-phase mode for short smoke/MCP/cancel checks using shared stack
+  if total_left is not None and total_left <= SHORT_TASK_SEC:
+    fast = PhaseAgent(
+        session,
+        role_name="ENGINEER-FAST",
+        read_only=False,
+        shared_mcp=shared_mcp,
+        shared_tools=shared_tools,
+        mcp_note=mcp_note,
+        deadline_epoch=None,
+        reasoning_effort=ENGINEER_EFFORT,
+        caps=caps,
+    )
+    return await fast.run_phase(
+        engine.SYSTEM.format(
+            workdir=session.workdir,
+            mcp=mcp_note,
+            minutes=max(1, int(total_left / 60)),
+        ),
+        session.instruction,
+        update_final_message=True,
+    )
+
   now = time.monotonic()
   total_sec = total_left if total_left is not None else 21600.0
-  session_end = None if total_left is None else now + total_left
+  session_end = None if total_left is None else now + max(0.0, total_left - DONE_RESERVE_SEC)
   recon_deadline = now + max(MIN_PHASE_SEC, total_sec * PLAN_TIME_SHARE)
   audit_reserve = max(MIN_PHASE_SEC * 2, total_sec * AUDIT_TIME_SHARE)
   engineer_deadline = now + max(MIN_PHASE_SEC, total_sec - audit_reserve)
@@ -684,12 +892,16 @@ async def solve(session: taskbridge.Session) -> str:
         update_final_message=False,
         max_turns=RECON_MAX_TURNS,
     )
-  except (engine.openai.OpenAIError, engine.StreamCut) as exc:
+  except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
     await session.log(
         f"phase[RECON]: degraded ({type(exc).__name__}: {str(exc)[:200]});"
         " proceeding directly to ENGINEER"
     )
     brief = ""
+  finally:
+    # Free RECON history & image payloads from 4 GB container RAM (M8).
+    recon.messages.clear()
+    recon._pending_images.clear()
 
   if not brief or not brief.strip():
     brief = (
@@ -737,11 +949,11 @@ async def solve(session: taskbridge.Session) -> str:
         update_final_message=True,
         max_turns=ENGINEER_MAX_TURNS,
     )
-  except (engine.openai.OpenAIError, engine.StreamCut) as exc:
-    rem_eng = session.time_left()
+  except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
+    rem_eng = engineer._phase_left()
     if (
         engine.is_transient_error(exc)
-        and (rem_eng is None or rem_eng >= MIN_PHASE_SEC * 3)
+        and (rem_eng is None or rem_eng >= MIN_PHASE_SEC * 2)
     ):
       wait = _cooldown_sec(rem_eng, cap=90.0)
       await session.log(
@@ -759,7 +971,7 @@ async def solve(session: taskbridge.Session) -> str:
             update_final_message=True,
             max_turns=max(20, ENGINEER_MAX_TURNS - engineer._last_phase_tool_turns),
         )
-      except (engine.openai.OpenAIError, engine.StreamCut) as exc2:
+      except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
         if engineer._last_phase_tool_turns > 0 or session.final_message:
           await session.log(
               f"phase[ENGINEER]: degraded after retry ({type(exc2).__name__});"
@@ -780,7 +992,7 @@ async def solve(session: taskbridge.Session) -> str:
   # Phase 4: Independent Safety & Forensic Quality Audit + Fix Loop
   # Round 1 ALWAYS starts fresh (zero confirmation bias against Engineer).
   # Rounds 2..MAX_AUDIT_ROUNDS reuse the independent Auditor's own session
-  # (preserving ~85-90% prefix cache) unless its prompt grows past the cap.
+  # to keep prefix tokens cached unless prompt tokens exceed cap.
   auditor: PhaseAgent | None = None
   for round_idx in range(1, MAX_AUDIT_ROUNDS + 1):
     rem = session.time_left()
@@ -805,8 +1017,9 @@ async def solve(session: taskbridge.Session) -> str:
         "Independently audit every deliverable directly against raw source"
         " files on disk now (a polished summary or passing arithmetic is NOT"
         " sufficient without running applicable deterministic tools and"
-        " adversarial probes). Reply `PASS` only if everything holds, or"
-        " provide a numbered list of concrete FIX ITEMS."
+        " adversarial probes). End with `VERDICT: PASS` only if all checked"
+        " deliverables hold, or `VERDICT: FIX` followed by numbered concrete"
+        " FIX ITEMS."
     )
     if reuse_auditor and auditor is not None:
       auditor.role_name = f"AUDITOR-{round_idx}"
@@ -818,8 +1031,8 @@ async def solve(session: taskbridge.Session) -> str:
           "Re-verify every prior fix item directly on disk (re-running"
           " inspect_xlsx_live / inspect_ifc_3d / scan_corpus_obligations /"
           " view_image as applicable) and confirm no regressions were"
-          " introduced. Reply `PASS` if all deliverables hold, or list any"
-          " remaining concrete FIX ITEMS."
+          " introduced. End with `VERDICT: PASS` if all deliverables hold, or"
+          " `VERDICT: FIX` followed by any remaining concrete FIX ITEMS."
       )
       audit_sys = ""
     else:
@@ -851,16 +1064,16 @@ async def solve(session: taskbridge.Session) -> str:
           update_final_message=False,
           max_turns=audit_max_turns,
       )
-    except (engine.openai.OpenAIError, engine.StreamCut) as exc:
-      rem_a = session.time_left()
+    except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
+      rem_a = None if audit_slice is None else max(0.0, audit_slice - time.monotonic())
       if (
           engine.is_transient_error(exc)
-          and (rem_a is None or rem_a >= MIN_PHASE_SEC * 3)
+          and (rem_a is None or rem_a >= MIN_PHASE_SEC)
       ):
         wait = _cooldown_sec(rem_a, cap=60.0)
         await session.log(
             f"phase[AUDITOR-{round_idx}]: transient error ({type(exc).__name__});"
-            f" cooling down {wait:.0f}s and retrying fresh"
+            f" cooling down {wait:.0f}s and retrying fresh within phase deadline"
         )
         await asyncio.sleep(wait)
         auditor = PhaseAgent(
@@ -870,11 +1083,7 @@ async def solve(session: taskbridge.Session) -> str:
             shared_mcp=shared_mcp,
             shared_tools=shared_tools,
             mcp_note=mcp_note,
-            deadline_epoch=(
-                None
-                if session.time_left() is None
-                else time.monotonic() + min(session.time_left() * 0.45, 1800.0)
-            ),
+            deadline_epoch=audit_slice,
             reasoning_effort=_step_down_effort(AUDIT_EFFORT),
             caps=caps,
         )
@@ -888,7 +1097,7 @@ async def solve(session: taskbridge.Session) -> str:
               update_final_message=False,
               max_turns=audit_max_turns,
           )
-        except (engine.openai.OpenAIError, engine.StreamCut) as exc2:
+        except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
           await session.log(
               f"phase[AUDITOR-{round_idx}]: degraded after retry"
               f" ({type(exc2).__name__}); preserving verified deliverables"
@@ -901,41 +1110,48 @@ async def solve(session: taskbridge.Session) -> str:
         )
         break
 
-    await session.log(f"phase[AUDITOR-{round_idx}]: {verdict[:400]}")
+    verdict_obj = _parse_audit_verdict(
+        verdict,
+        completed=auditor._last_phase_clean_finish,
+        round_num=round_idx,
+    )
+    await session.log(
+        f"phase[AUDITOR-{round_idx}]: status={verdict_obj.status}"
+        f" completed={verdict_obj.completed} crits={len(verdict_obj.critical_tags)}"
+        f" preview={verdict[:300]}"
+    )
 
-    if not verdict or not verdict.strip():
-      await session.log(
-          f"phase[AUDITOR-{round_idx}]: empty verdict; skipping blind fix"
-      )
-      break
-
-    if _is_pass_verdict(verdict):
+    if verdict_obj.status == "PASS":
       await session.log(f"phase[AUDITOR-{round_idx}]: PASSED")
       break
 
-    # Final verification round only triggers an emergency fix for critical
-    # blockers (never unverified cosmetic edits at the end of the loop).
-    rem_after = session.time_left()
-    if round_idx == MAX_AUDIT_ROUNDS:
-      if not CRITICAL_FIX_RE.search(verdict):
-        await session.log(
-            f"phase[AUDITOR-{round_idx}]: residual non-critical items only;"
-            " concluding cleanly without unverified final edit"
-        )
-        break
-      if rem_after is not None and rem_after < MIN_PHASE_SEC * 2:
-        await session.log(
-            f"phase[AUDITOR-{round_idx}]: insufficient time ({rem_after:.0f}s)"
-            " for critical final fix"
-        )
-        break
-    elif rem_after is not None and rem_after < MIN_PHASE_SEC:
+    if verdict_obj.status == "INCONCLUSIVE":
+      await session.log(
+          f"phase[AUDITOR-{round_idx}]: inconclusive/incomplete verdict;"
+          " skipping blind fix to protect verified deliverables"
+      )
       break
 
-    # Route audit gaps back to the Engineer in its existing conversation
+    # Final verification round only triggers an emergency fix for explicit
+    # critical blockers AND only if enough budget remains to re-verify (H11).
+    rem_after = session.time_left()
+    if round_idx == MAX_AUDIT_ROUNDS and not verdict_obj.critical_tags:
+      await session.log(
+          f"phase[AUDITOR-{round_idx}]: residual non-critical items only;"
+          " concluding cleanly without unverified final edit"
+      )
+      break
+
     fix_budget = _compute_fix_budget(
         rem_after, round_idx, MAX_AUDIT_ROUNDS, MIN_PHASE_SEC
     )
+    if fix_budget is not None and fix_budget <= 0:
+      await session.log(
+          f"phase[AUDITOR-{round_idx}]: remaining time ({rem_after:.0f}s)"
+          " insufficient for both fix and mandatory re-verification; stopping cleanly"
+      )
+      break
+
     fix_deadline = (
         None if fix_budget is None else time.monotonic() + fix_budget
     )
@@ -954,6 +1170,7 @@ async def solve(session: taskbridge.Session) -> str:
 
     prev_summary = summary
     prev_msg_len = len(engineer.messages)
+    fix_succeeded = False
     try:
       updated = await engineer.run_phase(
           "",
@@ -964,11 +1181,12 @@ async def solve(session: taskbridge.Session) -> str:
       )
       if updated and updated.strip():
         summary = updated
-    except (engine.openai.OpenAIError, engine.StreamCut) as exc:
-      rem_f = session.time_left()
+        fix_succeeded = True
+    except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc:
+      rem_f = None if fix_deadline is None else max(0.0, fix_deadline - time.monotonic())
       if (
           engine.is_transient_error(exc)
-          and (rem_f is None or rem_f >= MIN_PHASE_SEC * 3)
+          and (rem_f is None or rem_f >= MIN_PHASE_SEC)
       ):
         if engineer._last_phase_tool_turns == 0:
           del engineer.messages[prev_msg_len:]
@@ -976,18 +1194,10 @@ async def solve(session: taskbridge.Session) -> str:
         await session.log(
             f"phase[ENGINEER-FIX-{round_idx}]: transient error"
             f" ({type(exc).__name__}); cooling down {wait:.0f}s and retrying"
-            " at stepped-down effort"
+            " within original fix deadline"
         )
         await asyncio.sleep(wait)
         engineer.set_effort(_step_down_effort(AUDIT_EFFORT))
-        retry_budget = _compute_fix_budget(
-            session.time_left(), round_idx, MAX_AUDIT_ROUNDS, MIN_PHASE_SEC
-        )
-        engineer.deadline_epoch = (
-            None
-            if retry_budget is None
-            else time.monotonic() + retry_budget
-        )
         try:
           updated = await engineer.run_phase(
               "",
@@ -1001,20 +1211,66 @@ async def solve(session: taskbridge.Session) -> str:
           )
           if updated and updated.strip():
             summary = updated
-        except (engine.openai.OpenAIError, engine.StreamCut) as exc2:
+            fix_succeeded = True
+        except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as exc2:
           await session.log(
               f"phase[ENGINEER-FIX-{round_idx}]: degraded after retry"
-              f" ({type(exc2).__name__}); preserving prior summary"
+              f" ({type(exc2).__name__}); preserving deliverables"
           )
-          summary = prev_summary or session.final_message
+          if engineer._last_phase_mutated:
+            summary = (
+                (prev_summary or session.final_message)
+                + f"\n\n[Note: Round {round_idx} fix phase modified workspace"
+                " files before a transient API interruption; verify final disk"
+                " artifacts.]"
+            )
+          else:
+            summary = prev_summary or session.final_message
           break
       else:
         await session.log(
             f"phase[ENGINEER-FIX-{round_idx}]: degraded ({type(exc).__name__});"
-            " preserving prior summary"
+            " preserving deliverables"
         )
-        summary = prev_summary or session.final_message
+        if engineer._last_phase_mutated:
+          summary = (
+              (prev_summary or session.final_message)
+              + f"\n\n[Note: Round {round_idx} fix phase modified workspace"
+              " files before an API error; verify final disk artifacts.]"
+          )
+        else:
+          summary = prev_summary or session.final_message
         break
+
+    # Mandatory fast post-fix verification after an emergency final-round fix (H11).
+    if round_idx == MAX_AUDIT_ROUNDS and fix_succeeded:
+      rem_recheck = session.time_left()
+      if rem_recheck is None or rem_recheck >= MIN_PHASE_SEC:
+        auditor.role_name = f"AUDITOR-{round_idx}-RECHECK"
+        auditor.deadline_epoch = (
+            None
+            if rem_recheck is None
+            else time.monotonic() + min(rem_recheck - DONE_RESERVE_SEC, 600.0)
+        )
+        try:
+          recheck_verdict = await auditor.run_phase(
+              "",
+              f"## Post-Emergency-Fix Delivery Summary\n{summary}\n\n"
+              "Run deterministic re-verification on the modified deliverables"
+              " to confirm the critical blocker is resolved with zero"
+              " regressions. End with `VERDICT: PASS` or `VERDICT: FIX`.",
+              continue_existing=True,
+              update_final_message=False,
+              max_turns=min(15, AUDITOR_MAX_TURNS),
+          )
+          await session.log(
+              f"phase[AUDITOR-{round_idx}-RECHECK]: {recheck_verdict[:300]}"
+          )
+        except (engine.openai.OpenAIError, engine.StreamCut) + engine._TRANSPORT_ERRORS as rc_exc:
+          await session.log(
+              f"phase[AUDITOR-{round_idx}-RECHECK]: degraded"
+              f" ({type(rc_exc).__name__})"
+          )
 
   return summary or session.final_message or "(completed without summary)"
 
