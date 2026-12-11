@@ -123,6 +123,7 @@ const VIEWS = {
   tren:{p:[56,300,-45.4], t:[56,0,-45.5], box:[-1,0,-92,113,12,1.5]},
   nam:{p:[48,14,95], t:[48,8,-22]},
   trong:{p:[54,2.2,-71.6], t:[100,6,-71.6]},
+  bongro:{p:[3,2.4,-62], t:[9,3.4,-84]},
   bong:{p:[-18,22,22], t:[50,0,-22]},
   qc:{p:[38,12,-22], t:[70,6,-54]},
   tay:{p:[-30,10,-60], t:[8,7,-70]},
@@ -134,7 +135,7 @@ function setView(k){ lastView=k; userMoved=false; const v=VIEWS[k];
   controls.target.set(...v.t);
   const dir=new THREE.Vector3(v.p[0]-v.t[0], v.p[1]-v.t[1], v.p[2]-v.t[2]);
   let dist=dir.length();
-  if(camera.aspect<1 && k!=='trong' && !v.box){ dist*=Math.min(1.6,1.0/camera.aspect); }
+  if(camera.aspect<1 && k!=='trong' && k!=='bongro' && !v.box){ dist*=Math.min(1.6,1.0/camera.aspect); }
   dir.setLength(dist); camera.position.copy(controls.target).add(dir); controls.update();
   if(v.box) fitBox(v.box);
   document.querySelectorAll('#views button').forEach(b=>b.classList.toggle('on', b.dataset.v===k)); }
