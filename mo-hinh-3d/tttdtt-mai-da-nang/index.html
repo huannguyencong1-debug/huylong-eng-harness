@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Mô hình 3D – Sân đa năng TT TDTT</title>
+<meta name="robots" content="noindex, nofollow">
+<meta name="claude:search" content="Mô hình 3D tổng thể xoay được của khu sân thể thao có mái vòm: sân bóng 11 người chia sân 7 và sân 5, sân bóng ngoài trời, mái vòm sân đa năng nối hai nhà hiện hữu và các dải mái thấp. Người xem chọn góc nhìn, bật tắt mái, giàn cột, vạch sân và bối cảnh. Giống một phối cảnh kiến trúc dạng mô hình khối.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="top"><div id="views" class="bar">
+  <button data-v="tong">Mái che + sân bóng</button>
+  <button data-v="toan">Toàn khu</button>
+  <button data-v="tren">Từ trên</button>
+  <button data-v="nam">Mặt phía Nam</button>
+  <button data-v="trong">Trong sân đa năng</button>
+  <button data-v="noi">Sân đa năng</button>
+  <button data-v="bong">Sân bóng</button>
+  <button data-v="qc">Mặt decal QC</button>
+  <a class="lnk" href="anh.html">Ảnh các góc</a>
+</div>
+<div id="title">Sân đa năng TT TDTT – mái che và sân bóng
+  <small>Phương án 1 (sửa 7) · sân đa năng kéo dài khung vòm tennis · khung thép dán decal quảng cáo</small>
+  <div id="legend"><span><i class="c1"></i>Mái mới</span><span><i class="c2"></i>Hiện hữu</span><span><i class="c3"></i>Sân 7</span><span><i class="c4"></i>Sân 5</span><span><i class="c5"></i>Decal QC</span></div>
+</div>
+</div>
+<div id="bottom">
+<div id="rotRow"><span>Xoay</span><input id="rot" type="range" min="-180" max="180" step="1" value="0"><span id="rotV">0°</span></div>
+<div id="pad">
+  <button id="zin" aria-label="Phóng to">+</button>
+  <button id="zout" aria-label="Thu nhỏ">−</button>
+  <button id="up" aria-label="Nhìn cao hơn">▲</button>
+  <button id="dn" aria-label="Nhìn thấp hơn">▼</button>
+  <button id="auto" class="txt">Tự xoay</button>
+  <button id="home" class="txt">Về giữa</button>
+</div>
+<div id="toggles" class="bar">
+  <button data-t="xuyen">Xuyên mái</button>
+  <button data-t="decal" class="on">Decal QC</button>
+  <button data-t="mai" class="on">Mái</button>
+  <button data-t="gian" class="on">Giàn, cột</button>
+  <button data-t="vach7" class="on">Vạch sân 7</button>
+  <button data-t="vach5" class="on">Vạch sân 5</button>
+  <button data-t="boicanh" class="on">Bối cảnh</button>
+  <button data-t="nhan" class="on">Nhãn</button>
+</div>
+</div>
+<div id="labels"></div>
+<script src="three.min.js"></script>
+<script src="OrbitControls.js"></script>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
