@@ -264,7 +264,7 @@ STD_REF_RE = re.compile(
     r")\b"
 )
 _NEMA_NON_STD_RE = re.compile(
-    r"^NEMA\s+(?:(?:1[23]K?|[1-6][RSXP]?)|L?\d+-\d+[RP])$",
+    r"^NEMA\s+(?:(?:1[0-3]K?|[1-9](?:RX|SX|[RSXP])?)|L?\d+-\d+[RP])$",
     re.I,
 )
 CSI_XREF_RE = re.compile(
@@ -544,7 +544,8 @@ def audit_register_rows(
   unverified_rows: list[Any] = []
 
   next_clause_re = re.compile(
-      r"\n\s*(?:(?:Section|Clause|Article|Table|Part)\s+[A-Z0-9]|§\s*\d|\d+\.\d+(?:\.\d+)?\s+[A-Za-z])",
+      r"\n[ \t]*(?:\[p\.\d+\][ \t]*)?"
+      r"(?:(?:Section|Clause|Article|Table|Part)\s+[A-Z0-9]|§\s*\d|\d+\.\d+(?:\.\d+)?\s+[A-Za-z])",
       re.I,
   )
   bare_num_re = re.compile(r"^\d+(?:\.\d+)+$")
@@ -553,10 +554,11 @@ def audit_register_rows(
       re.I,
   )
   unit_after_re = re.compile(
-      r"^\s*(?:m|mm|cm|km|ft|in|yd|psi|psf|ksi|kip|kips|kn|mpa|gpa|pa|mph|"
-      r"v|kv|a|ma|w|kw|mw|kva|hz|gpm|cfm|lb|lbs|kg|ton|tons|s|sec|min|hr|%|deg|°)\b",
+      r"^[ \t]*(?:(?:m|mm|cm|km|ft|in|yd|psi|psf|ksi|kip|kips|kn|mpa|gpa|pa|mph|"
+      r"v|kv|a|ma|w|kw|mw|kva|hz|gpm|cfm|lb|lbs|kg|ton|tons|s|sec|min|hr|deg)\b|[%°])",
       re.I,
   )
+  unit_like_title_re = re.compile(r"^[ \t]+(?:in-place\b|[ws]-shapes?\b|a/e\b|min\.[ \t]+[a-z])", re.I)
   page_marker_re = re.compile(r"\[p\.\d+\]", re.I)
 
   for idx, row in enumerate(rows, 1):
@@ -740,12 +742,14 @@ def audit_register_rows(
             strong_pos: list[tuple[int, int]] = []
             for m_pos in matches:
               st_i, en_i = m_pos.start(), m_pos.end()
-              line_start = (st_i == 0) or (doc_txt[doc_txt.rfind("\n", 0, st_i) + 1 : st_i].strip() == "")
+              line_prefix = doc_txt[doc_txt.rfind("\n", 0, st_i) + 1 : st_i].strip()
+              line_start = not line_prefix or bool(page_marker_re.fullmatch(line_prefix))
               before_snip = doc_txt[max(0, st_i - 24) : st_i]
-              after_snip = doc_txt[en_i : min(len(doc_txt), en_i + 16)]
+              after_snip = doc_txt[en_i : en_i + 32]
               has_kw = bool(clause_kw_before_re.search(before_snip))
               has_unit = bool(unit_after_re.match(after_snip))
-              if (line_start or has_kw) and not has_unit:
+              title = line_start and bool(unit_like_title_re.match(after_snip))
+              if (line_start or has_kw) and (not has_unit or title):
                 strong_pos.append((0 if line_start else 1, st_i))
             if strong_pos:
               all_found_positions.extend(strong_pos)
@@ -807,7 +811,7 @@ def audit_register_rows(
           findings.append({
               "row": rnum,
               "code": "WEAK_CLAUSE_MATCH",
-              "detail": f"bare numeric clause {weak_toks[:3]} only matched mid-sentence in {matched_active}",
+              "detail": f"bare numeric clause {weak_toks[:3]} matched only as text or a measurement in {matched_active}",
           })
         elif all_found_positions:
           row_clause_ok = True
@@ -924,8 +928,10 @@ def audit_csi_spec_paragraphs(
       r"TESTING|CLEANING|PROTECTION)$"
   )
   has_numbered = any(re.match(r"^\d+\.\d+(?:\.\d+)*\s+[A-Z]", p) for p in norm_paras)
+  ref_hdr_re = re.compile(r"^(?:\d+\.\d+\s+)?REFERENCES?(?:\s+STANDARDS)?\b", re.I)
+  org_hdr_re = re.compile(r"\([A-Z][A-Z0-9&/.-]{1,14}\)$")
 
-  def _is_article_heading(p: str) -> bool:
+  def _is_article_heading(p: str, in_refs: bool) -> bool:
     ps = p.strip()
     if numbered_hdr_re.match(ps):
       return True
@@ -940,6 +946,7 @@ def audit_csi_spec_paragraphs(
         and "." not in ps
         and not re.match(r"^(?:SD-\d+|SECTION\s+\d{2}|END\s+OF\s+SECTION)\b", ps)
         and not STD_REF_RE.search(ps)
+        and not (in_refs and org_hdr_re.search(ps))
     ):
       return True
     return False
@@ -947,14 +954,13 @@ def audit_csi_spec_paragraphs(
   articles: list[tuple[str, str]] = []
   cur, buf = "_HEADER", []
   for p in norm_paras:
-    if _is_article_heading(p):
+    if _is_article_heading(p, bool(ref_hdr_re.match(cur))):
       articles.append((cur, "\n".join(buf)))
       cur, buf = p.strip(), [p]
     else:
       buf.append(p)
   articles.append((cur, "\n".join(buf)))
 
-  ref_hdr_re = re.compile(r"^(?:\d+\.\d+\s+)?REFERENCES?(?:\s+STANDARDS)?\b", re.I)
   sub_hdr_re = re.compile(
       r"^(?:\d+\.\d+\s+)?(?:(?:ACTION|INFORMATIONAL|CLOSEOUT)\s+)?SUBMITTALS\b",
       re.I,
@@ -994,6 +1000,19 @@ def audit_csi_spec_paragraphs(
     return s_clean
 
   norm_toc = {_norm_sec_num(k): str(v).strip().upper() for k, v in (project_toc or {}).items()}
+  titles = set(norm_toc.values())
+  longer_titles: dict[str, list[str]] = {}
+  for title in titles:
+    for boundary in re.finditer(" ", title):
+      prefix = title[:boundary.start()]
+      if prefix in titles:
+        longer_titles.setdefault(prefix, []).append(title)
+
+  def _starts_with_title(text: str, title: str) -> bool:
+    return bool(title) and text.startswith(title) and (
+        len(text) == len(title) or text[len(title)] in " ,.;:!?()"
+    )
+
   xref_issues: list[str] = []
   div_prefix = ""
   own_sec_num = ""
@@ -1016,18 +1035,18 @@ def audit_csi_spec_paragraphs(
   for p in norm_paras:
     if self_hdr_re.match(p):
       continue
-    for m in CSI_XREF_RE.finditer(p):
+    refs = list(CSI_XREF_RE.finditer(p))
+    for i, m in enumerate(refs):
       sec_num = _norm_sec_num(m.group(1))
       if own_sec_num and sec_num == own_sec_num and sec_num not in norm_toc:
         continue
-      tail = re.sub(r"\s+", " ", p[m.end(1):]).lstrip(" \t")
+      tail_end = refs[i + 1].start() if i + 1 < len(refs) else len(p)
+      tail = re.sub(r"\s+", " ", p[m.end(1):tail_end]).strip()
       if sec_num in norm_toc:
         req_title = norm_toc[sec_num]
         tail_up = tail.upper()
-        if tail_up.startswith(req_title):
-          rest = tail[len(req_title):]
-          # Valid if followed by end/punctuation/lowercase prose (not extra all-caps title words)
-          if not rest or not re.match(r"^\s+[A-Z]{2,}\b", rest):
+        if _starts_with_title(tail_up, req_title):
+          if not any(_starts_with_title(tail_up, other) for other in longer_titles.get(req_title, ())):
             continue
         m_up = upper_title_re.match(tail)
         if m_up:
@@ -1296,6 +1315,7 @@ def snapshot_confined_file(raw_path: str, allowed_root_raw, dst_path: Path, *, h
 
 _XLSX_LIVE_SCRIPT = _COMMON_PAYLOAD_HELPERS + r"""
 import math, shutil, subprocess, tempfile, time, xml.etree.ElementTree as _ET, zipfile as _zf
+from collections import defaultdict
 
 cfg = json.loads(sys.argv[1])
 allowed_root_raw = cfg.get("allowed_root")
@@ -1333,13 +1353,10 @@ RATE_QTY_RE = re.compile(
     re.I,
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
+TOTAL_LABEL_RE = re.compile(r"(?:grand\s+total|sub\s*total|total)\s*[:=-]?", re.I)
 # TODAY() is deterministic within a run and is handled by the unperturbed control pass.
 NONDET_VOLATILE_RE = re.compile(r"\b(?:RAND|RANDBETWEEN|NOW)\s*\(", re.I)
 _CELL_COORD_RE = re.compile(r"^\$?([A-Z]{1,3})\$?(\d+)$", re.I)
-_REF_FALLBACK_RE = re.compile(
-    r"(?:(?:'[^']+'|[A-Za-z0-9_.\-]+)!)?\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?",
-    re.I,
-)
 
 def is_formula_cell(cell) -> bool:
     v = cell.value
@@ -1423,64 +1440,116 @@ def _parse_coord_rc(coord: str):
     except Exception:
         return None
 
-def _extract_formula_refs(ftxt: str, cur_sheet: str) -> list[tuple[str, str]]:
-    refs: list[tuple[str, str]] = []
-    tokens_raw: list[str] = []
-    if _FormulaTokenizer is not None and ftxt.startswith("="):
-        try:
-            tok = _FormulaTokenizer(ftxt)
-            for item in tok.items:
-                if item.type == "OPERAND" and item.subtype == "RANGE":
-                    tokens_raw.append(item.value)
-        except Exception:
-            tokens_raw = _REF_FALLBACK_RE.findall(ftxt)
+def _formula_dependencies(text, cur_sheet, sheet_keys):
+  refs = []
+  unknown = False
+  if _FormulaTokenizer is None or not text.startswith("="):
+    return refs, True
+  try:
+    tokens = _FormulaTokenizer(text).items
+  except Exception:
+    return refs, True
+  for token in tokens:
+    if token.type == "FUNC" and token.subtype == "OPEN":
+      name = token.value[:-1].rsplit(".", 1)[-1].upper()
+      unknown |= name in ("INDEX", "INDIRECT", "OFFSET")
+    if (token.type, token.subtype) != ("OPERAND", "RANGE"):
+      continue
+    name, sep, ref = token.value.rpartition("!")
+    if sep:
+      sheet = name[1:-1].replace("''", "'") if name.startswith("'") and name.endswith("'") else name
+      sheet = sheet.casefold()
     else:
-        tokens_raw = _REF_FALLBACK_RE.findall(ftxt)
-    for raw in tokens_raw:
-        if "!" in raw:
-            sh_part, ref_part = raw.split("!", 1)
-            sh_name = sh_part.strip()
-            if sh_name.startswith("'") and sh_name.endswith("'"):
-                sh_name = sh_name[1:-1].replace("''", "'")
-        else:
-            sh_name, ref_part = cur_sheet, raw
-        refs.append((sh_name, ref_part.replace("$", "").upper()))
-    return refs
+      sheet = cur_sheet
+    ref = ref.replace("$", "").upper()
+    first, delim, last = ref.partition(":")
+    start, end = _parse_coord_rc(first), _parse_coord_rc(last) if delim else None
+    if sheet not in sheet_keys or start is None or (delim and end is None):
+      # Defined names, full rows or columns, table refs and external links may hide dependencies.
+      unknown = True
+      continue
+    refs.append((sheet, first, start, end))
+  return refs, unknown
 
-def compute_transitive_volatile(orig_formulas: dict, seed_coords: set) -> set:
-    if not seed_coords:
-        return set()
-    # Map formula cell coordinates to (col, row) per sheet for range matching
-    by_sheet_rc: dict[str, list[tuple[int, int, str]]] = {}
-    for s, coord in orig_formulas:
-        rc = _parse_coord_rc(coord)
-        if rc:
-            by_sheet_rc.setdefault(s, []).append((rc[0], rc[1], coord))
-    dependents: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    for (s, coord), ftxt in orig_formulas.items():
-        dst = (s, coord)
-        for rsh, rref in _extract_formula_refs(ftxt, s):
-            if ":" in rref:
-                p1, p2 = rref.split(":", 1)
-                rc1, rc2 = _parse_coord_rc(p1), _parse_coord_rc(p2)
-                if rc1 and rc2:
-                    cmin, cmax = min(rc1[0], rc2[0]), max(rc1[0], rc2[0])
-                    rmin, rmax = min(rc1[1], rc2[1]), max(rc1[1], rc2[1])
-                    for cc, rr, fcoord in by_sheet_rc.get(rsh, ()):
-                        if cmin <= cc <= cmax and rmin <= rr <= rmax:
-                            dependents.setdefault((rsh, fcoord), set()).add(dst)
-            else:
-                if _CELL_COORD_RE.match(rref):
-                    dependents.setdefault((rsh, rref), set()).add(dst)
-    tainted = set(seed_coords)
-    queue = list(tainted)
+def _range_blocks(start, end):
+  # Split an inclusive interval into aligned power-of-two blocks.
+  first, last = sorted((start - 1, end - 1))
+  while first <= last:
+    fit = 1 << ((last - first + 1).bit_length() - 1)
+    size = min(first & -first, fit) if first else fit
+    yield first, size
+    first += size
+
+def compute_transitive_volatile(orig_formulas, seed_coords, sheet_names, stop_at):
+  # Index each rectangular reference by compact blocks, then consume touched blocks once.
+  if not seed_coords:
+    return set(), set(), True
+  sheet_keys = {s.casefold() for s in sheet_names}
+  direct = defaultdict(list)
+  ranges = defaultdict(dict)
+  opaque = set()
+  indexed = 0
+  edge_limit = 750000
+  for dst, text in orig_formulas.items():
+    if time.monotonic() >= stop_at:
+      return set(seed_coords), set(), False
+    refs, unknown = _formula_dependencies(text, dst[0].casefold(), sheet_keys)
+    if unknown:
+      opaque.add(dst)
+      continue
+    for sheet, coord, start, end in refs:
+      if end is None:
+        direct[(sheet, coord)].append(dst)
+        indexed += 1
+      else:
+        col_blocks = list(_range_blocks(start[0], end[0]))
+        row_blocks = list(_range_blocks(start[1], end[1]))
+        indexed += len(col_blocks) * len(row_blocks)
+      if indexed > edge_limit:
+        return set(seed_coords), set(), False
+      if end is not None:
+        for row, height in row_blocks:
+          for col, width in col_blocks:
+            blocks = ranges[sheet].setdefault((width, height), {})
+            blocks.setdefault((col, row), []).append(dst)
+
+  def walk(seeds, seen):
+    queue = list(seeds - seen)
+    seen.update(queue)
     while queue:
-        cur = queue.pop()
-        for nxt in dependents.get(cur, ()):
-            if nxt not in tainted:
-                tainted.add(nxt)
-                queue.append(nxt)
-    return tainted
+      if time.monotonic() >= stop_at:
+        return False
+      sheet, coord = queue.pop()
+      sheet_key = sheet.casefold()
+      buckets = [direct.pop((sheet_key, coord), ())]
+      rc = _parse_coord_rc(coord)
+      if rc:
+        col, row = rc[0] - 1, rc[1] - 1
+        for (width, height), blocks in ranges.get(sheet_key, {}).items():
+          buckets.append(blocks.pop((col // width * width, row // height * height), ()))
+      for bucket in buckets:
+        for dst in bucket:
+          if dst not in seen:
+            seen.add(dst)
+            queue.append(dst)
+    return True
+
+  known = set()
+  if not walk(seed_coords, known):
+    return known, set(), False
+  affected = set(known)
+  complete = walk(opaque, affected)
+  return affected, affected - known, complete
+
+def is_number(value):
+  return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+def is_static_total(above, left, total_hint, total_label):
+  adjacent = tuple(c for c in (above, left) if c is not None)
+  has_formula = any(is_formula_cell(c) for c in adjacent)
+  if total_label:
+    return has_formula or any(is_number(c.value) for c in adjacent)
+  return has_formula and total_hint
 
 def recalc_lo(lo_bin: str | None, file_path: Path, out_dir: Path) -> tuple[Path | None, str]:
     if not lo_bin:
@@ -1584,12 +1653,14 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
 
     wb_f, wb_v = wb_of, wb_ov
     recalc_empty_str_cached = orig_empty_str_cached
+    clean_xlsx = tmp_p / "clean.xlsx"
     if lo_avail:
         bdir = tmp_p / "base"
         bdir.mkdir()
         bcopy = bdir / "delivered.xlsx"
         try:
-            wb_of.save(bcopy)
+            wb_of.save(clean_xlsx)
+            shutil.copyfile(clean_xlsx, bcopy)
             rec_base, st = recalc_lo(lo_bin, bcopy, bdir / "out")
             lo_status = st
             if rec_base is not None:
@@ -1615,6 +1686,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
 
     base_snap, base_errs = snap_workbook(wb_f, wb_v)
     errors.extend(base_errs)
+    base_err_set = set(base_errs)
 
     # Unperturbed control recalc to identify unstable/volatile cells that shift with zero input changes.
     ctrl_ran = False
@@ -1623,7 +1695,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         cdir.mkdir()
         ccopy = cdir / "delivered.xlsx"
         try:
-            wb_of.save(ccopy)
+            shutil.copyfile(clean_xlsx, ccopy)
             rec_ctrl, cst = recalc_lo(lo_bin, ccopy, cdir / "out")
             if rec_ctrl is not None:
                 wb_cf = openpyxl.load_workbook(rec_ctrl, data_only=False)
@@ -1652,13 +1724,13 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         for hr in range(1, min(4, ws_of.max_row + 1)):
             for c in range(1, min(ws_of.max_column + 1, 200)):
                 val = ws_of.cell(hr, c).value
-                if isinstance(val, str) and val.strip():
+                if isinstance(val, str) and val.strip() and not is_formula_cell(ws_of.cell(hr, c)):
                     hdrs[c] = (hdrs.get(c, "") + " " + val.strip()).strip()
         s_inputs = []
         for row_f in ws_of.iter_rows(max_col=min(ws_of.max_column or 1, 200)):
-            r_idx = row_f[0].row if row_f else 0
-            rlabel = " ".join(str(c.value or "") for c in row_f[:3])
-            is_tot = bool(re.search(r"\b(?:total|subtotal|grand\s+total)\b", rlabel, re.I))
+            labels = [c.value.strip() for c in row_f[:3] if isinstance(c.value, str) and not is_formula_cell(c)]
+            total_label = any(TOTAL_LABEL_RE.fullmatch(label) for label in labels)
+            total_hint = any(CALC_COL_RE.search(label) for label in labels)
             for cf in row_f:
                 coord = cf.coordinate
                 cv = ws_v[coord]
@@ -1667,11 +1739,12 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                         errors.append(f"{s}!{coord}: None after recalc")
                     continue
                 fv = cf.value
-                if isinstance(fv, (int, float)) and not isinstance(fv, bool) and math.isfinite(float(fv)):
+                if is_number(fv):
                     hdr = hdrs.get(cf.column, "")
-                    if is_tot or CALC_COL_RE.search(hdr):
-                        if r_idx >= 2:
-                            hardcoded.append(f"{s}!{coord} (hdr={hdr[:30]!r}, val={fv})")
+                    above = ws_of.cell(cf.row - 1, cf.column) if cf.row > 1 else None
+                    left = row_f[cf.column - 2] if cf.column > 1 else None
+                    if cf.row > 1 and is_static_total(above, left, total_hint or bool(CALC_COL_RE.search(hdr)), total_label):
+                        hardcoded.append(f"{s}!{coord} (hdr={hdr[:30]!r}, val={fv})")
                     elif SKIP_INPUT_RE.search(hdr):
                         skipped_input_counts["header_skipped"] += 1
                     else:
@@ -1691,9 +1764,16 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         untested_sheets.extend(ordered_sheets[max_sheets:])
         ordered_sheets = ordered_sheets[:max_sheets]
 
-    volatile_excl = compute_transitive_volatile(orig_formulas, unstable_coords | nondet_volatile_coords)
+    volatile_excl, volatile_unknown, closure_ok = compute_transitive_volatile(
+        orig_formulas, unstable_coords | nondet_volatile_coords, wb_of.sheetnames, deadline,
+    )
+    if not closure_ok:
+        tool_errors.append("Volatile dependency analysis exceeded its time or index budget")
+        untested_sheets.extend(ordered_sheets)
 
-    if orig_formulas and req_live and lo_avail:
+    if orig_formulas and req_live and lo_avail and closure_ok:
+        # Saving consumes the streams of embedded images. Reload these workbooks for each save.
+        has_images = any(getattr(ws, "_images", ()) for ws in wb_of.worksheets)
         for idx, s in enumerate(ordered_sheets):
             if deadline - time.monotonic() < 12.0:
                 timed_out = True
@@ -1702,23 +1782,31 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
             cells = inputs_by_sheet[s]
             pdir = tmp_p / "p_iter"
             shutil.rmtree(pdir, ignore_errors=True)
-            pdir.mkdir()
             try:
+                pdir.mkdir()
                 pfile = pdir / "delivered.xlsx"
-                wb_p = openpyxl.load_workbook(snap_xlsx, data_only=False)
+                wb_p = openpyxl.load_workbook(snap_xlsx, data_only=False) if has_images else wb_of
                 ws_p = wb_p[s]
-                for r, c, orig in cells:
-                    if isinstance(orig, int) and not isinstance(orig, bool):
-                        step = max(1, int(round(abs(orig) * 0.1))) if orig != 0 else 1
-                        ws_p.cell(r, c).value = orig + (step if orig >= 0 else -step)
+                try:
+                    for r, c, orig in cells:
+                        if isinstance(orig, int) and not isinstance(orig, bool):
+                            step = max(1, int(round(abs(orig) * 0.1))) if orig != 0 else 1
+                            ws_p.cell(r, c).value = orig + (step if orig >= 0 else -step)
+                        else:
+                            fval = float(orig)
+                            ws_p.cell(r, c).value = round(fval * 1.10 + (1.0 if fval >= 0 else -1.0), 6)
+                    wb_p.save(pfile)
+                finally:
+                    if has_images:
+                        wb_p.close()
                     else:
-                        fval = float(orig)
-                        ws_p.cell(r, c).value = round(fval * 1.10 + (1.0 if fval >= 0 else -1.0), 6)
-                wb_p.save(pfile)
-                wb_p.close()
+                        for r, c, orig in cells:
+                            ws_p.cell(r, c).value = orig
                 rec_p, pst = recalc_lo(lo_bin, pfile, pdir / "out")
                 if rec_p is None:
-                    sheet_prop[s] = {"status": pst, "propagates": False}
+                    sheet_prop[s] = {"status": pst, "propagates": None}
+                    tool_errors.append(f"LibreOffice perturbation recalc for {s}: {pst}")
+                    untested_sheets.append(s)
                     if pst == "timed_out":
                         timed_out = True
                         untested_sheets.extend(ordered_sheets[idx + 1:])
@@ -1729,7 +1817,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                 psnap, perrs = snap_workbook(wb_pf, wb_pv)
                 wb_pf.close()
                 wb_pv.close()
-                new_errs = [e for e in perrs if e not in base_errs]
+                new_errs = [e for e in perrs if e not in base_err_set]
                 changed_same, changed_cross = 0, 0
                 missing_coords, skipped_vol = 0, 0
                 for (sh, co), bv in base_snap.items():
@@ -1747,6 +1835,9 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                             changed_cross += 1
                 total_changed = changed_same + changed_cross
                 ok_prop = (total_changed > 0 and len(new_errs) == 0 and missing_coords == 0)
+                if total_changed == 0 and not new_errs and not missing_coords and volatile_unknown:
+                    ok_prop = None
+                    untested_sheets.append(s)
                 sheet_prop[s] = {
                     "perturbed_inputs": len(cells),
                     "changed_same_sheet": changed_same,
@@ -1758,13 +1849,14 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                 }
                 if ok_prop:
                     any_prop = True
-            except OSError as exc:
-                sheet_prop[s] = {"error": f"IO: {str(exc)[:120]}", "propagates": False}
             except Exception as exc:
-                sheet_prop[s] = {"error": str(exc)[:150], "propagates": False}
+                error = f"{type(exc).__name__}: {str(exc)[:120]}"
+                sheet_prop[s] = {"error": error, "propagates": None}
+                tool_errors.append(f"LibreOffice perturbation recalc for {s}: {error}")
+                untested_sheets.append(s)
             finally:
                 shutil.rmtree(pdir, ignore_errors=True)
-        non_prop_sheets = sorted(s for s, info in sheet_prop.items() if not info.get("propagates"))
+        non_prop_sheets = sorted(s for s, info in sheet_prop.items() if info["propagates"] is False)
         dead_sheets = [
             s for s in non_prop_sheets
             if RATE_QTY_RE.search(s) or SUMMARY_SHEET_RE.search(s)
@@ -1776,6 +1868,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
 
     is_complete = (
         not timed_out
+        and closure_ok
         and (len(orig_formulas) == 0 or lo_avail)
         and (
             not req_live
@@ -1802,12 +1895,14 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         req_live
         and lo_avail
         and len(orig_formulas) > 0
-        and (not any_prop or len(non_prop_sheets) > 0)
+        and (non_prop_sheets or (not any_prop and not untested_sheets and closure_ok))
     ):
         issues.append("non_propagating_sheets")
     has_issues = len(issues) > 0
     if timed_out:
         final_status = "timed_out"
+    elif not closure_ok:
+        final_status = "incomplete"
     elif has_issues:
         final_status = "issues_found"
     elif not is_complete:
@@ -1835,6 +1930,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         "control_stability_ran": ctrl_ran,
         "has_formulas": len(orig_formulas) > 0,
         "formula_count": len(orig_formulas),
+        "volatile_closure": "complete" if closure_ok else "truncated",
         "volatile_or_unstable_formula_count": len(volatile_excl),
         "lost_formulas_after_recalc_count": len(lost_formulas),
         "lost_formulas_after_recalc": lost_formulas[:15],
@@ -1893,7 +1989,7 @@ except Exception:
 
 MEP_DIST = {
     "IfcCableCarrierSegment", "IfcCableSegment", "IfcPipeSegment", "IfcDuctSegment",
-    "IfcCableCarrierFitting", "IfcPipeFitting", "IfcDuctFitting",
+    "IfcCableCarrierFitting", "IfcPipeFitting", "IfcDuctFitting", "IfcValve", "IfcDamper",
 }
 MEP_DIST_TYPES = {f"{cls}Type" for cls in MEP_DIST}
 PROXY_MEP_RE = re.compile(r"\b(?:duct|pipe|cable\s+tra(?:y|ys)|conduit)\b", re.I)
@@ -2319,7 +2415,9 @@ if __name__ == "__main__":
                             "mesh_key": _mesh_key(verts_mm, faces),
                             "storey_id": elem_storey.get(e.id()),
                             "is_dist": is_dist,
+                            "is_building": not is_dist and (e.is_a("IfcBuildingElement") or e.is_a("IfcBuiltElement")),
                             "is_structural": any(e.is_a(cls) for cls in STRUCT_OBS),
+                            "is_segment": e.is_a("IfcFlowSegment") and not is_amb_dist,
                             "is_sprinkler": is_sp,
                             "defl_assumed": defl_assumed,
                         }
@@ -2385,6 +2483,16 @@ if __name__ == "__main__":
     def _bbox_overlap(a, b):
         return np.minimum(a["hi"], b["hi"]) - np.maximum(a["lo"], b["lo"])
 
+    def _crosses_thin_element(a, b, axis):
+        # A solid crossing both faces spans the full thickness. An overlap
+        # limited to one face can still be treated as shallow.
+        eps = 1e-6
+        return (
+            a["lo"][axis] < b["lo"][axis] - eps and a["hi"][axis] > b["hi"][axis] + eps
+        ) or (
+            b["lo"][axis] < a["lo"][axis] - eps and b["hi"][axis] > a["hi"][axis] + eps
+        )
+
     def _coincident_candidates():
         # Sweep on the least congested axis. Compare equal bounds on all products,
         # and coplanar/contained runs, without treating all overlapping envelopes as clashes.
@@ -2436,42 +2544,81 @@ if __name__ == "__main__":
 
     # IfcOpenShell's pierce metric is the pierced line length. The smallest
     # bounding-box overlap is a separate depth estimate for the tolerance gate.
+    # For a thin pierced element this depth is its thickness, even if the
+    # crossing element spans far beyond both faces.
     for key, info in list(pen_pairs.items()):
-        depth = float(min(_bbox_overlap(meta[key[0]], meta[key[1]])))
-        if depth <= tol_mm:
+        a, b = (meta[i] for i in key)
+        overlap = _bbox_overlap(a, b)
+        axis = int(np.argmin(overlap))
+        depth = float(overlap[axis])
+        if depth <= 1e-6:
             del pen_pairs[key]
-        else:
-            info["overlap_depth_mm"] = round(depth, 2)
+            continue
+        if depth <= tol_mm:
+            if not _crosses_thin_element(a, b, axis):
+                del pen_pairs[key]
+                continue
+            info["clash_type"] = "pierce"
+        info["overlap_depth_mm"] = round(depth, 2)
     pen_pairs.update(_coincident_candidates())
-    pen_design = {k: v for k, v in pen_pairs.items() if k not in interface_touch_pairs}
-    pen_on_interfaces = {k: v for k, v in pen_pairs.items() if k in interface_touch_pairs}
     touch_design, structural_contacts = {}, {}
     iface_touch_excluded = 0
     for key, info in col_pairs.items():
         if key in pen_pairs:
             continue
         a, b = (meta[i] for i in key)
-        depth = float(min(_bbox_overlap(a, b)))
+        overlap = _bbox_overlap(a, b)
+        axis = int(np.argmin(overlap))
+        depth = float(overlap[axis])
+        if 1e-6 < depth <= tol_mm and _crosses_thin_element(a, b, axis):
+            pen_pairs[key] = {"clash_type": "pierce", "overlap_depth_mm": round(depth, 2)}
+            continue
         if depth <= tol_mm and key in interface_touch_pairs:
             iface_touch_excluded += 1
         elif 1e-6 < depth <= tol_mm:
             continue
-        elif depth <= 1e-6 and a["is_structural"] and b["is_structural"]:
+        elif depth <= 1e-6 and a["is_building"] and b["is_building"]:
             structural_contacts[key] = info
         else:
             touch_design[key] = info
 
+    pen_design = {k: v for k, v in pen_pairs.items() if k not in interface_touch_pairs}
+    pen_on_interfaces = {k: v for k, v in pen_pairs.items() if k in interface_touch_pairs}
     touch_by_cls = defaultdict(int)
     for i, j in touch_design:
         c1, c2 = sorted((meta[i]["cls"], meta[j]["cls"]))
         touch_by_cls[f"{c1} x {c2}"] += 1
 
-    # Spatial-indexed stacked-run vertical clearance: checks global x global AND local x (local + global)!
+    # Per-storey datum. An unassigned member can use the model datum only if
+    # the model has a single storey.
+    single_storey_z = (
+        next(iter(storey_z_mm.values()))
+        if (len(all_storeys) == 1 and len(storey_z_mm) == 1)
+        else None
+    )
+
+    def _elem_ffl_mm(m):
+        if ffl_cfg is not None:
+            return float(ffl_cfg)
+        return storey_z_mm.get(m["storey_id"], single_storey_z)
+
+    # Only a segment spanning the clear-height band from floor level qualifies
+    # as a riser. Dangling drops and fittings still occupy the band.
     dist_elems = [m for m in meta.values() if check_mep and m["is_dist"]]
-    vertical_ids = {
+    vertical_aligned_ids = {
         m["id"] for m in dist_elems
         if m["hi"][2] - m["lo"][2] >= max(m["hi"][:2] - m["lo"][:2])
     }
+    vertical_ids = set()
+    if clear_h is not None:
+        for m in dist_elems:
+            if m["id"] not in vertical_aligned_ids or not m["is_segment"]:
+                continue
+            efl = _elem_ffl_mm(m)
+            if efl is not None and m["lo"][2] <= efl + 50.0 and m["hi"][2] >= efl + clear_h:
+                vertical_ids.add(m["id"])
+
+    # Spatial-indexed stacked-run vertical clearance checks local and global pairs.
     runs = [m for m in dist_elems if stack_h is not None and m["id"] not in vertical_ids]
     cell_sz = 2000.0
     grid = defaultdict(list)
@@ -2547,24 +2694,7 @@ if __name__ == "__main__":
                     break
     headroom_complete = hr_state["complete"] if runs else "not_applicable"
 
-    # Per-storey FFL datum resolution: only use single-storey fallback when model truly has 1 storey!
     datum_missing_elements = 0
-    single_storey_z = (
-        next(iter(storey_z_mm.values()))
-        if (len(all_storeys) == 1 and len(storey_z_mm) == 1)
-        else None
-    )
-
-    def _elem_ffl_mm(m):
-        if ffl_cfg is not None:
-            return float(ffl_cfg)
-        sid = m.get("storey_id")
-        if sid is not None and sid in storey_z_mm:
-            return storey_z_mm[sid]
-        if single_storey_z is not None:
-            return single_storey_z
-        return None
-
     env_raw = {}
     low_elems, upper_viols, plenum_viols = [], [], []
     datum_needed = False
@@ -2600,6 +2730,7 @@ if __name__ == "__main__":
                         "z_range_mm": [round(zmin, 1), round(zmax, 1)],
                         "height_above_ffl_mm": round(zmin - efl, 1),
                         "deficit_mm": round((efl + clear_h) - zmin, 1),
+                        "vertical_drop": m["id"] in vertical_aligned_ids,
                     })
                 if plenum and len(plenum) == 2:
                     z_slab, z_floor = float(plenum[0]), float(plenum[1])
@@ -2867,7 +2998,9 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
     # Native geometry and validation can hang inside ifcopenshell for some
     # models. The parent owns the snapshot and can still publish a report.
     loader = (
-        "import json,sys;"
+        "import sys;"
+        "sys.path=[p for p in sys.path if p not in ('','.')];"
+        "import json;"
         "d=json.load(sys.stdin);"
         "sys.argv=['ifc_worker',json.dumps(d['input'])];"
         "exec(d['script'],{'__name__':'__main__'})"
@@ -2878,10 +3011,10 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
     }
     try:
         result = subprocess.run(
-            [sys.executable, "-P", "-c", loader],
+            [sys.executable, "-c", loader],
             input=json.dumps(job), capture_output=True,
             encoding="utf-8", errors="replace", cwd=snap_tmp,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"},
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1"},
             timeout=max(0.0, deadline - time.monotonic()),
         )
         result.check_returncode()
@@ -2956,6 +3089,7 @@ if root_err:
 root = Path(root_real)
 
 SKIP_DIRS = {"output", "artifacts", ".git", "__pycache__", "node_modules", ".venv", "venv"}
+METADATA_FILES = {".gitkeep", ".gitignore", ".gitattributes", ".ds_store", ".keep"}
 ARCHIVE_PATH_RE = re.compile(
     r"(?:^|/)(?:archive|superseded|cancelled|withdrawn|preliminary|old|obsolete)(?:/|$)",
     re.I,
@@ -3305,9 +3439,11 @@ active_texts = {}
 superseded_texts = {}
 incomplete_active_docs = set()
 excluded_dirs = []
-skipped_symlink_dirs = []
+linked_dirs = []
+visited_dirs = set()
 skipped_hidden_files = 0
 skipped_hidden_samples = []
+skipped_metadata_files = 0
 skipped_binary_files = 0
 skipped_binary_samples = []
 walk_errors = []
@@ -3348,6 +3484,7 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
         if time.monotonic() > deadline:
             timed_out = True
             break
+        visited_dirs.add(os.path.normcase(dirpath))
         kept_dirs = []
         for d in sorted(dirnames):
             total_entries_seen += 1
@@ -3357,9 +3494,9 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                 break
             d_full = Path(dirpath, d)
             d_rel = d_full.relative_to(root).as_posix()
-            if os.path.islink(d_full):
-                skipped_symlink_dirs.append(d_rel)
-            elif d.lower() in SKIP_DIRS or d.startswith("."):
+            if os.path.islink(d_full) or getattr(os.path, "isjunction", lambda path: False)(d_full):
+                linked_dirs.append((d_rel, os.path.normcase(os.path.realpath(d_full))))
+            elif d.lower() in SKIP_DIRS:
                 excluded_dirs.append(d_rel)
             else:
                 kept_dirs.append(d)
@@ -3375,6 +3512,9 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
             if time.monotonic() > deadline:
                 timed_out = True
                 break
+            if fn.lower() in METADATA_FILES or fn.startswith("._"):
+                skipped_metadata_files += 1
+                continue
             if fn.startswith("."):
                 skipped_hidden_files += 1
                 if len(skipped_hidden_samples) < 20:
@@ -3491,6 +3631,8 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                 entry["needs_ocr_pages"] = meta["needs_ocr_pages"]
             inventory.append(entry)
 
+    skipped_symlink_dirs = [rel for rel, target in linked_dirs if target not in visited_dirs]
+    internal_symlink_dirs = [rel for rel, target in linked_dirs if target in visited_dirs]
     inv_complete = (
         not cap_hit
         and not timed_out
@@ -3516,10 +3658,12 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
         "skipped_cap": skipped_cap,
         "skipped_hidden_files": skipped_hidden_files,
         "skipped_hidden_samples": skipped_hidden_samples,
+        "skipped_metadata_files": skipped_metadata_files,
         "skipped_binary_files": skipped_binary_files,
         "skipped_binary_samples": skipped_binary_samples,
         "skipped_symlink_dir_count": len(skipped_symlink_dirs),
         "skipped_symlink_dirs": skipped_symlink_dirs[:40],
+        "internal_symlink_dirs": internal_symlink_dirs[:40],
         "unreadable_files": unreadable_files,
         "walk_error_count": len(walk_errors),
         "walk_errors": walk_errors[:10],
@@ -3556,8 +3700,12 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                         vl = re.sub(r"[\s_\-]+", " ", v.strip().lower())
                         if not vl:
                             return None, 0
-                        # Reject ID/number/index columns for non-clause roles (e.g. 'Doc ID', 'Req #')
-                        if re.search(r"(?:^| )(?:id|no|num|number|#)$", vl) and vl not in ("clause", "section", "ref", "reference"):
+                        # Number labels can name a clause, but are not document IDs or row numbers.
+                        number_suffix = re.search(r"(?:^| )(?:id|no\.?|num\.?|number|#)$|(?<=[a-z])#$", vl)
+                        if number_suffix:
+                            base = vl[:number_suffix.start()].strip()
+                            if base in {"clause", "section", "ref", "reference", "article", "paragraph"}:
+                                return "clause", 2
                             return None, 0
                         if vl in ("document", "source", "source document", "source file", "file", "filename", "document name"):
                             return "document", 2

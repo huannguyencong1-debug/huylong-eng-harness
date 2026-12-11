@@ -53,7 +53,10 @@ def _install_missing_dependency_stubs() -> None:
         self.status_code = status_code
 
     class APIConnectionError(APIError):
-      pass
+
+      def __init__(self, message="Connection error.", *, request=None):
+        super().__init__(message)
+        self.request = request
 
     class APITimeoutError(APIConnectionError):
       pass
@@ -1618,7 +1621,7 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       self.assertEqual(kit_spec.local_only(parsed.model), "")
 
   def test_no_hardcoded_paths_api_keys_or_crlf(self) -> None:
-    hardcoded_path_re = re.compile(r"(?<![A-Za-z])[CD]:[\\/]|/mnt/", re.I)
+    hardcoded_path_re = re.compile(r"(?<![A-Za-z])[CD]:[\\/]|/mnt[/]", re.I)
     api_key_re = re.compile(
         r"(?<![A-Za-z0-9])(?:sk-(?:ant-|proj-)?|hf_|AIza|gh[pousr]_|xox[baprs]-)"
         r"|-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----"
@@ -2534,7 +2537,7 @@ for i, a in enumerate(args):
     elif a.endswith(".xlsx") and not a.startswith("-"):
         infile = Path(a)
 
-if mode == "crash":
+if mode == "crash" or (mode == "perturb_crash" and infile and infile.parent.name == "p_iter"):
     sys.stderr.write("simulated crash\n")
     sys.exit(1)
 if mode == "timeout":
@@ -2557,6 +2560,7 @@ if mode == "drop_sheet":
 # Evaluate basic formulas deterministically (except RAND which is stochastic)
 # and write OOXML cached <v> tags (including t="str" for empty string "").
 vals = {}
+running_totals = {}
 for s in wb.sheetnames:
     ws = wb[s]
     if not hasattr(ws, "iter_rows"):
@@ -2575,7 +2579,11 @@ def _eval_formula(sh, ftxt):
     body = ftxt.lstrip("=").strip()
     up = body.upper()
     if up == "RAND()":
+        if mode == "perturb_value_change":
+            return 0.75 if infile.parent.name == "p_iter" else 0.25
         return random.random()
+    if up == "NOW()":
+        return 42000.0
     if up == "1/0":
         return ("#DIV/0!", "e")
     if up == "BADFUNC(1)":
@@ -2593,6 +2601,17 @@ def _eval_formula(sh, ftxt):
     if m:
         lhs = float(_get(sh, m.group(1)))
         return (float(m.group(3)) if lhs > float(m.group(2)) else float(m.group(4)), "n")
+    m = re.fullmatch(r'IF\((INDEX\(([A-Z]+)(\d*):\2\d*,(\d+)\)|INDIRECT\("([A-Z]+\d+)"\)|(\w+))>0\.5,1,0\)', body, re.I)
+    if m:
+        if m.group(4):
+            row = int(m.group(3) or "1") + int(m.group(4)) - 1
+            val = _get(sh, f"{m.group(2)}{row}")
+        elif m.group(5):
+            val = _get(sh, m.group(5))
+        else:
+            target_sheet, ref = next(wb.defined_names[m.group(6)].destinations)
+            val = _get(target_sheet, ref)
+        return float(val > 0.5)
     m = re.fullmatch(r'IF\(TODAY\(\)>DATE\(2020,1,1\),([A-Z]+\d+)\*([A-Z]+\d+),0\)', body, re.I)
     if m:
         return (float(_get(sh, m.group(1))) * float(_get(sh, m.group(2))), "n")
@@ -2602,7 +2621,26 @@ def _eval_formula(sh, ftxt):
     m = re.fullmatch(r'([A-Za-z0-9_]+)!([A-Z]+\d+)\*(\d+(?:\.\d+)?)', body)
     if m:
         return (float(_get(m.group(1), m.group(2))) * float(m.group(3)), "n")
-    m = re.fullmatch(r'SUM\(([A-Z]+\d+):([A-Z]+\d+)\)', body, re.I)
+    m = re.fullmatch(r'([A-Z]+\d+)\*([A-Z]+\d+)\*([A-Za-z0-9_]+)!(\$?[A-Z]+\$?\d+)', body)
+    if m:
+        return float(_get(sh, m.group(1))) * float(_get(sh, m.group(2))) * float(_get(m.group(3), m.group(4)))
+    m = re.fullmatch(r'([A-Za-z0-9_]+)!([A-Z]+\d+)\*\1!([A-Z]+\d+)', body)
+    if m:
+        return float(_get(m.group(1), m.group(2))) * float(_get(m.group(1), m.group(3)))
+    m = re.fullmatch(r'SUM\(([A-Z]+)(\d+):\1(\d+)\)', body.replace("$", ""), re.I)
+    if m:
+        col, start, end = m.group(1), int(m.group(2)), int(m.group(3))
+        key = (sh, col, start)
+        prev_end, total = running_totals.get(key, (start - 1, 0.0))
+        if prev_end > end:
+            prev_end, total = start - 1, 0.0
+        for i in range(prev_end + 1, end + 1):
+            val = _get(sh, f"{col}{i}")
+            if isinstance(val, (int, float)):
+                total += val
+        running_totals[key] = (end, total)
+        return total
+    m = re.fullmatch(r'SUM\(([A-Z]+\d+):([A-Z]+\d+)\)', body.replace("$", ""), re.I)
     if m:
         ws = wb[sh]
         tot = 0.0
@@ -2616,7 +2654,8 @@ def _eval_formula(sh, ftxt):
 
 # Two passes so dependent formulas (e.g. C2 = IF(B2>0.5,1,0)) see B2=RAND()
 computed = {}
-for _ in range(3):
+for _ in range(1 if mode == "single_pass" else 3):
+    running_totals.clear()
     for s in wb.sheetnames:
         ws = wb[s]
         if not hasattr(ws, "iter_rows"):
@@ -2632,14 +2671,12 @@ for _ in range(3):
                         vals[(s, c.coordinate)] = res
                         computed[(s, c.coordinate)] = (res, "n")
 
-# Save workbook with formulas, then inject cached <v> and t="..." into worksheet XMLs
-tmp_xlsx = outdir / ("_raw_" + infile.name)
-wb.save(tmp_xlsx)
+# Retain the input formulas and inject cached <v> and t="..." into worksheet XMLs.
 import xml.etree.ElementTree as ET
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 ET.register_namespace("", NS)
 sheet_map = {f"xl/worksheets/sheet{i+1}.xml": s for i, s in enumerate(wb.sheetnames)}
-with zipfile.ZipFile(tmp_xlsx, "r") as zin, zipfile.ZipFile(out_xlsx, "w") as zout:
+with zipfile.ZipFile(infile, "r") as zin, zipfile.ZipFile(out_xlsx, "w") as zout:
     for item in zin.infolist():
         data = zin.read(item.filename)
         if item.filename in sheet_map:
@@ -2656,10 +2693,6 @@ with zipfile.ZipFile(tmp_xlsx, "r") as zin, zipfile.ZipFile(out_xlsx, "w") as zo
                     v_el.text = "" if val is None else str(val)
             data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
         zout.writestr(item, data)
-try:
-    tmp_xlsx.unlink()
-except OSError:
-    pass
 '''
   helper_py.write_text(helper_code, encoding="utf-8")
   if os.name == "nt":
@@ -3554,6 +3587,214 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
     )
     self.assertEqual(len(bad["xref_issues"]), 1)
 
+  def test_X09_xlsx_twenty_thousand_running_totals_with_now(self) -> None:
+    import openpyxl
+    import subprocess
+    import time
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      recalc = _make_fake_lo_shim(bin_dir, mode="single_pass")
+      wb = openpyxl.Workbook(write_only=True)
+      rates = wb.create_sheet("Rates")
+      rates.append(["Item", "Rate"])
+      rates.append(["A", 120.0])
+      takeoff = wb.create_sheet("Takeoff")
+      takeoff.append(["Item", "Qty", "Length", "Amount", "Running total", "Report time"])
+      takeoff.append(["Header", None, None, None, None, "=NOW()"])
+      for i in range(3, 20003):
+        takeoff.append(["A", 1 + i % 17, 1.5 + i % 9, f"=B{i}*C{i}*Rates!$B$2", f"=SUM($D$3:D{i})"])
+      raw = root / "long.xlsx"
+      wb.save(raw)
+      cached = root / "cached"
+      subprocess.run([str(recalc), "--outdir", str(cached), str(raw)], check=True, timeout=45)
+      start = time.monotonic()
+      result = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(root), "path": str(cached / raw.name)},
+          env_override={"PATH": str(bin_dir)}, timeout=59,
+      )
+      self.assertLess(time.monotonic() - start, 60)
+      self.assertEqual(result["status"], "ok", result)
+      self.assertEqual(result["formula_count"], 40001)
+      self.assertEqual(result["volatile_or_unstable_formula_count"], 1)
+      self.assertIs(result["propagates"], True)
+
+  def test_X09_volatile_range_reaches_transitive_dependents(self) -> None:
+    import openpyxl
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      recalc = _make_fake_lo_shim(bin_dir, mode="perturb_value_change")
+      wb = openpyxl.Workbook()
+      inputs = wb.active
+      inputs.title = "Inputs"
+      inputs.append(["Parameter", "Value"])
+      inputs.append(["Unused", 10])
+      calc = wb.create_sheet("Results")
+      calc.append(["Sample", "Padding", "Running total", "Flag"])
+      calc.append(["=RAND()", None, "=SUM(A2:B3)", "=IF(C2>0.5,1,0)"])
+      raw = root / "ranges.xlsx"
+      wb.save(raw)
+      cached = root / "cached"
+      subprocess.run([str(recalc), "--outdir", str(cached), str(raw)], check=True)
+      result = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(root), "path": str(cached / raw.name)},
+          env_override={"PATH": str(bin_dir)},
+      )
+      self.assertEqual(result["volatile_or_unstable_formula_count"], 3, result)
+      self.assertIs(result["propagates"], False)
+
+  def test_X09_large_rectangles_return_truncation_report(self) -> None:
+    import openpyxl
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      wb = openpyxl.Workbook()
+      sheet = wb.active
+      sheet.append(["=NOW()"])
+      for _ in range(1000):
+        sheet.append(["=COUNT(B2:XFC1048575)"])
+      raw = root / "large_rectangles.xlsx"
+      wb.save(raw)
+      result = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(root), "path": str(raw)},
+          env_override={"PATH": str(root / "empty")},
+      )
+      self.assertEqual(result["status"], "incomplete", result)
+      self.assertEqual(result["volatile_closure"], "truncated")
+      self.assertIsNone(result["propagates"])
+      self.assertTrue(result["tool_errors"])
+
+  def test_X10_xlsx_opaque_volatile_does_not_prove_propagation(self) -> None:
+    import openpyxl
+    import subprocess
+    from openpyxl.workbook.defined_name import DefinedName
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      recalc = _make_fake_lo_shim(bin_dir, mode="perturb_value_change")
+      cases = (
+          ("wholecol", "INDEX(B:B,2)"), ("bounded", "INDEX(B2:B4,1)"),
+          ("indirect", 'INDIRECT("B2")'), ("definedname", "Sample"),
+      )
+      for label, expr in cases:
+        for proven in (False, True):
+          with self.subTest(label=label, proven=proven):
+            wb = openpyxl.Workbook()
+            inputs = wb.active
+            inputs.title = "Inputs"
+            inputs.append(["Parameter", "Value"])
+            inputs.append(["Qty", 10])
+            calc = wb.create_sheet("Calc")
+            calc.append(["Item", "Sample", "Flag", "Verified"])
+            calc.append(["A", "=RAND()", f"=IF({expr}>0.5,1,0)", "=Inputs!B2*2" if proven else None])
+            if label == "definedname":
+              wb.defined_names.add(DefinedName("Sample", attr_text="Calc!$B$2"))
+            raw = root / f"{label}_{proven}.xlsx"
+            wb.save(raw)
+            cached = root / "cached"
+            subprocess.run([str(recalc), "--outdir", str(cached), str(raw)], check=True)
+            result = _run_embedded_script(
+                audit_tools._XLSX_LIVE_SCRIPT,
+                {"allowed_root": str(root), "path": str(cached / raw.name)},
+                env_override={"PATH": str(bin_dir)},
+            )
+            self.assertEqual(result["status"], "ok" if proven else "incomplete", result)
+            self.assertIs(result["propagates"], True if proven else None)
+
+  def test_X11_xlsx_perturbation_failure_is_a_tool_error(self) -> None:
+    import openpyxl
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      recalc = _make_fake_lo_shim(bin_dir)
+      wb = openpyxl.Workbook()
+      takeoff = wb.active
+      takeoff.title = "Takeoff"
+      takeoff.append(["Qty", "Rate", "Amount"])
+      takeoff.append([10, 2, "=A2*B2"])
+      unused = root / "raw.xlsx"
+      wb.save(unused)
+      cached = root / "cached"
+      subprocess.run([str(recalc), "--outdir", str(cached), str(unused)], check=True)
+      cfg = {"allowed_root": str(root), "path": str(cached / unused.name)}
+      env = {"PATH": str(bin_dir)}
+      normal = _run_embedded_script(audit_tools._XLSX_LIVE_SCRIPT, cfg, env_override=env)
+      self.assertEqual(normal["status"], "ok", normal)
+      self.assertIs(normal["propagates"], True)
+      _make_fake_lo_shim(bin_dir, mode="perturb_crash")
+      broken = _run_embedded_script(audit_tools._XLSX_LIVE_SCRIPT, cfg, env_override=env)
+      self.assertEqual(broken["status"], "incomplete", broken)
+      self.assertTrue(broken["tool_errors"])
+      self.assertEqual(broken["non_propagating_sheets"], [])
+      self.assertEqual(broken["untested_sheets"], ["Takeoff"])
+      self.assertIsNone(broken["propagates"])
+
+  def test_X15_xlsx_total_named_input_and_static_result(self) -> None:
+    import openpyxl
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      recalc = _make_fake_lo_shim(bin_dir)
+      wb = openpyxl.Workbook()
+      inputs = wb.active
+      inputs.title = "Inputs"
+      inputs.append(["Parameter", "Value"])
+      inputs.append(["Unit cost", 55])
+      inputs.append(["Total floor area (m2)", 1200])
+      est = wb.create_sheet("Estimate")
+      est.append(["Item", "Value"])
+      est.append(["Building cost", "=Inputs!B2*Inputs!B3"])
+      cached = root / "cached"
+      for static_total in (False, True):
+        with self.subTest(static_total=static_total):
+          if static_total:
+            est.append(["Total", 66000])
+          raw = root / f"estimate_{static_total}.xlsx"
+          wb.save(raw)
+          subprocess.run([str(recalc), "--outdir", str(cached), str(raw)], check=True)
+          result = _run_embedded_script(
+              audit_tools._XLSX_LIVE_SCRIPT,
+              {"allowed_root": str(root), "path": str(cached / raw.name)},
+              env_override={"PATH": str(bin_dir)},
+          )
+          self.assertEqual(result["hardcoded_total_count"], int(static_total), result)
+          self.assertEqual(result["status"], "issues_found" if static_total else "ok", result)
+          self.assertTrue(result["propagates"])
+
+  def test_X12_csi_correct_titles_in_uppercase_prose(self) -> None:
+    toc = {
+        "26 05 26": "GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS",
+        "26 05 19": "INSULATED WIRE AND CABLE",
+        "26 05 27": "GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS AND EQUIPMENT",
+    }
+    for text in (
+        "GROUND EQUIPMENT PER SECTION 26 05 26 GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS AS SPECIFIED.",
+        "See Section 26 05 26 GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS AND Section 26 05 19 INSULATED WIRE AND CABLE.",
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(audit_tools.audit_csi_spec_paragraphs([text], project_toc=toc)["xref_issues"], [])
+    for title in ("GROUNDING AND WRONG THING", toc["26 05 27"]):
+      with self.subTest(title=title):
+        res = audit_tools.audit_csi_spec_paragraphs([f"See Section 26 05 26 {title}."], project_toc=toc)
+        self.assertEqual(len(res["xref_issues"]), 1, res)
+
   def test_V20_UV3_13_xlsx_live_script_end_to_end_and_drop_sheet(self) -> None:
     import openpyxl as _openpyxl
     import subprocess as _sub
@@ -3713,6 +3954,17 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
     self.assertTrue(any("568.1" in x for x in r2["cited_not_listed"]), r2)
     self.assertTrue(any("607" in x for x in r2["cited_not_listed"]), r2)
 
+  def test_X13_nema_enclosure_types_and_publications(self) -> None:
+    refs = [
+        "1.1 REFERENCES",
+        "NEMA 250 Enclosures for Electrical Equipment",
+        "2.1 PRODUCTS",
+        "Per NEMA 250: NEMA 7, NEMA 8, NEMA 9, NEMA 10, NEMA 3RX, NEMA 4X, and NEMA 12.",
+    ]
+    bad = audit_tools.audit_csi_spec_paragraphs(refs[:3] + ["Comply with NEMA 250 and NEMA PB 1."])
+    self.assertEqual(bad["cited_not_listed"], ["NEMA PB 1"])
+    self.assertEqual(audit_tools.audit_csi_spec_paragraphs(refs)["cited_not_listed"], [])
+
   def test_V23_UV3_09_ufc_u2011_and_nobreak_hyphen(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       tp = pathlib.Path(tmp)
@@ -3762,8 +4014,11 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
       body = (
           "<w:p><w:r><w:t>PART 1 GENERAL</w:t></w:r></w:p>"
           "<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>REFERENCES</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>NATIONAL ELECTRICAL MANUFACTURERS ASSOCIATION (NEMA)</w:t></w:r></w:p>"
           "<w:p><w:r><w:t>NEMA PB 1 Panelboards</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>NATIONAL FIRE PROTECTION ASSOCIATION (NFPA)</w:t></w:r></w:p>"
           "<w:p><w:r><w:t>NFPA 70 National Electrical Code</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>UNDERWRITERS LABORATORIES (UL)</w:t></w:r></w:p>"
           "<w:p><w:r><w:t>UL 489 Circuit Breakers</w:t></w:r></w:p>"
           "<w:p><w:r><w:t>UL 67 Panelboards</w:t></w:r></w:p>"
           "<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>SUBMITTALS</w:t></w:r></w:p>"
@@ -3803,6 +4058,19 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
     self.assertTrue(res_var["has_references_article"])
     self.assertEqual(res_var["listed_count"], 1)
     self.assertEqual(res_var["submittal_items_checked"], 1)
+
+  def test_X14_standards_in_a_following_article_are_not_listed(self) -> None:
+    res = audit_tools.audit_csi_spec_paragraphs([
+        "REFERENCES",
+        "UNDERWRITERS LABORATORIES (UL)",
+        "UL 67 Panelboards",
+        "SUBMITTALS",
+        "UL 489 Circuit Breakers",
+        "PRODUCTS",
+        "Comply with UL 67 and UL 489.",
+    ])
+    self.assertEqual(res["listed_count"], 1, res)
+    self.assertEqual(res["cited_not_listed"], ["UL 489"], res)
 
   def test_V26_UV3_12_docx_opc_rels_nonstandard_part_name(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -3932,15 +4200,38 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
     self.assertNotIn("four built-in tools", eng_src)
 
   def test_K1_no_dev_traces_in_archive_regex_or_ifc_defaults(self) -> None:
+    import ast
+
     body = audit_tools._CORPUS_SCAN_BODY
     self.assertNotIn("other_" + "agencies", body.lower())
     self.assertNotIn("record_" + "fy", body.lower())
-    # inspect_ifc_3d defaults must not hardcode dev-specific 2600 / 300 / 2.0 thresholds
-    ifc_tool = next(t for t in audit_tools.AUDIT_TOOLS if t["function"]["name"] == "inspect_ifc_3d")
-    props = ifc_tool["function"]["parameters"]["properties"]
-    self.assertNotIn("2600", props["clear_height_min_mm"]["description"])
-    self.assertNotIn("300", props["stack_headroom_min_mm"]["description"])
-    self.assertNotIn("2.0", props["clash_tolerance_mm"]["description"])
+    worker = ast.parse(audit_tools._IFC_3D_WORKER)
+    # Execute the worker through configuration, before importing optional IFC libraries.
+    cfg_index = next(i for i, node in enumerate(worker.body) if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "worker_input" for t in node.targets))
+    stop = next(i for i, node in enumerate(worker.body[cfg_index:], cfg_index) if isinstance(node, ast.Try))
+    preamble = compile(ast.Module(body=worker.body[:stop], type_ignores=[]), "<IFC configuration>", "exec")
+
+    bash = mock.AsyncMock(return_value="{}")
+    fake = types.SimpleNamespace(
+        session=types.SimpleNamespace(workdir="/app"), path=lambda name: "/app/" + name, bash=bash,
+    )
+    for supplied, expected in (
+        ({}, (1.0, None, None)),
+        ({"clash_tolerance_mm": 0.5, "clear_height_min_mm": 2150, "stack_headroom_min_mm": 150},
+         (0.5, 2150.0, 150.0)),
+    ):
+      with self.subTest(supplied=supplied):
+        asyncio.run(audit_tools.run_audit_tool(fake, "inspect_ifc_3d", {"ifc_path": "model.ifc", **supplied}))
+        command = bash.await_args.args[0]
+        cfg = json.loads(base64.b64decode(command.splitlines()[1]))["cfg"]
+        keys = ("clash_tolerance_mm", "clear_height_min_mm", "stack_headroom_min_mm")
+        self.assertEqual(tuple(cfg[key] for key in keys), expected)
+        worker_input = {"cfg": supplied, "snapshot": "model.ifc", "report": {}}
+        with mock.patch.object(sys, "argv", ["worker", json.dumps(worker_input)]):
+          ns: dict = {}
+          exec(preamble, ns)
+        self.assertEqual((ns["tol_mm"], ns["clear_h"], ns["stack_h"]), expected)
 
 
 _HAS_IFCOPENSHELL = importlib.util.find_spec("ifcopenshell") is not None
@@ -4026,13 +4317,21 @@ class RealFsSession:
         return {"exit_code": 124, "output": "timed out", "timed_out": True}
 
     # Run the same container Python payload natively on Windows.
-    clean_cmd = re.sub(r"^(?:PYTHONDONTWRITEBYTECODE=1\s+)+", "", command.strip())
+    shell_export = "export PYTHONDONTWRITEBYTECODE=1;"
+    exported = command.startswith(shell_export)
+    clean_cmd = command[len(shell_export):] if exported else command
+    clean_cmd = re.sub(r"^(?:PYTHONDONTWRITEBYTECODE=1\s+)+", "", clean_cmd.strip())
     if clean_cmd.startswith("rm -rf -- "):
       target = clean_cmd[len("rm -rf -- "):].strip().strip("'\"")
       if self._snap_root:
         target = target.replace("/tmp/.hl_snap_", self._snap_root.replace("\\", "/").rstrip("/") + "/.hl_snap_")
       shutil.rmtree(target, ignore_errors=True)
       return {"exit_code": 0, "output": "", "timed_out": False}
+    cwd = self.workdir
+    compound = re.fullmatch(r"cd ([\w./-]+)\s+&&\s+(python3 -c .*)", clean_cmd, re.S)
+    if compound:
+      cwd = str(pathlib.Path(cwd) / compound[1])
+      clean_cmd = compound[2]
     legacy = re.fullmatch(r'python3 -c "(.*)"', clean_cmd, re.S)
     if legacy:
       shell_args = ["python3", "-c", legacy.group(1).replace("\\\\n", "\\n")]
@@ -4043,9 +4342,14 @@ class RealFsSession:
         snap_prefix = self._snap_root.replace("\\", "/").rstrip("/") + "/.hl_snap_"
         shell_args = [arg.replace("/tmp/.hl_snap_", snap_prefix) for arg in shell_args]
       try:
+        child_env = os.environ.copy()
+        child_env.pop("PYTHONDONTWRITEBYTECODE", None)
+        if exported:
+          child_env["PYTHONDONTWRITEBYTECODE"] = "1"
         r = _sub.run(
             [sys.executable, *shell_args[1:]],
-            cwd=self.workdir,
+            cwd=cwd,
+            env=child_env,
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -4292,7 +4596,8 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
     v_bad1 = serve._parse_audit_verdict("VERDICT: PASS\nHowever, check X still failed.", completed=True, round_num=1)
     self.assertNotEqual(v_bad1.status, "PASS")
     v_bad2 = serve._parse_audit_verdict("VERDICT: PASS\n1. [CRITICAL-SAFETY] FOS=1.2", completed=True, round_num=1)
-    self.assertEqual(v_bad2.status, "INCONCLUSIVE")
+    self.assertEqual(v_bad2.status, "FIX")
+    self.assertTrue(v_bad2.critical_tags)
 
   def test_R4_V01_open_consistency_numbered_item_blocks_pass(self) -> None:
     # B3: open numbered [CONSISTENCY] item without RESOLVED before VERDICT: PASS must NOT pass
@@ -4781,10 +5086,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
         self.assertTrue(bool(os.stat(run_sh).st_mode & 0o111), "run.sh lost executable permission after restore!")
 
   def test_W07_UV1_07_stream_keeps_completed_turn_on_api_connection_error(self) -> None:
-    sess = _FakeSession(time_left_sec=3600.0)
-    ag = engine.Agent(sess)
-    ag.messages = [{"role": "user", "content": "answer"}]
-    calls = {"n": 0}
+    from httpx import Request
 
     class _FakeChunk:
       def __init__(self, text=None, finish=None):
@@ -4792,31 +5094,34 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
         delta = types.SimpleNamespace(content=text, reasoning_content=None, reasoning=None, tool_calls=None)
         self.choices = [types.SimpleNamespace(delta=delta, finish_reason=finish)]
 
-    async def _gen_tail_drop():
-      yield _FakeChunk(text="final answer", finish=None)
-      yield _FakeChunk(text=None, finish="stop")
-      message = "connection dropped after finish_reason"
-      try:
-        error = engine.openai.APIConnectionError(message=message, request=mock.Mock())
-      except TypeError:
-        error = engine.openai.APIConnectionError(message)
-      raise error
+    async def _dropped_stream(finish_first):
+      yield _FakeChunk(text="original", finish=None)
+      if finish_first:
+        yield _FakeChunk(finish="stop")
+      raise engine.openai.APIConnectionError(
+          message="connection dropped",
+          request=Request("POST", "https://example.invalid/v1/chat/completions"),
+      )
 
-    async def _fake_create(**kwargs):
-      calls["n"] += 1
-      return _gen_tail_drop()
+    async def _replayed_stream():
+      yield _FakeChunk(text="retry", finish="stop")
 
-    fake_client = types.SimpleNamespace(
-        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_fake_create))
-    )
-    with (
-        mock.patch.object(engine, "client", fake_client),
-        mock.patch.object(engine.asyncio, "sleep", new=mock.AsyncMock()),
-    ):
-      reply = asyncio.run(ag.complete())
-    self.assertEqual(calls["n"], 1, f"Completed turn was discarded and retried ({calls['n']} requests)!")
-    self.assertEqual(reply.text, "final answer")
-    self.assertEqual(reply.finish, "stop")
+    for finish_first in (True, False):
+      with self.subTest(finish_first=finish_first):
+        ag = engine.Agent(_FakeSession(time_left_sec=3600.0))
+        ag.messages = [{"role": "user", "content": "answer"}]
+        create = mock.AsyncMock(side_effect=[_dropped_stream(finish_first), _replayed_stream()])
+        fake_client = types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+        )
+        with (
+            mock.patch.object(engine, "client", fake_client),
+            mock.patch.object(engine.asyncio, "sleep", new=mock.AsyncMock()),
+        ):
+          reply = asyncio.run(ag.complete())
+        self.assertEqual(create.await_count, 1 if finish_first else 2)
+        self.assertEqual(reply.text, "original" if finish_first else "retry")
+        self.assertEqual(reply.finish, "stop")
 
   def test_W09_UV1_09_e3_shared_retry_after_across_complete_compact_finish(self) -> None:
     class RateLimit(engine.openai.APIStatusError):
@@ -5432,6 +5737,118 @@ class TestIfcLive(unittest.TestCase):
       self.assertAlmostEqual(c0["overlap_depth_mm"], 5.0, delta=0.5)
       self.assertIn(c0.get("clash_type"), ("pierce", "protrusion", "collision", "aabb_overlap_unconfirmed"))
 
+  def test_X04_through_thin_plate_fails_while_shallow_overlap_passes(self) -> None:
+    plates = [
+        {"cls": "IfcPlate", "name": "Deck", "lo_mm": (0, 0, 3500), "hi_mm": (3000, 3000, 3501)},
+        {"cls": "IfcPlate", "name": "Sheet", "lo_mm": (0, 5000, 2500), "hi_mm": (3000, 5001.5, 4000)},
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      path = root / "thin_elements.ifc"
+      for crossing in (False, True):
+        with self.subTest(crossing=crossing):
+          _build_ifc_box_model(
+              path,
+              elements=plates + [
+                  {"cls": "IfcPipeSegment", "name": "Pipe", "lo_mm": (1000, 1000, 3000),
+                   "hi_mm": (1100, 1100, 4000 if crossing else 3500.5)},
+                  {"cls": "IfcDuctSegment", "name": "Duct", "lo_mm": (1000, 4000, 3000),
+                   "hi_mm": (1300, 6000 if crossing else 5000.5, 3300)},
+              ],
+          )
+          report = _run_embedded_script(
+              audit_tools._IFC_3D_SCRIPT,
+              {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 2},
+          )
+          self.assertEqual(self._eval_k05_contract(report)[0], "FAIL" if crossing else "PASS", report)
+          clashes = report["bvh_penetration_clashes"]
+          self.assertEqual(len(clashes), 2 if crossing else 0, report)
+          if crossing:
+            self.assertEqual({c["clash_type"] for c in clashes}, {"pierce"})
+            self.assertEqual(sorted(c["overlap_depth_mm"] for c in clashes), [1.0, 1.5])
+
+  def test_X05_full_height_riser_passes_but_vertical_drops_and_valves_fail(self) -> None:
+    compliant = [
+        {"cls": "IfcPipeSegment", "name": "FloorRiser", "lo_mm": (0, 0, 0), "hi_mm": (100, 100, 3500)},
+        {"cls": "IfcPipeSegment", "name": "HighMain", "lo_mm": (1000, 0, 3000), "hi_mm": (6000, 150, 3150)},
+    ]
+    drops = [
+        {"cls": "IfcDuctSegment", "name": "DuctDrop", "lo_mm": (0, 3000, 1700), "hi_mm": (400, 3400, 3000)},
+        {"cls": "IfcPipeFitting", "name": "HangingFitting", "lo_mm": (0, 1000, 1800), "hi_mm": (150, 1150, 2000)},
+        {"cls": "IfcValve", "name": "HangingValve", "lo_mm": (0, 2000, 1800), "hi_mm": (150, 2150, 2000)},
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+      path = pathlib.Path(tmp) / "vertical_services.ifc"
+      for failures in ([], drops):
+        with self.subTest(failures=bool(failures)):
+          _build_ifc_box_model(path, storeys=[("Level 1", 0)], elements=compliant + failures)
+          report = _run_embedded_script(
+              audit_tools._IFC_3D_SCRIPT,
+              {"allowed_root": tmp, "ifc_path": str(path), "clear_height_min_mm": 2600},
+          )
+          self.assertEqual(self._eval_k05_contract(report)[0], "FAIL" if failures else "PASS", report)
+          self.assertEqual({v.split(":")[-1] for v in report["vertical_runs"]}, {"FloorRiser"})
+          self.assertEqual(
+              {v["elem"].split(":")[-1] for v in report["clear_height_band_elements"]},
+              {spec["name"] for spec in failures},
+          )
+
+  def test_X06_building_faces_pass_but_mep_contacts_fail(self) -> None:
+    architecture = [
+        {"cls": "IfcSlab", "lo_mm": (0, 0, -200), "hi_mm": (6000, 6000, 0)},
+        {"cls": "IfcWall", "lo_mm": (0, 0, 0), "hi_mm": (6000, 200, 3000)},
+        {"cls": "IfcRoof", "lo_mm": (0, 0, 3000), "hi_mm": (6000, 6000, 3200)},
+        {"cls": "IfcCovering", "lo_mm": (300, 300, 0), "hi_mm": (2300, 2300, 20)},
+        {"cls": "IfcStair", "lo_mm": (3000, 3000, 0), "hi_mm": (4000, 5000, 1500)},
+        {"cls": "IfcRailing", "lo_mm": (3000, 3000, 1500), "hi_mm": (3050, 5000, 2500)},
+        {"cls": "IfcCurtainWall", "lo_mm": (0, 200, 0), "hi_mm": (3000, 300, 3000)},
+    ]
+    pipe = {"cls": "IfcPipeSegment", "name": "UnexpectedContact", "lo_mm": (4000, 200, 2000),
+            "hi_mm": (4200, 2200, 2200)}
+    with tempfile.TemporaryDirectory() as tmp:
+      path = pathlib.Path(tmp) / "building_faces.ifc"
+      for contact in (False, True):
+        with self.subTest(mep_contact=contact):
+          _build_ifc_box_model(path, elements=architecture + ([pipe] if contact else []))
+          report = _run_embedded_script(audit_tools._IFC_3D_SCRIPT, {"allowed_root": tmp, "ifc_path": str(path)})
+          self.assertEqual(self._eval_k05_contract(report)[0], "FAIL" if contact else "PASS", report)
+          self.assertGreaterEqual(report["structural_contacts_count"], 8, report)
+          self.assertEqual(report["bvh_touching_collision_count"], int(contact), report)
+          if contact:
+            self.assertEqual(report["bvh_touching_by_class_pair"], {"IfcPipeSegment x IfcWall": 1})
+
+  def test_X07_worker_launches_with_legacy_python_options_and_ignores_snapshot_imports(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      shim = root / "shim"
+      shim.mkdir()
+      # Emulate pre-3.11 CLI semantics while executing the real native worker.
+      (shim / "sitecustomize.py").write_text(
+          "import pathlib, subprocess\n"
+          "original_run = subprocess.run\n"
+          "def legacy_run(argv, **kwargs):\n"
+          "    if 'cwd' not in kwargs or 'input' not in kwargs:\n"
+          "        return original_run(argv, **kwargs)\n"
+          "    if '-P' in argv:\n"
+          "        raise subprocess.CalledProcessError(2, argv)\n"
+          "    kwargs['env'].pop('PYTHONSAFEPATH', None)\n"
+          "    pathlib.Path(kwargs['cwd'], 'numpy.py').write_text('raise RuntimeError(42)\\n')\n"
+          "    return original_run(argv, **kwargs)\n"
+          "subprocess.run = legacy_run\n",
+          encoding="utf-8",
+      )
+      path = root / "legacy.ifc"
+      _build_ifc_box_model(path, elements=[{"cls": "IfcSlab", "lo_mm": (0, 0, 0), "hi_mm": (2000, 2000, 100)}])
+      cfg = {"allowed_root": tmp, "ifc_path": str(path)}
+      report = _run_embedded_script(audit_tools._IFC_3D_SCRIPT, cfg, env_override={"PYTHONPATH": str(shim)})
+      self.assertEqual(report["geometry_status"], "complete", report)
+      self.assertEqual(report["status"], "ok", report)
+
+      path.write_text("invalid IFC", encoding="utf-8")
+      malformed = _run_embedded_script(audit_tools._IFC_3D_SCRIPT, cfg, env_override={"PYTHONPATH": str(shim)})
+      self.assertEqual(malformed["status"], "error", malformed)
+      self.assertIn("ifcopenshell.open failed", malformed["error"])
+
   def test_W18_UV2_06_open_profile_timeout_emits_incomplete_json(self) -> None:
     import hashlib
 
@@ -5659,9 +6076,30 @@ class TestK05Recipes(unittest.TestCase):
       body += f"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
       pdf.write_bytes(body)
       summary = ns["extract_pdf_summary"](str(pdf))
-      self.assertEqual(summary["pages"], 1)
-      self.assertEqual(summary["nonempty_pages"], 1)
-      self.assertIn("Design brief", summary["texts"][0])
+      self.assertEqual(summary, {"pages": 1, "tables": 0, "nonempty_pages": 1})
+      blank = base / "blank.pdf"
+      blank.write_bytes(body.replace(b"Design brief", b" " * len(b"Design brief")))
+      self.assertEqual(ns["extract_pdf_summary"](str(blank)), {"pages": 1, "tables": 0, "nonempty_pages": 0})
+
+  def test_X08_k05_pdf_summary_distinguishes_text_from_blank_pages(self) -> None:
+    docx = types.ModuleType("docx")
+    docx.Document = mock.Mock()
+    pdfplumber = types.ModuleType("pdfplumber")
+    pdfplumber.open = mock.MagicMock()
+    pages = [
+        types.SimpleNamespace(extract_text=lambda: "Design brief", extract_tables=lambda: [["A"]]),
+        types.SimpleNamespace(extract_text=lambda: " ", extract_tables=list),
+        types.SimpleNamespace(extract_text=lambda: None, extract_tables=list),
+    ]
+    pdfplumber.open.return_value.__enter__.return_value = types.SimpleNamespace(pages=pages)
+    ns: dict = {}
+    block = next(b for b in self._extract_k05_blocks() if "def extract_pdf_summary" in b)
+    with mock.patch.dict(sys.modules, {"docx": docx, "pdfplumber": pdfplumber}):
+      exec(block, ns)
+    self.assertEqual(
+        ns["extract_pdf_summary"]("illustration.pdf"),
+        {"pages": 3, "tables": 1, "nonempty_pages": 1},
+    )
 
   def test_W20_UV2_08_k05_optimize_and_verify_serialized_float_and_decimal(self) -> None:
     from decimal import Decimal
@@ -5821,6 +6259,417 @@ class TestK05Recipes(unittest.TestCase):
         self.assertEqual(data.active["B4"].value, 6)
       finally:
         data.close()
+
+
+class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
+  def test_X16_page_headings_are_not_measurements(self) -> None:
+    cases = (
+        ("[p.3] 3.2 Concrete Cover\nProvide 40 mm.", "3.2", "40 mm", None),
+        ("3.2 In-Place Concrete\nProvide 40 mm.", "3.2", "40 mm", None),
+        ("6.1 W-Shapes\nUse 50 ksi.", "6.1", "50 ksi", None),
+        ("2.3 A/E Responsibilities\nReply in 10 days.", "2.3", "10 days", None),
+        ("5.2 Min. Concrete Cover\nProvide 40 mm.", "5.2", "40 mm", None),
+        ("4.4 S-Shapes and Channels\nUse 36 ksi.", "4.4", "36 ksi", None),
+        ("[p.3] 3.2 m minimum.", "3.2", "3.2 m", "WEAK_CLAUSE_MATCH"),
+        ("[p.7] 3.2 Concrete Cover\nProvide 40 mm.", "3.2", "7 bolts", "CROSS_CLAUSE_VALUE_MISMATCH"),
+    )
+    for doc, clause, value, error in cases:
+      with self.subTest(doc=doc):
+        row = {"document": "spec.pdf", "clause": clause, "requirement": "Design rule", "value": value}
+        result = audit_tools.audit_register_rows([row], {"spec.pdf": doc.lower()})
+        self.assertEqual(result["rows_verified"], int(error is None))
+        if error:
+          self.assertIn(error, result["precision_counts_by_code"])
+
+  def test_X17_register_column_roles(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      (root / "scope.txt").write_text("Section 4.2 Cover\nProvide 40 mm.\n", encoding="utf-8")
+      register = root / "register.csv"
+      cfg = {"allowed_root": tmp, "root_dir": tmp, "register_path": str(register)}
+      for header in ("Clause No", "Section Number", "Clause #", "Ref No", "Clause No.", "Req #"):
+        with self.subTest(header=header):
+          register.write_text(
+              f"Doc ID,Document,{header},Requirement,Value\nA1,scope.txt,4.2,Cover,40 mm\n",
+              encoding="utf-8",
+          )
+          result = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
+          audit = result["register_audit"]
+          if header == "Req #":
+            self.assertEqual(result["status"], "issues_found")
+            self.assertIn("Required CSV header 'clause' not detected", audit["schema_warnings"])
+          else:
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(audit["active_file_coverage_pct"], 100.0)
+            self.assertEqual(audit["schema_warnings"], [])
+
+  def test_X18_metadata_and_hidden_documents(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      for metadata in (".gitkeep", ".DS_Store", ".gitignore", "__MACOSX/._scope.pdf"):
+        path = root / metadata
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x00\x01")
+      addenda = root / ".addenda"
+      addenda.mkdir()
+      (addenda / "update.txt").write_text("Section 4.2 Cover\nProvide 40 mm.\n", encoding="utf-8")
+      cfg = {"allowed_root": tmp, "root_dir": tmp}
+      clean = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
+      self.assertTrue(clean["inventory_complete"])
+      self.assertEqual(clean["skipped_metadata_files"], 4)
+      self.assertIn(".addenda/update.txt", clean["all_scanned_files"])
+      (addenda / ".unclassified").write_text("Unreviewed instruction.", encoding="utf-8")
+      incomplete = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
+      self.assertFalse(incomplete["inventory_complete"])
+      self.assertIn(".addenda/.unclassified", incomplete["skipped_hidden_samples"])
+
+  def test_X18_internal_link_is_alias_external_link_blocks_absence(self) -> None:
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+      root = pathlib.Path(tmp)
+      specs = root / "specs"
+      specs.mkdir()
+      (specs / "scope.txt").write_text("Section 4.2 Cover\nProvide 40 mm.\n", encoding="utf-8")
+      for name, target in (("inside", specs), ("outside", pathlib.Path(outside))):
+        try:
+          (root / name).symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+          if os.name != "nt":
+            self.skipTest(f"directory symlinks unavailable: {exc}")
+          junction = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(root / name), str(target)],
+                                    capture_output=True, timeout=10)
+          if junction.returncode != 0:
+            self.skipTest("directory links and junctions unavailable")
+      cfg = {"allowed_root": tmp, "root_dir": tmp}
+      blocked = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
+      self.assertFalse(blocked["inventory_complete"])
+      self.assertEqual(blocked["skipped_symlink_dirs"], ["outside"])
+      outside_link = root / "outside"
+      if outside_link.is_symlink():
+        outside_link.unlink()
+      else:
+        outside_link.rmdir()
+      clean = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
+      self.assertTrue(clean["inventory_complete"])
+      self.assertEqual(clean["all_scanned_files"], ["specs/scope.txt"])
+
+  def test_X19_readme_states_regression_only_rollback(self) -> None:
+    readme = (HARNESS_DIR / "README.md").read_text(encoding="utf-8")
+    self.assertIn("confirmed `REGRESSION:`", readme)
+    self.assertNotIn("rolling back if recheck does not confirm", readme)
+    for path in ("/filesystem", "/app/output", "/app/tools/.apps_data"):
+      self.assertIn(f"`{path}`", readme)
+
+  def test_X22_spreadsheet_fallback_contract_distinguishes_tool_and_workbook(self) -> None:
+    checklist = (HARNESS_DIR / "knowledge/06_independent_safety_audit_checklist.md").read_text(encoding="utf-8")
+    for instructions in (prompts.ENGINEER_SYSTEM, prompts.AUDITOR_SYSTEM, checklist):
+      with self.subTest(role=instructions[:60]):
+        self.assertIn('libreoffice_status == "missing"', instructions)
+        self.assertIn("with Python", instructions)
+        self.assertIn("UNVERIFIED (reason)", instructions)
+        self.assertIn("genuine workbook defects", instructions)
+
+  @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "openpyxl required")
+  def test_X22_missing_libreoffice_keeps_native_error_detection(self) -> None:
+    from openpyxl import Workbook
+
+    discovery = 'lo_bin = shutil.which("libreoffice") or shutil.which("soffice")'
+    self.assertIn(discovery, audit_tools._XLSX_LIVE_SCRIPT)
+    script = audit_tools._XLSX_LIVE_SCRIPT.replace(discovery, "lo_bin = None", 1)
+    with tempfile.TemporaryDirectory() as tmp:
+      path = pathlib.Path(tmp) / "register.xlsx"
+      cfg = {"allowed_root": tmp, "path": str(path), "require_live_formulas": False}
+      book = Workbook()
+      book.active["A1"] = 21
+      book.save(path)
+      clean = _run_embedded_script(script, cfg)
+      self.assertEqual(clean["libreoffice_status"], "missing")
+      self.assertEqual(clean["status"], "ok")
+      book.active["A1"] = "#REF!"
+      book.save(path)
+      bad = _run_embedded_script(script, cfg)
+      self.assertEqual(bad["libreoffice_status"], "missing")
+      self.assertEqual(bad["status"], "issues_found")
+      self.assertGreater(bad["excel_error_count"], 0)
+
+  def test_X23_assumed_threshold_is_explicit_and_still_enforced(self) -> None:
+    handbook = (HARNESS_DIR / "knowledge/05_units_codes_python_recipes.md").read_text(encoding="utf-8")
+    self.assertIn("label the basis `ASSUMED`", handbook)
+    recipe = re.findall(r"```python\n(.*?)```", handbook, re.S)[-1]
+    ns = {"compute_fos": lambda cand, mode: cand["fos"], "compute_max_dcr": lambda cand: 0.5}
+    exec(compile(recipe, "<safety recipe>", "exec"), ns)
+    safety = ns["hard_safety_violations"]
+    env = {"required_modes": {"sliding"}, "bounds": {"fos": (0.0, 4.0)}}
+    self.assertEqual(safety({"fos": 1.5}, fos_min_by_mode={"sliding": 1.5}, **env), [])
+    self.assertTrue(safety({"fos": 1.4}, fos_min_by_mode={"sliding": 1.5}, **env))
+    self.assertTrue(safety({"fos": 1.5}, fos_min_by_mode={}, **env))
+
+  def test_X24_structural_handbook_uses_aci_moment_term(self) -> None:
+    handbook = (HARNESS_DIR / "knowledge/01_structural_engineering.md").read_text(encoding="utf-8")
+    provision = next(line for line in handbook.splitlines() if "seismic shear `phi = 0.60`" in line)
+    self.assertIn("nominal moment strength", provision)
+    self.assertNotIn("nominal flexural strength", provision)
+
+
+class TestV36AuditRound2(unittest.TestCase):
+  def _solve(self, session, complete):
+    with (
+        mock.patch.object(serve.PhaseAgent, "complete", complete),
+        mock.patch.object(engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")),
+    ):
+      return asyncio.run(serve.solve(session))
+
+  def test_X01_open_tags_across_verdict_formats(self) -> None:
+    findings = (
+        ("1. [CRITICAL-SAFETY] Capacity is inadequate - FAIL", True),
+        ("1. [HIGH] The schedule uses incompatible units - FAIL", False),
+        ("1. [CONSISTENCY] The drawing and schedule disagree - OPEN", False),
+        ("| 1 | [MISSING-DELIVERABLE] | Signed report missing |", True),
+        ("| 2 | CRITICAL-SAFETY | Capacity is inadequate |", True),
+        ("1. **CRITICAL-SAFETY:** Capacity is inadequate", True),
+        ("Capacity is inadequate (critical-safety)", True),
+        ("CRITICAL-SAFETY - Capacity is inadequate", True),
+        ("[Critical-Structural] Capacity is inadequate", True),
+        ("[HIGH / CRITICAL-SAFETY] Capacity is inadequate", True),
+        ("[HIGH] Notes - RESOLVED; new [CRITICAL-SAFETY] defect", True),
+        ("Audit status: PASS; the drawing has an open [CRITICAL-SAFETY] issue", True),
+    )
+    for line, critical in findings:
+      for report in (
+          f"VERDICT: FIX\n{line}",
+          f"{line}\nVERDICT: FIX",
+          f"{line}\nVERDICT: PASS",
+          f"VERDICT: PASS\n{line}",
+      ):
+        with self.subTest(report=report):
+          result = serve._parse_audit_verdict(report, completed=True, round_num=1)
+          self.assertEqual(result.status, "FIX")
+          self.assertTrue(result.blocking_tags)
+          self.assertEqual(bool(result.critical_tags), critical)
+
+    clean_examples = (
+        "1. [CRITICAL-FORENSIC] The document exists - PASS",
+        "- Document existence ([CRITICAL-FORENSIC]) - PASS",
+        "2. [CRITICAL-SAFETY] Rounding check - N/A (no rounding claim)",
+        "1. Fixed in round 1: [HIGH] formula - now PASS",
+        "[MISSING-DELIVERABLE] Memo now exists - RESOLVED (PASS)",
+        "| 1 | [CONSISTENCY] | VERIFIED |",
+        "ADVISORY: [HIGH] Optional formatting change",
+        "No [CRITICAL-SAFETY] found, only one minor note.",
+        "- Gate X: UNVERIFIED (needs_ocr)\n- Gate Y: FAIL",
+        "Advisory (non-blocking):\n1. [OPTIMIZATION] Could reduce weight",
+        "Memo recommendation: HOLD / DO NOT PROCEED (project blockers OPEN)",
+        "Example report:\n```text\n[HIGH] Sample defect\nVERDICT: FIX\n```",
+        "Example report:\n~~~text\n[CRITICAL-SAFETY] Sample defect\n~~~",
+        "1. Example report:\n    ```text\n    [HIGH] Sample defect\n    ```",
+    )
+    for line in clean_examples:
+      with self.subTest(line=line):
+        result = serve._parse_audit_verdict(f"{line}\nVERDICT: PASS", completed=True, round_num=1)
+        self.assertEqual(result.status, "PASS")
+        self.assertEqual(result.blocking_tags, [])
+    verdict_with_unclosed_example = "VERDICT: PASS\n````text\n```\n[HIGH] Sample defect"
+    self.assertTrue(serve._is_pass_verdict(verdict_with_unclosed_example))
+    for report in (
+        "VERDICT: PASS\nAdvisory:\n1. [OPTIMIZATION] Could reduce weight",
+        "VERDICT: HOLD",
+        "VERDICT: PASS\n*(project blockers remain OPEN in the HOLD memo)*",
+    ):
+      with self.subTest(report=report):
+        result = serve._parse_audit_verdict(report, completed=True, round_num=1)
+        self.assertEqual(result.status, "INCONCLUSIVE")
+
+  def test_X01_rollback_safety_and_final_round_recheck(self) -> None:
+    for critical in (False, True):
+      with self.subTest(scenario="rollback", critical=critical), tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        work = base / "work"
+        backups = base / "backups"
+        work.mkdir()
+        backups.mkdir()
+        session = RealFsSession(str(work), snap_root=str(backups))
+        initial = "FOS=1.20" if critical else "FOS=1.65; units present"
+        tag = "CRITICAL-SAFETY" if critical else "HIGH"
+        replies = {
+            "RECON": ("", "Brief."),
+            "ENGINEER": (initial, "Initial report."),
+            "AUDITOR-1": ("", f"1. [{tag}] Correct the report.\nVERDICT: FIX"),
+            "ENGINEER-FIX-1": ("FOS=1.65; units absent", "First revision."),
+            "AUDITOR-2": ("", "VERDICT: FIX\n[HIGH] REGRESSION: Units removed."),
+            "ENGINEER-FIX-2": ("FOS=1.65; units restored", "Second revision."),
+            "AUDITOR-3": ("", "VERDICT: PASS"),
+        }
+
+        async def complete(agent, **kwargs):
+          content, response = replies[agent.role_name]
+          if content:
+            await agent.run_tool("write_file", {"path": "report.md", "content": content})
+          return _make_reply(text=response)
+
+        self._solve(session, complete)
+        self.assertEqual((work / "report.md").read_text(), "FOS=1.65; units restored" if critical else initial)
+        self.assertEqual(any("phase[ROLLBACK]" in log for log in session.logs), not critical)
+
+      with self.subTest(scenario="final-round", critical=critical), tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        work = base / "work"
+        backups = base / "backups"
+        work.mkdir()
+        backups.mkdir()
+        session = RealFsSession(str(work), snap_root=str(backups))
+        visited = []
+
+        async def complete(agent, **kwargs):
+          role = agent.role_name
+          visited.append(role)
+          if role == "AUDITOR-3":
+            return _make_reply(text=f"| Defect | [{tag}] |\nVERDICT: FIX")
+          if role == "AUDITOR-3-RECHECK":
+            return _make_reply(text="VERDICT: PASS")
+          if role.startswith("AUDITOR-"):
+            return _make_reply(text="VERDICT: FIX\n[HIGH] Clarify the supporting evidence.")
+          if role.startswith("ENGINEER"):
+            await agent.run_tool("write_file", {"path": "report.md", "content": role})
+          return _make_reply(text=f"Completed {role}.")
+
+        self._solve(session, complete)
+        self.assertEqual("AUDITOR-3-RECHECK" in visited, critical)
+        expected_phase = "ENGINEER-FIX-3" if critical else "ENGINEER-FIX-2"
+        self.assertEqual((work / "report.md").read_text(), expected_phase)
+
+  def test_X02_cache_is_ignored_but_source_edits_are_detected(self) -> None:
+    for scenario in ("clean", "critical", "mutation"):
+      with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        work = base / "work"
+        backups = base / "backups"
+        work.mkdir()
+        backups.mkdir()
+        session = RealFsSession(str(work), snap_root=str(backups))
+        script = (
+            "import py_compile, solution; print(solution.VALUE); "
+            "py_compile.compile('solution.py'); "
+            "py_compile.compile('solution.py', cfile='scratch.pyc')"
+        )
+
+        async def complete(agent, **kwargs):
+          role = agent.role_name
+          if role == "RECON":
+            return _make_reply(text="Brief.")
+          if role.startswith("ENGINEER"):
+            value = 1 if role == "ENGINEER" else 2
+            await agent.run_tool("write_file", {"path": "output/solution.py", "content": f"VALUE = {value}\n"})
+            return _make_reply(text="Solution written.")
+          if role == "AUDITOR-1":
+            response = await agent.run_tool("bash", {"command": "cd output && " + shlex.join(("python3", "-c", script))})
+            self.assertIn("exit code 0\n1", response)
+            self.assertTrue((work / "output" / "__pycache__").is_dir())
+            if scenario == "mutation":
+              (work / "output" / "solution.py").write_text("VALUE = 99\n", encoding="utf-8")
+              extra = work / "unapproved" / "__pycache__"
+              extra.mkdir(parents=True)
+              (extra / "scratch.pyc").write_bytes(b"generated bytecode")
+            if scenario == "critical":
+              return _make_reply(text="[CRITICAL-SAFETY] Correct the delivered value.\nVERDICT: FIX")
+          return _make_reply(text="VERDICT: PASS")
+
+        self._solve(session, complete)
+        self.assertEqual(any("[AUDITOR-INTEGRITY-FAILED]" in log for log in session.logs), scenario == "mutation")
+        self.assertEqual(any("]: PASSED" in log for log in session.logs), scenario != "mutation")
+        expected_value = 2 if scenario == "critical" else 1
+        self.assertEqual((work / "output" / "solution.py").read_text(), f"VALUE = {expected_value}\n")
+        self.assertFalse((work / "unapproved").exists())
+
+  def test_X03_special_files_do_not_prevent_snapshot_or_restore(self) -> None:
+    import socket
+
+    with tempfile.TemporaryDirectory() as directory:
+      base = pathlib.Path(directory)
+      work = base / "work"
+      backups = base / "backups"
+      work.mkdir()
+      backups.mkdir()
+      path = work / "reader.pipe"
+      socket_path = work / "agent.sock"
+      report = work / "report.md"
+      report.write_bytes(b"original report")
+      session = RealFsSession(str(work), snap_root=str(backups))
+      if hasattr(os, "mkfifo") and hasattr(socket, "AF_UNIX"):
+        os.mkfifo(path)
+        with socket.socket(socket.AF_UNIX) as listener:
+          listener.bind(str(socket_path))
+        injected = ""
+      else:
+        path.touch()
+        socket_path.touch()
+        # Run the actual embedded script, supplying the missing POSIX file type on Windows.
+        injected = """
+import os
+import stat
+real_lstat = os.lstat
+def test_lstat(path, *args, **kwargs):
+  result = real_lstat(path, *args, **kwargs)
+  kind = {'reader.pipe': stat.S_IFIFO, 'agent.sock': stat.S_IFSOCK}.get(os.path.basename(path))
+  if kind:
+    attrs = list(result)
+    attrs[0] = kind | 0o600
+    return os.stat_result(attrs)
+  return result
+os.lstat = test_lstat
+"""
+      with mock.patch.object(serve, "_WORKSPACE_SNAPSHOT_SCRIPT", injected + serve._WORKSPACE_SNAPSHOT_SCRIPT):
+        backup = asyncio.run(serve._snapshot_workspace_dir(session, "special"))
+        self.assertIsNotNone(backup)
+        self.assertEqual(backup.pre_digest, asyncio.run(serve._workspace_digest(session)))
+        self.assertTrue(any("skipped 2 special" in log and "reader.pipe" in log for log in session.logs))
+        manifest = backups / pathlib.PurePosixPath(backup.snap_dir).name / "manifest.json"
+        excluded = json.loads(manifest.read_text())["skipped_special"]
+        self.assertEqual({entry[0] for entry in excluded}, {str(path), str(socket_path)})
+        report.write_bytes(b"edited report")
+        self.assertNotEqual(backup.pre_digest, asyncio.run(serve._workspace_digest(session)))
+        self.assertTrue(asyncio.run(serve._restore_workspace_dir(session, backup)))
+      self.assertEqual(report.read_bytes(), b"original report")
+      self.assertTrue(path.exists())
+      self.assertTrue(socket_path.exists())
+
+  def test_X03_restricted_phases_advertise_only_available_tools(self) -> None:
+    for restricted in (False, True):
+      with self.subTest(restricted=restricted), tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        work = base / "work"
+        backups = base / "backups"
+        work.mkdir()
+        backups.mkdir()
+        (work / "report.md").write_bytes(b"verified report")
+        session = RealFsSession(str(work), snap_root=str(backups))
+        original_snapshot = serve._snapshot_workspace_dir
+        tested = []
+
+        async def snapshot(sess, tag):
+          return None if restricted else await original_snapshot(sess, tag)
+
+        async def complete(agent, **kwargs):
+          role = agent.role_name
+          if role in ("RECON", "AUDITOR-1"):
+            tested.append(role)
+            names = {tool["function"]["name"] for tool in agent.tools}
+            prompt = agent.messages[0]["content"]
+            for name in ("bash", "inspect_xlsx_live", "inspect_ifc_3d", "scan_corpus_obligations"):
+              self.assertEqual(name in names, not restricted, name)
+              self.assertEqual(name in prompt, not restricted, name)
+            self.assertIn("read_file", names)
+            text = await agent.run_tool("read_file", {"path": "report.md"})
+            self.assertIn("verified report", text)
+            if restricted:
+              denied = await agent.run_tool("inspect_xlsx_live", {"path": "report.xlsx"})
+              self.assertIn("tool 'inspect_xlsx_live' is disabled", denied)
+          return _make_reply(text="VERDICT: PASS" if role == "AUDITOR-1" else "Report ready.")
+
+        with mock.patch.object(serve, "_snapshot_workspace_dir", snapshot):
+          self._solve(session, complete)
+        self.assertEqual(tested, ["RECON", "AUDITOR-1"])
+        self.assertTrue(any("AUDITOR-1]: PASSED" in log for log in session.logs))
 
 
 if __name__ == "__main__":

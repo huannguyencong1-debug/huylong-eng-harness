@@ -80,18 +80,31 @@ _VERDICT_LINE_RE = re.compile(
 
 
 def _fix_item_re(tags: tuple[str, ...]) -> re.Pattern[str]:
-  alternatives = "|".join(re.escape(tag) for tag in tags)
+  alternatives = [re.escape(tag) for tag in tags]
+  if "CRITICAL-SAFETY" in tags:
+    alternatives.append(r"CRITICAL-[A-Z0-9]+(?:-[A-Z0-9]+)*")
   return re.compile(
-      r"^[ \t]*(?:[*_`]*[ \t]*(?:(?P<number>\d+[.)])|[-*\u2022]|#{1,6})[ \t]*)?"
-      rf"[*_`]*\[(?P<tag>{alternatives})\b[^\]\r\n]*\]",
-      re.I | re.M,
+      r"(?<![\w-])(?P<opening>[\[(])?"
+      r"(?(opening)(?:[A-Z][A-Z0-9-]*[ \t]*/[ \t]*)*?)"
+      rf"(?P<tag>{'|'.join(alternatives)})(?![\w-])"
+      r"(?(opening)[^\]\r\n)]*[\])]|[*_`]*[ \t]*(?::|[-\u2013\u2014](?=\s|$)|(?=\|)))",
+      re.I,
   )
 
 
 ANY_FIX_ITEM_RE = _fix_item_re(prompts.ALL_SEVERITY_TAGS)
 BLOCKING_FIX_RE = _fix_item_re(prompts.BLOCKING_SEVERITY_TAGS)
 CRITICAL_FIX_RE = _fix_item_re(prompts.CRITICAL_SEVERITY_TAGS)
-_RESOLVED_RE = re.compile(r"(?:^|\s[-–—]\s+)\s*[*_`]*RESOLVED\b", re.I)
+_FINDING_STATUS_RE = re.compile(
+    r"(?:^\s*(?:\d+[.)]\s*)?|[|:;]|\s[-\u2013\u2014]\s+|\bnow\s+)"
+    r"\s*(?:\(\s*)?(?P<status>RESOLVED|VERIFIED(?:\s+ON DISK)?|ADVISORY(?:\s+ONLY)?|"
+    r"PASS(?:ED)?|N/A|FAIL(?:ED)?|OPEN|UNRESOLVED|UNVERIFIED)\b"
+    r"(?=\s*(?:$|[(),.:;!?|\-\u2013\u2014]))",
+    re.I,
+)
+_CLOSED_FINDING_STATUSES = frozenset({"RESOLVED", "VERIFIED", "ADVISORY", "PASS", "PASSED", "N/A"})
+_NEGATED_FINDING_RE = re.compile(r"\b(?:no|zero|without)\s+(?:open\s+)?[*_`(]*$", re.I)
+_FINDING_MARKUP_RE = re.compile(r"[*_`]+")
 _REGRESSION_RE = re.compile(r"\bREGRESSION:\s*\S", re.I)
 _TRAILING_FAILURE_RE = re.compile(
     r"\b(?:still\s+(?:failed|fails|failing|unverified|unresolved)"
@@ -234,11 +247,22 @@ def _mcp_words(text: str) -> list[str]:
   return _MCP_WORD_RE.findall(text.lower())
 
 
-_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.S)
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
 
 
 def _strip_code_fences(text: str) -> str:
-  return _FENCED_BLOCK_RE.sub("", text)
+  visible = []
+  opening = ""
+  for line in text.splitlines():
+    fence = _FENCE_LINE_RE.fullmatch(line)
+    if opening:
+      if fence and fence["marker"].startswith(opening) and not fence["rest"].strip():
+        opening = ""
+    elif fence:
+      opening = fence["marker"]
+    else:
+      visible.append(line)
+  return "\n".join(visible)
 
 
 def _audit_verdict_line(lines: list[str]) -> tuple[int, str]:
@@ -249,28 +273,33 @@ def _audit_verdict_line(lines: list[str]) -> tuple[int, str]:
   return -1, ""
 
 
-def _pass_has_conflict(lines: list[str], index: int) -> bool:
-  # An open numbered consistency item is a defect even when misplaced in evidence.
-  for line in lines[:index]:
-    item = ANY_FIX_ITEM_RE.match(line)
-    if (
-        item and item["number"] and item["tag"].upper() == "CONSISTENCY"
-        and not _RESOLVED_RE.search(line[item.end():])
-    ):
-      return True
-  return any(
-      ANY_FIX_ITEM_RE.match(line) or _TRAILING_FAILURE_RE.search(line)
-      for line in lines[index + 1:]
-  )
+def _open_audit_findings(line: str) -> list[tuple[str, str]]:
+  items = list(ANY_FIX_ITEM_RE.finditer(line))
+  findings = []
+  for index, item in enumerate(items):
+    start = items[index - 1].end() if index else 0
+    end = items[index + 1].start() if index + 1 < len(items) else len(line)
+    prefix = line[start:item.start()]
+    if _NEGATED_FINDING_RE.search(prefix):
+      continue
+    suffix = _FINDING_MARKUP_RE.sub("", line[item.end():end])
+    status = _FINDING_STATUS_RE.match(_FINDING_MARKUP_RE.sub("", prefix).lstrip(" >-+"))
+    remaining = suffix
+    for match in _FINDING_STATUS_RE.finditer(suffix):
+      status = match
+      remaining = suffix[match.end():]
+    if status and status["status"].upper().split()[0] in _CLOSED_FINDING_STATUSES:
+      if not _TRAILING_FAILURE_RE.search(remaining):
+        continue
+    label = item.group().strip()
+    severity = CRITICAL_FIX_RE.match(label) or item
+    findings.append((severity["tag"].upper(), label))
+  return findings
 
 
 def _is_pass_verdict(text: str) -> bool:
   """Recognizes an explicit PASS and permits compatible prose after it."""
-  if not isinstance(text, str):
-    return False
-  lines = [line for line in _strip_code_fences(text).splitlines() if line.strip()]
-  index, verdict = _audit_verdict_line(lines)
-  return verdict == "PASS" and not _pass_has_conflict(lines, index)
+  return _parse_audit_verdict(text, completed=True, round_num=0).status == "PASS"
 
 
 def _filter_mcp_note_for_read_only(
@@ -309,27 +338,29 @@ def _parse_audit_verdict(
     )
   lines = [line for line in _strip_code_fences(text).splitlines() if line.strip()]
   index, verdict = _audit_verdict_line(lines)
-  if verdict == "PASS":
-    return AuditVerdict(
-        status="INCONCLUSIVE" if _pass_has_conflict(lines, index) else "PASS",
-        completed=True,
-        round_num=round_num,
-        raw_text=text,
-    )
-  # When a verdict is present, only parse findings in the subsequent FIX ITEMS.
-  findings = []
-  for line in lines[index + 1:]:
-    item = ANY_FIX_ITEM_RE.match(line)
-    if item and not _RESOLVED_RE.search(line[item.end():]):
-      findings.append((item["tag"].upper(), item.group().strip(), line))
-  critical = [label for tag, label, _ in findings if tag in prompts.CRITICAL_SEVERITY_TAGS]
-  blocking = [
-      (tag, label, line)
-      for tag, label, line in findings
-      if tag in prompts.BLOCKING_SEVERITY_TAGS
+  findings = [
+      (tag, label, line, position)
+      for position, line in enumerate(lines)
+      for tag, label in _open_audit_findings(line)
   ]
+  critical = [
+      label for tag, label, _, _ in findings
+      if tag in prompts.CRITICAL_SEVERITY_TAGS or tag.startswith("CRITICAL-")
+  ]
+  blocking = [
+      (tag, label, line) for tag, label, line, _ in findings
+      if tag in prompts.BLOCKING_SEVERITY_TAGS or tag.startswith("CRITICAL-")
+  ]
+  status = "INCONCLUSIVE"
+  if verdict == "FIX" or blocking or (not verdict and findings):
+    status = "FIX"
+  elif verdict == "PASS" and not (
+      any(position > index for _, _, _, position in findings)
+      or any(_TRAILING_FAILURE_RE.search(line) for line in lines[index + 1:])
+  ):
+    status = "PASS"
   return AuditVerdict(
-      status="FIX" if findings or verdict == "FIX" else "INCONCLUSIVE",
+      status=status,
       completed=True,
       round_num=round_num,
       critical_tags=critical,
@@ -661,7 +692,7 @@ class PhaseAgent(engine.Agent):
     if self._snapshot_restricted:
       return "error: bash is disabled without a workspace snapshot."
     if self.read_only:
-      command = f"PYTHONDONTWRITEBYTECODE=1 {command}"
+      command = f"export PYTHONDONTWRITEBYTECODE=1;\n{command}"
     return await super().bash(command, timeout_sec=timeout_sec)
 
   def restrict_to_local_readers(self) -> None:
@@ -670,12 +701,13 @@ class PhaseAgent(engine.Agent):
     self.mcp = {}
     self.tools = [
         spec for spec in self.tools
-        if spec["function"]["name"] in READ_ONLY_BUILTIN - {"bash"}
+        if spec["function"]["name"] in READ_ONLY_BUILTIN - AUDIT_TOOL_NAMES - {"bash"}
     ]
-    self.mcp_note = (
-        "\nWorkspace snapshot unavailable. Bash and MCP tools are disabled;"
-        " use only the available local read and inspection tools."
-    )
+    self.mcp_note = ""
+
+  def read_only_system(self, normal: str, restricted: str) -> str:
+    template = restricted if self._snapshot_restricted else normal
+    return template.format(workdir=self._raw_session.workdir, mcp=self.mcp_note)
 
   def _run_knowledge_tool(self, name: str, args: dict[str, Any]) -> str:
     """Executes one local read-only knowledge tool inside the serve container."""
@@ -709,6 +741,8 @@ class PhaseAgent(engine.Agent):
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     if self.read_only:
+      if self._snapshot_restricted and name in AUDIT_TOOL_NAMES:
+        return f"error: tool {name!r} is disabled without a workspace snapshot."
       if not _is_phase_tool_permitted(name, self.mcp.get(name), read_only=True):
         return (
             f"error: tool {name!r} is disabled (blocked / not permitted) in"
@@ -1080,6 +1114,7 @@ def require_safe_parent(path):
 
 def scan(scopes, backup=None, require_primary=True):
   entries = []
+  special = []
 
   def visit(path):
     st = os.lstat(path)
@@ -1088,18 +1123,20 @@ def scan(scopes, backup=None, require_primary=True):
       link_dir = bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY)
       entries.append([path, "link", mode, [os.readlink(path), link_dir]])
     elif stat.S_ISDIR(st.st_mode):
+      if os.path.basename(path) == "__pycache__":
+        return
       entries.append([path, "dir", mode, None])
       with os.scandir(path) as children:
         names = sorted(entry.name for entry in children)
       for name in names:
         visit(os.path.join(path, name))
     elif stat.S_ISREG(st.st_mode):
+      if path.endswith(".pyc"):
+        return
       blob = os.path.join(backup, str(len(entries))) if backup is not None else None
       entries.append([path, "file", mode, file_state(path, blob)])
     else:
-      if backup is not None:
-        raise OSError("cannot snapshot a special filesystem entry")
-      entries.append([path, "special", mode, stat.S_IFMT(st.st_mode)])
+      special.append([path, mode, stat.S_IFMT(st.st_mode)])
 
   for index, scope in enumerate(scopes):
     require_safe_parent(scope)
@@ -1107,7 +1144,7 @@ def scan(scopes, backup=None, require_primary=True):
       visit(scope)
     elif index == 0 and require_primary:
       raise FileNotFoundError(scope)
-  return entries
+  return entries, special
 
 def canonical(entries):
   return json.dumps(entries, separators=(",", ":")).encode("ascii")
@@ -1117,7 +1154,7 @@ def restore(scopes, source, manifest_sha, expected_digest):
     raw = manifest.read()
   if hashlib.sha256(raw).hexdigest() != manifest_sha:
     return False
-  entries = json.loads(raw)
+  entries = json.loads(raw)["entries"]
   expected = {path: kind for path, kind, _, _ in entries}
   for index, (_, kind, _, data) in enumerate(entries):
     if kind == "file":
@@ -1125,12 +1162,15 @@ def restore(scopes, source, manifest_sha, expected_digest):
       if os.path.islink(blob) or file_state(blob) != data:
         return False
 
-  current = scan(scopes, require_primary=False)
+  current, special = scan(scopes, require_primary=False)
   current_by_path = {item[0]: item[1:] for item in current}
+  for path, _, _ in special:
+    if path in expected:
+      os.unlink(path)
   for path, kind, _, _ in reversed(current):
     if expected.get(path) != kind:
       if kind == "dir":
-        os.rmdir(path)
+        shutil.rmtree(path)
       else:
         os.unlink(path)
   for index, (path, kind, mode, data) in enumerate(entries):
@@ -1158,12 +1198,14 @@ def restore(scopes, source, manifest_sha, expected_digest):
   for path, kind, mode, _ in reversed(entries):
     if kind == "dir":
       os.chmod(path, mode)
-  return hashlib.sha256(canonical(scan(scopes))).hexdigest() == expected_digest
+  restored, _ = scan(scopes)
+  return hashlib.sha256(canonical(restored)).hexdigest() == expected_digest
 
 action, roots = sys.argv[1:3]
 roots = json.loads(roots)
 if action == "digest":
-  print(hashlib.sha256(canonical(scan(roots))).hexdigest())
+  entries, _ = scan(roots)
+  print(hashlib.sha256(canonical(entries)).hexdigest())
 elif action == "snapshot":
   destination = sys.argv[3]
   for root in roots:
@@ -1178,15 +1220,16 @@ elif action == "snapshot":
   try:
     files = os.path.join(destination, "files")
     os.mkdir(files)
-    entries = scan(roots, files)
-    raw = canonical(entries)
-    digest = hashlib.sha256(raw).hexdigest()
+    entries, special = scan(roots, files)
+    raw = canonical({"entries": entries, "skipped_special": special})
     with open(os.path.join(destination, "manifest.json"), "xb") as manifest:
       manifest.write(raw)
     print(json.dumps({
         "n": sum(kind in ("file", "link") for _, kind, _, _ in entries),
-        "digest": digest,
-        "manifest_sha256": digest,
+        "digest": hashlib.sha256(canonical(entries)).hexdigest(),
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "skipped_special_count": len(special),
+        "skipped_special_samples": [path[:300] for path, _, _ in special[:12]],
     }), flush=True)
     keep = True
   finally:
@@ -1250,6 +1293,11 @@ async def _snapshot_workspace_dir(
             manifest_sha256=manifest_sha256,
             pre_digest=digest,
         )
+        if data.get("skipped_special_count"):
+          await session.log(
+              f"snapshot[{tag}]: skipped {data['skipped_special_count']} special"
+              f" file(s); samples={data['skipped_special_samples']}"
+          )
     return snapshot
   except taskbridge.Cancelled:
     raise
@@ -1410,7 +1458,7 @@ async def solve(session: taskbridge.Session) -> str:
     recon.restrict_to_local_readers()
   try:
     brief = await recon.run_phase(
-        prompts.RECON_SYSTEM.format(workdir=session.workdir, mcp=recon.mcp_note),
+        recon.read_only_system(prompts.RECON_SYSTEM, prompts.RESTRICTED_RECON_SYSTEM),
         session.instruction,
         update_final_message=False,
         max_turns=RECON_MAX_TURNS,
@@ -1591,12 +1639,10 @@ async def solve(session: taskbridge.Session) -> str:
           f"## Lead Engineer Delivery Summary (Round {round_idx})\n{summary}\n\n"
           "Independently audit every deliverable directly against raw source"
           " files on disk now (a polished summary or passing arithmetic is NOT"
-          " sufficient without running applicable deterministic tools and"
-          " adversarial probes). Never start Evidence Summary lines with"
-          " bracketed severity tags; put any HOLD/memo-quality note ABOVE the"
-          " verdict, and end with exact `VERDICT: PASS` alone on the final line"
-          " (never `VERDICT: HOLD`), or `VERDICT: FIX` followed by numbered"
-          " concrete FIX ITEMS."
+          " sufficient without independent checks and applicable adversarial"
+          " probes within the available tool scope). Never start Evidence"
+          " Summary lines with bracketed severity tags; put any HOLD or memo"
+          " quality note above the verdict and use the required verdict format."
       )
       if reuse_auditor and auditor is not None:
         auditor.role_name = f"AUDITOR-{round_idx}"
@@ -1605,15 +1651,12 @@ async def solve(session: taskbridge.Session) -> str:
         audit_prompt = (
             f"## Updated Lead Engineer Delivery Summary (Round {round_idx})\n"
             f"{summary}\n\n"
-            "Re-verify every prior fix item directly on disk (re-running"
-            " inspect_xlsx_live / inspect_ifc_3d / scan_corpus_obligations /"
-            " view_image as applicable) and confirm no regressions were"
+            "Re-verify every prior fix item directly on disk, repeating the"
+            " applicable available checks, and confirm no regressions were"
             " introduced. In the Evidence Summary report resolved items as"
             " `RESOLVED - <description>` without starting lines with bracketed"
-            " severity tags; put any HOLD/memo-quality note ABOVE the verdict,"
-            " and end with exact `VERDICT: PASS` alone on the final line (never"
-            " `VERDICT: HOLD`), or `VERDICT: FIX` followed by any remaining"
-            " concrete FIX ITEMS."
+            " severity tags; put any HOLD or memo quality note above the"
+            " verdict and use the required verdict format."
         )
         audit_sys = ""
       else:
@@ -1631,8 +1674,8 @@ async def solve(session: taskbridge.Session) -> str:
         if aud_snap is None:
           auditor.restrict_to_local_readers()
         audit_prompt = fresh_audit_prompt
-        audit_sys = prompts.AUDITOR_SYSTEM.format(
-            workdir=session.workdir, mcp=auditor.mcp_note
+        audit_sys = auditor.read_only_system(
+            prompts.AUDITOR_SYSTEM, prompts.RESTRICTED_AUDITOR_SYSTEM,
         )
 
       audit_max_turns = (
@@ -1677,8 +1720,8 @@ async def solve(session: taskbridge.Session) -> str:
               auditor.restrict_to_local_readers()
             try:
               verdict = await auditor.run_phase(
-                  prompts.AUDITOR_SYSTEM.format(
-                      workdir=session.workdir, mcp=auditor.mcp_note
+                  auditor.read_only_system(
+                      prompts.AUDITOR_SYSTEM, prompts.RESTRICTED_AUDITOR_SYSTEM,
                   ),
                   fresh_audit_prompt,
                   continue_existing=False,
@@ -1850,33 +1893,52 @@ async def solve(session: taskbridge.Session) -> str:
       if round_idx == MAX_AUDIT_ROUNDS:
         rem_recheck = session.time_left()
         if rem_recheck is None or rem_recheck >= MIN_PHASE_SEC:
-          auditor.role_name = f"AUDITOR-{round_idx}-RECHECK"
-          auditor.deadline_epoch = (
+          recheck_role = f"AUDITOR-{round_idx}-RECHECK"
+          recheck_deadline = (
               None
               if rem_recheck is None
               else time.monotonic() + min(rem_recheck - DONE_RESERVE_SEC, 600.0)
           )
           rc_snap = await _snapshot_workspace_dir(session, f"recheck_r{round_idx}")
-          rc_fallback_digest = None
-          if rc_snap is None:
-            auditor.restrict_to_local_readers()
-            rc_fallback_digest = await _workspace_digest(session)
+          rc_fallback_digest = await _workspace_digest(session) if rc_snap is None else None
+          rc_reuse = auditor._snapshot_restricted == (rc_snap is None)
+          rc_system = ""
+          if rc_reuse:
+            auditor.role_name = recheck_role
+            auditor.deadline_epoch = recheck_deadline
+          else:
+            auditor = PhaseAgent(
+                session,
+                role_name=recheck_role,
+                read_only=True,
+                shared_mcp=shared_mcp,
+                shared_tools=shared_tools,
+                mcp_note=mcp_note,
+                deadline_epoch=recheck_deadline,
+                reasoning_effort=AUDIT_EFFORT,
+                caps=caps,
+            )
+            if rc_snap is None:
+              auditor.restrict_to_local_readers()
+            rc_system = auditor.read_only_system(
+                prompts.AUDITOR_SYSTEM, prompts.RESTRICTED_AUDITOR_SYSTEM,
+            )
           rc_integrity_ok = False
           recheck_verdict = ""
           rc_degraded = False
           try:
             try:
               recheck_verdict = await auditor.run_phase(
-                  "",
-                  f"## Post-Emergency-Fix Delivery Summary\n{summary}\n\n"
-                  f"{auditor.mcp_note if auditor._snapshot_restricted else ''}\n"
-                  "Run deterministic re-verification on the modified deliverables"
+                  rc_system,
+                  ("" if rc_reuse else f"## Prior Critical Audit Findings\n{verdict}\n\n")
+                  + f"## Post-Emergency-Fix Delivery Summary\n{summary}\n\n"
+                  "Repeat the applicable available checks on the modified deliverables"
                   " to confirm the critical blocker is resolved with zero"
                   " regressions. Report resolved items as `RESOLVED - ...`"
                   " without starting summary lines with bracketed severity tags;"
-                  " put any HOLD note ABOVE the verdict and end with exact"
-                  " `VERDICT: PASS` alone on the final line or `VERDICT: FIX`.",
-                  continue_existing=True,
+                  " put any HOLD note above the verdict and use the required"
+                  " verdict format.",
+                  continue_existing=rc_reuse,
                   update_final_message=False,
                   max_turns=min(15, AUDITOR_MAX_TURNS),
               )

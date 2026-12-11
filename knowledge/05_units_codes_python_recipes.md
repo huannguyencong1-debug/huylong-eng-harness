@@ -182,7 +182,7 @@ def extract_pdf_summary(pdf_path: str) -> dict:
 
 ## 4. IFC (`ifcopenshell`) Release Verification Contract (`inspect_ifc_3d`)
 
-**Use `inspect_ifc_3d(ifc_path=...)` for release.** It hashes the audited IFC and checks schema, units, profiles, mesh coverage, clashes and applicable MEP clearances. Face contacts between structural members and shallow verified port/opening interfaces are reported separately. Deep interface penetrations and unintended touching contacts fail. Review bounding-box overlap candidates. `overlap_depth_mm` estimates depth. `clash_metric_mm` is the BVH measure (pierced length for `pierce`). `not_applicable` is valid for clearance checks outside scope. `schema_only` leaves EXPRESS unverified. Set `require_express=True` when EXPRESS validation is required.
+**Use `inspect_ifc_3d(ifc_path=...)` for release.** It hashes the audited IFC and checks schema, units, profiles, mesh coverage, clashes and applicable MEP clearances. Face contacts between non-MEP building elements (in structural_contacts_count) and shallow verified port/opening interfaces are reported separately. Deep interface penetrations and unintended touching contacts fail. Review bounding-box overlap candidates. `overlap_depth_mm` estimates depth. `clash_metric_mm` is the BVH measure (pierced length for `pierce`). `not_applicable` is valid for clearance checks outside scope. `schema_only` leaves EXPRESS unverified. Set `require_express=True` when EXPRESS validation is required.
 
 ```python
 def evaluate_ifc_audit_report(rep: dict, *, require_express=False) -> tuple[str, list[str]]:
@@ -251,7 +251,7 @@ def audit_dxf(dxf_path: str) -> dict:
 
 ## 6. Finite, Hard-Safety-Gated Optimization Pattern (`scipy` & Discrete Catalog Sweep)
 
-Reject nonfinite inputs and out-of-domain candidates before computing. Supply governing FOS thresholds for each failure mode and load combination. A missing threshold is UNVERIFIED. Use explicit checks so Python optimization cannot disable the gate.
+Reject nonfinite/out-of-domain candidates. Supply FOS thresholds per mode and load combination: use the project basis, then governing standards, then documented conservative practice. For a practice threshold, label the basis `ASSUMED` and show sensitivity. If none is defensible, hold `OPEN`. Use explicit checks that Python optimization cannot disable.
 
 ```python
 import json, math, os, tempfile
@@ -299,7 +299,7 @@ def hard_safety_violations(
     if errs: return errs
     missing_modes = sorted(required_modes - set(fos_min_by_mode.keys()))
     if not required_modes or missing_modes:
-        return [f"UNVERIFIED: missing source-governed FOS criteria for {missing_modes or 'all modes'}"]
+        return [f"UNVERIFIED: missing supplied FOS criteria (governing or documented ASSUMED) for {missing_modes or 'all modes'}"]
     for mode in sorted(required_modes):
         req_d = _to_dec(fos_min_by_mode[mode])
         if req_d is None or req_d <= 0:
