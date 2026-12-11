@@ -47,10 +47,10 @@ def floor_dec(val: str | int | float | Decimal, decimals: int) -> Decimal:
 
 ## 2. Excel (`openpyxl`) + LibreOffice Recalculation & Live Propagation Audit
 
-Always call the built-in **`inspect_xlsx_live(path)`** tool to audit original formulas (`ArrayFormula`/`DataTableFormula`), uncached/lost formulas (including missing sheets), Excel error cells (`data_type == "e"`), hardcoded totals, volatile-filtered live perturbation propagation, and `status == "ok"`. When recalculating a deliverable workbook in-place before running `inspect_xlsx_live`, inventory original formulas FIRST, verify the converted output in BOTH formula mode (`data_only=False`) and cached-value mode (`data_only=True`) with zero lost formulas/errors/blank caches, and only then stage via a unique temp file in the destination directory before `os.replace()`:
+Always run `inspect_xlsx_live(path)` to check formulas, caches, errors, hardcoded totals and live propagation. Before replacing a recalculated workbook, compare both formula inventories, check cached values and errors, then stage beside the destination for atomic replacement.
 
 ```python
-import os, subprocess, tempfile
+import os, re, shutil, subprocess, tempfile
 from pathlib import Path
 import openpyxl
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
@@ -64,16 +64,22 @@ def _is_formula(cell) -> bool:
     )
 
 def _formula_sig(cell) -> tuple:
-    """Case-preserving exact formula signature (incl. ArrayFormula ref & DataTable r1/r2)."""
+    """Fold case outside Excel string literals and preserve formula metadata."""
     v = cell.value
     if isinstance(v, ArrayFormula):
-        return ("array", getattr(v, "ref", ""), str(getattr(v, "text", "")))
-    if isinstance(v, DataTableFormula):
-        return ("dt", getattr(v, "ref", ""), getattr(v, "r1", ""), getattr(v, "r2", ""), getattr(v, "dt2D", False))
-    return ("std", str(v))
+        sig, text = ("array", v.ref), v.text or ""
+    elif isinstance(v, DataTableFormula):
+        return ("dt", v.ref, v.r1, v.r2, v.dt2D)
+    else:
+        sig, text = ("std",), str(v)
+    parts = re.split(r'("(?:[^"]|"")*")', text)
+    return (*sig, "".join(w if i % 2 else w.upper() for i, w in enumerate(parts)))
 
 def recalc_xlsx_inplace(xlsx_path: str) -> None:
-    """Recalculate via isolated LibreOffice, verify bidirectional exact formulas & ALL cell caches, then replace."""
+    """Recalculate in an isolated LibreOffice profile and replace after verification."""
+    lo = shutil.which("libreoffice") or shutil.which("soffice")
+    if not lo:
+        raise RuntimeError("LibreOffice is required for recalculation")
     p = Path(xlsx_path).resolve()
     wb_orig = openpyxl.load_workbook(p, data_only=False)
     orig_formulas = {
@@ -82,11 +88,11 @@ def recalc_xlsx_inplace(xlsx_path: str) -> None:
         for row in wb_orig[s].iter_rows() for c in row if _is_formula(c)
     }
     wb_orig.close()
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="lo_recalc_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="lo_recalc_") as tmp:
         prof, out = (Path(tmp) / "prof").resolve(), Path(tmp) / "out"
         out.mkdir()
         subprocess.run(
-            ["libreoffice", "--headless", "--norestore", "--nolockcheck",
+            [lo, "--headless", "--norestore", "--nolockcheck",
              f"-env:UserInstallation={prof.as_uri()}", "--convert-to", "xlsx",
              "--outdir", str(out), str(p)],
             check=True, capture_output=True, text=True, timeout=90,
@@ -105,7 +111,8 @@ def recalc_xlsx_inplace(xlsx_path: str) -> None:
             if new_formulas != orig_formulas:
                 raise RuntimeError("Formula inventory changed during LibreOffice recalc")
             for (s, coord) in orig_formulas:
-                if wb_v[s][coord].value is None:
+                cell = wb_v[s][coord]
+                if cell.value is None and cell.data_type != "str":
                     raise RuntimeError(f"Empty formula cache at {s}!{coord}")
             for s in wb_v.sheetnames:
                 if not hasattr(wb_v[s], "iter_rows"): continue
@@ -175,29 +182,27 @@ def extract_pdf_summary(pdf_path: str) -> dict:
 
 ## 4. IFC (`ifcopenshell`) Release Verification Contract (`inspect_ifc_3d`)
 
-**ALWAYS use the built-in `inspect_ifc_3d(ifc_path=...)` tool for release decisions** — NEVER rely on ad-hoc snippets that ignore `it.initialize() == False`, unmeshed `Body` elements, missing length-unit declarations, multi-storey FFL datums, or deep penetrations. `inspect_ifc_3d` snapshots and hashes the exact bytes verified, verifies bundled EXPRESS rules from a private empty directory, checks finite non-degenerate triangle meshes against every expected `Body`/`Facetation`/`Surface` product, separates verified port/opening touching interfaces from deep penetrations, checks global-and-local stacked-run clearances, resolves per-storey world FFL datums, and checks IFC4/IFC2X3 sprinkler zones.
+**Use `inspect_ifc_3d(ifc_path=...)` for release.** It hashes the audited IFC and checks schema, units, profiles, mesh coverage, clashes and applicable MEP clearances. Face contacts between structural members and shallow verified port/opening interfaces are reported separately. Deep interface penetrations and unintended touching contacts fail. Review bounding-box overlap candidates. `overlap_depth_mm` estimates depth. `clash_metric_mm` is the BVH measure (pierced length for `pierce`). `not_applicable` is valid for clearance checks outside scope. `schema_only` leaves EXPRESS unverified. Set `require_express=True` when EXPRESS validation is required.
 
 ```python
-def evaluate_ifc_audit_report(rep: dict) -> tuple[str, list[str]]:
-    """Enforce unconditional completeness + zero-issue semantics on inspect_ifc_3d JSON output."""
-    if not isinstance(rep, dict) or rep.get("status") == "error":
-        return "UNVERIFIED", [f"IFC audit error: {rep.get('error') if isinstance(rep, dict) else 'invalid report'}"]
-    # Check ALL completeness preconditions unconditionally (never gated on status != 'ok'!).
+def evaluate_ifc_audit_report(rep: dict, *, require_express=False) -> tuple[str, list[str]]:
+    if not isinstance(rep, dict):
+        return "UNVERIFIED", ["invalid IFC report"]
+    validation = rep.get("validation_status", "")
+    schema_only = str(validation).startswith("schema_only:")
     if (
         rep.get("geometry_status") != "complete"
-        or rep.get("datum_complete") is not True
-        or rep.get("headroom_complete") is not True
-        or rep.get("status") == "incomplete"
-        or rep.get("validation_status") not in ("ok", "errors")
+        or any(
+            rep.get(k) is not True and rep.get(k) != "not_applicable"
+            for k in ("datum_complete", "headroom_complete")
+        )
+        or rep.get("status") not in ("ok", "issues_found")
+        or not (schema_only or validation in ("ok", "errors"))
     ):
-        return "UNVERIFIED", [(
-            f"incomplete IFC verification: status={rep.get('status')}, "
-            f"geom={rep.get('geometry_status')}, val={rep.get('validation_status')}, "
-            f"datum={rep.get('datum_complete')}, headroom={rep.get('headroom_complete')}"
-        )]
+        return "UNVERIFIED", [f"incomplete IFC verification: {rep.get('status')}, {validation}"]
     issues = []
-    if rep.get("validation_status") != "ok":
-        issues.append(f"validation_status={rep.get('validation_status')}")
+    if validation == "errors":
+        issues.append("schema or EXPRESS errors")
     if not rep.get("has_length_unit_declaration"):
         issues.append("missing LENGTHUNIT declaration")
     for k in (
@@ -215,6 +220,8 @@ def evaluate_ifc_audit_report(rep: dict) -> tuple[str, list[str]]:
             issues.append(f"{k}={val}")
     if rep.get("status") != "ok" and not issues:
         issues.append(f"unexpected non-ok status={rep.get('status')}")
+    if not issues and schema_only and require_express:
+        return "UNVERIFIED", [validation]
     return ("PASS" if not issues else "FAIL"), issues
 ```
 
@@ -244,13 +251,12 @@ def audit_dxf(dxf_path: str) -> dict:
 
 ## 6. Finite, Hard-Safety-Gated Optimization Pattern (`scipy` & Discrete Catalog Sweep)
 
-Never rely on `assert` alone (Python `-O` strips `assert`), NEVER hardcode fixed `FOS` thresholds (always pass source-governed `fos_min_by_mode` per failure mode & load combo; mark `UNVERIFIED` if basis is absent!), and ALWAYS validate `math.isfinite()` and domain bounds on **EVERY numeric field of candidate `x`** before computing (so an unread `NaN` variable cannot slip into `G = 1`!):
+Reject nonfinite inputs and out-of-domain candidates before computing. Supply governing FOS thresholds for each failure mode and load combination. A missing threshold is UNVERIFIED. Use explicit checks so Python optimization cannot disable the gate.
 
 ```python
-import json, math
+import json, math, os, tempfile
 from decimal import Decimal
 from pathlib import Path
-from scipy.optimize import minimize, differential_evolution
 
 def _walk_finite(obj, path: str, errs: list[str]) -> None:
     if isinstance(obj, bool): return
@@ -306,6 +312,20 @@ def hard_safety_violations(
         errs.append(f"DCR={dcr_d!r} > {dcr_max} or non-finite")
     return errs
 
+def _encode_exact_json(value) -> str:
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("JSON numbers must be finite")
+        return str(value)
+    if isinstance(value, dict):
+        if any(not isinstance(k, str) for k in value):
+            raise TypeError("JSON object keys must be strings")
+        return "{" + ",".join(json.dumps(k) + ":" + _encode_exact_json(v)
+                              for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_encode_exact_json(v) for v in value) + "]"
+    return json.dumps(value, allow_nan=False)
+
 def optimize_and_verify_serialized(candidates, objective_fn, out_json: Path, *, fos_min_by_mode, required_modes, bounds):
     feasible = []
     for cand in candidates:
@@ -316,11 +336,10 @@ def optimize_and_verify_serialized(candidates, objective_fn, out_json: Path, *, 
     if not feasible:
         raise ValueError("No feasible finite candidate satisfied all hard safety constraints!")
     best_obj, best_cand = min(feasible, key=lambda t: t[0])
-    # Stage to unique temp file preserving exact Decimal precision, re-read & verify BEFORE atomic replace!
     fd, tmp_name = tempfile.mkstemp(dir=str(out_json.parent), prefix=f".{out_json.stem}_", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(best_cand, fh, allow_nan=False, default=str)
+            fh.write(_encode_exact_json(best_cand))
         reloaded = json.loads(Path(tmp_name).read_text(encoding="utf-8"), parse_float=Decimal, parse_int=Decimal)
         final_errs = hard_safety_violations(reloaded, fos_min_by_mode=fos_min_by_mode, required_modes=required_modes, bounds=bounds)
         if final_errs:

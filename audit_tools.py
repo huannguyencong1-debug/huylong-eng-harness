@@ -67,7 +67,8 @@ AUDIT_TOOLS = [
         " complete finite triangle mesh coverage, dual BVH mesh clashes"
         " (deep penetrations > tol plus surface/touching contacts via"
         " allow_touching=True with verified port/opening touching interfaces"
-        " separated), global-and-local stacked-run vertical clearance,"
+        " separated) with bounding-box checks for missed coincident runs,"
+        " global-and-local stacked-run vertical clearance,"
         " per-storey world FFL clear-height & plenum checks, and IFC4/IFC2X3"
         " sprinkler obstruction clearance. Note: generator_script re-execution"
         " is permitted only in Engineer mode (blocked in read-only Auditor).",
@@ -75,6 +76,19 @@ AUDIT_TOOLS = [
         ifc_path={
             "type": "string",
             "description": "Path to the delivered .ifc file inside the workspace.",
+        },
+        checks={
+            "type": "array",
+            "items": {"type": "string", "enum": ["clash", "validation", "mep"]},
+            "description": (
+                "Use the default full audit for MEP models. For models with no"
+                " MEP requirements, select [clash, validation]; inapplicable"
+                " MEP clearance flags are reported as not_applicable."
+            ),
+        },
+        include_proxies={
+            "type": "boolean",
+            "description": "Treat untyped building proxies as MEP runs (default false).",
         },
         generator_script={
             "type": "string",
@@ -1840,17 +1854,17 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
     emit(out)
 """
 
-_IFC_3D_SCRIPT = _COMMON_PAYLOAD_HELPERS + r"""
-import math, shutil, subprocess, tempfile, time
+_IFC_3D_WORKER = _COMMON_PAYLOAD_HELPERS + r"""
+import math, re, tempfile
 from collections import defaultdict
 
-cfg = json.loads(sys.argv[1])
-allowed_root_raw = cfg.get("allowed_root")
-read_only = bool(cfg.get("read_only", False))
-ifc_raw = cfg["ifc_path"]
-gen_script = cfg.get("generator_script")
-check_det = bool(cfg.get("check_determinism", False))
+worker_input = json.loads(sys.argv[1])
+cfg = worker_input["cfg"]
+snap_path = Path(worker_input["snapshot"])
+report = worker_input["report"]
 tol_mm = float(cfg.get("clash_tolerance_mm", 1.0))
+check_mep = "mep" in (cfg.get("checks") or ("clash", "validation", "mep"))
+include_proxies = cfg.get("include_proxies", False)
 clear_h = cfg.get("clear_height_min_mm")
 clear_h = float(clear_h) if clear_h is not None else None
 ffl_cfg = cfg.get("ffl_mm")
@@ -1858,13 +1872,6 @@ stack_h = cfg.get("stack_headroom_min_mm")
 stack_h = float(stack_h) if stack_h is not None else None
 upper_z = cfg.get("upper_boundary_z_mm")
 plenum = cfg.get("underfloor_bounds_mm")
-script_to = int(cfg.get("script_timeout_sec", 120))
-budget_sec = float(cfg.get("budget_sec", 240.0))
-deadline = time.monotonic() + max(30.0, budget_sec)
-
-if read_only and gen_script:
-    emit({"status": "error", "error": "generator_script is disabled in read-only Auditor mode; audit ifc_path directly."})
-    sys.exit(0)
 
 try:
     import numpy as np
@@ -1872,7 +1879,7 @@ try:
     import ifcopenshell.geom
     import ifcopenshell.util.unit
 except ImportError as exc:
-    emit({"status": "error", "error": f"IFC stack unavailable: {exc}"})
+    emit({**report, "status": "error", "error": f"IFC stack unavailable: {exc}"})
     sys.exit(0)
 
 try:
@@ -1888,34 +1895,15 @@ MEP_DIST = {
     "IfcCableCarrierSegment", "IfcCableSegment", "IfcPipeSegment", "IfcDuctSegment",
     "IfcCableCarrierFitting", "IfcPipeFitting", "IfcDuctFitting",
 }
-STRUCT_OBS = {"IfcBeam", "IfcSlab", "IfcColumn", "IfcMember", "IfcWall", "IfcWallStandardCase"}
+MEP_DIST_TYPES = {f"{cls}Type" for cls in MEP_DIST}
+PROXY_MEP_RE = re.compile(r"\b(?:duct|pipe|cable\s+tra(?:y|ys)|conduit)\b", re.I)
+SPRINKLER_RE = re.compile(r"(?<![A-Z])SPRINKLER(?:DEFLECTOR|HEAD)?(?![A-Z])")
+STRUCT_OBS = ("IfcBeam", "IfcSlab", "IfcColumn", "IfcMember", "IfcWall", "IfcFooting", "IfcPile")
 ALLOWLIST_SCHEMAS = {"IFC4", "IFC4X3", "IFC4X3_ADD2", "IFC2X3"}
-
-def stream_sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as fh:
-        while True:
-            chunk = fh.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-def stream_header_norm_sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    in_header = True
-    with open(p, "rb") as fh:
-        for raw_ln in fh:
-            if in_header and raw_ln.startswith(b"DATA;"):
-                in_header = False
-            if in_header and raw_ln.lstrip().startswith(b"FILE_NAME("):
-                continue
-            h.update(raw_ln)
-    return h.hexdigest()
 
 def _has_bundled_express_rules(schema_name: str) -> bool:
     # Verify exact rules/<schema_identifier>.py exists inside trusted ifcopenshell install dir
-    # matching IfcOpenShell 0.8.0 rule_executor lookup so it never falls back to CWD.
+    # matching IfcOpenShell 0.8.x rule_executor lookup so it never falls back to CWD.
     pkg_dir = Path(ifcopenshell.__file__).resolve().parent
     rules_dir = pkg_dir / "express" / "rules"
     if not rules_dir.is_dir():
@@ -1931,81 +1919,13 @@ def _has_bundled_express_rules(schema_name: str) -> bool:
     return False
 
 _tmp_base = "/tmp" if os.path.isdir("/tmp") else None
-with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_tmp:
-    os.chmod(snap_tmp, 0o700)
-    snap_path = Path(snap_tmp) / "delivered.ifc"
-    real_ifc, ifc_sha, ifc_hdr_sha, _, snap_err = snapshot_confined_file(
-        ifc_raw, allowed_root_raw, snap_path, hash_ifc_header_norm=True
-    )
-    if snap_err:
-        emit({"status": "error", "error": snap_err})
-        sys.exit(0)
-    try:
-        os.chmod(snap_path, 0o444)
-    except OSError:
-        pass
 
-    report = {
-        "ifc_file": real_ifc,
-        "ifc_sha256": ifc_sha,
-        "ifcopenshell_version": str(getattr(ifcopenshell, "__version__", "unknown")),
-    }
-
-    # Engineer-only optional determinism comparison (compares against exact snapshotted hash!).
-    if gen_script and not read_only:
-        g_real, _, g_err = resolve_confined(
-            gen_script, allowed_root_raw, expect="file", allow_tmp_work=True
-        )
-        if g_err:
-            report["generator"] = {"error": f"generator_script rejected: {g_err}"}
-        else:
-            with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_ifcgen_") as gtmp:
-                os.chmod(gtmp, 0o700)
-                gtmp_p = Path(gtmp)
-                out1 = gtmp_p / "gen_run1.ifc"
-                rem1 = max(10, int(min(script_to, max(10.0, deadline - time.monotonic() - 40.0))))
-                t0 = time.monotonic()
-                try:
-                    r1 = subprocess.run(
-                        [sys.executable, g_real, str(out1)],
-                        capture_output=True, text=True, timeout=rem1,
-                        env={**os.environ, "PYTHONHASHSEED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
-                    )
-                    dt1 = round(time.monotonic() - t0, 2)
-                    g_ok = r1.returncode == 0 and out1.exists() and out1.stat().st_size > 0
-                    report["generator"] = {
-                        "script": g_real,
-                        "exit_code": r1.returncode,
-                        "seconds": dt1,
-                        "matches_delivered_sha256": (g_ok and stream_sha256(out1) == ifc_sha),
-                        "matches_delivered_excl_filename": (g_ok and stream_header_norm_sha256(out1) == ifc_hdr_sha),
-                        "stderr_tail": (r1.stderr or "")[-400:],
-                    }
-                    if g_ok and check_det and (deadline - time.monotonic() > 35.0):
-                        out2 = gtmp_p / "gen_run2.ifc"
-                        rem2 = max(10, int(min(script_to, deadline - time.monotonic() - 25.0)))
-                        r2 = subprocess.run(
-                            [sys.executable, g_real, str(out2)],
-                            capture_output=True, text=True, timeout=rem2,
-                            env={**os.environ, "PYTHONHASHSEED": "42", "PYTHONDONTWRITEBYTECODE": "1"},
-                        )
-                        g2_ok = r2.returncode == 0 and out2.exists() and out2.stat().st_size > 0
-                        report["determinism"] = {
-                            "run2_exit_code": r2.returncode,
-                            "sha256_exact_match": (g2_ok and stream_sha256(out1) == stream_sha256(out2)),
-                            "sha256_excl_filename_match": (g2_ok and stream_header_norm_sha256(out1) == stream_header_norm_sha256(out2)),
-                        }
-                except subprocess.TimeoutExpired:
-                    report["generator"] = {"script": g_real, "status": "timed_out"}
-            # Confirm generator did not tamper with our read-only snapshot before opening.
-            if stream_sha256(snap_path) != ifc_sha:
-                emit({"status": "error", "error": "IFC snapshot hash mutated during generator_script execution"})
-                sys.exit(0)
-
+if __name__ == "__main__":
+    report["ifcopenshell_version"] = str(getattr(ifcopenshell, "__version__", "unknown"))
     try:
         model = ifcopenshell.open(str(snap_path))
     except Exception as exc:
-        emit({"status": "error", "ifc_file": real_ifc, "ifc_sha256": ifc_sha, "error": f"ifcopenshell.open failed: {exc}"})
+        emit({**report, "status": "error", "error": f"ifcopenshell.open failed: {exc}"})
         sys.exit(0)
     schema_id = str(getattr(model, "schema_identifier", None) or model.schema or "").upper()
     scale = float(ifcopenshell.util.unit.calculate_unit_scale(model))
@@ -2026,6 +1946,15 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         try:
             import ifcopenshell.validate as ifc_val
             bundled_ok = _has_bundled_express_rules(schema_id)
+
+            missing_express = None
+            if bundled_ok:
+                try:
+                    from _pytest import assertion
+                except ImportError:
+                    missing_express = "express_unavailable(_pytest)"
+            else:
+                missing_express = "missing_bundled_express_rules"
 
             class _CapLog:
                 def _fmt(self, msg, a):
@@ -2069,7 +1998,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
 
             old_cwd = os.getcwd()
             old_sys_path = list(sys.path)
-            with tempfile.TemporaryDirectory(dir="/tmp", prefix="hl_ifc_val_") as vtmp:
+            with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_val_") as vtmp:
                 os.chmod(vtmp, 0o700)
                 try:
                     os.chdir(vtmp)
@@ -2078,12 +2007,12 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                         p for p in sys.path
                         if p not in ("", ".") and os.path.realpath(p) != vtmp_real
                     ]
-                    ifc_val.validate(str(snap_path), _CapLog(), express_rules=bundled_ok)
+                    ifc_val.validate(str(snap_path), _CapLog(), express_rules=missing_express is None)
                 finally:
                     sys.path[:] = old_sys_path
                     os.chdir(old_cwd)
-            if not bundled_ok:
-                validation_status = "incomplete:missing_bundled_express_rules"
+            if missing_express:
+                validation_status = f"schema_only:{missing_express}"
             elif val_counts["aborted"] > 0:
                 validation_status = "incomplete:rule_aborted"
             elif val_counts["schema"] > 0 or val_counts["express"] > 0:
@@ -2294,28 +2223,55 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                     return t
         return None
 
-    def _classify_sprinkler(el) -> tuple[bool, bool, bool]:
+    def _classify_sprinkler(el, etype) -> tuple[bool, bool, bool]:
         # Returns (is_sprinkler, is_ambiguous_fire_terminal, deflector_assumed_from_bbox)
         # across BOTH IFC4 and IFC2X3 without guessing NOTDEFINED terminals as sprinklers!
-        etype = _effective_type_obj(el)
-        pt_occ = str(getattr(el, "PredefinedType", None) or "").upper()
-        pt_typ = str(getattr(etype, "PredefinedType", None) or "").upper() if etype is not None else ""
+        pt_occ = str(getattr(el, "PredefinedType", None) or "").strip().upper()
+        pt_typ = str(getattr(etype, "PredefinedType", None) or "").strip().upper()
         eff_pt = pt_occ if pt_occ not in ("", "NOTDEFINED") else pt_typ
         is_fire_term = el.is_a("IfcFireSuppressionTerminal") or (
             el.is_a("IfcFlowTerminal") and etype is not None and etype.is_a("IfcFireSuppressionTerminalType")
         )
         if not is_fire_term:
             return False, False, False
-        if eff_pt in ("SPRINKLER", "SPRINKLERDEFLECTOR"):
+        sprinkler_types = {"SPRINKLER", "SPRINKLERDEFLECTOR"}
+        if eff_pt == "USERDEFINED":
+            label = getattr(el, "ObjectType", None) if pt_occ == "USERDEFINED" else getattr(etype, "ElementType", None)
+            if not label:
+                label = getattr(etype, "ElementType", None)
+            is_sprinkler = bool(SPRINKLER_RE.search(str(label or "").upper()))
+            return is_sprinkler, not is_sprinkler, is_sprinkler
+        if eff_pt in sprinkler_types:
             return True, False, True
         if eff_pt in ("", "NOTDEFINED"):
             return False, True, False
         return False, False, False
 
+    def _distribution_kind(el, etype):
+        typed = etype is not None and etype.is_a() in MEP_DIST_TYPES
+        if el.is_a() in MEP_DIST or typed:
+            return True, False
+        if el.is_a() in ("IfcFlowSegment", "IfcFlowFitting"):
+            return True, True
+        if el.is_a("IfcBuildingElementProxy"):
+            object_kind = str(getattr(el, "ObjectType", None) or "")
+            return bool(include_proxies or PROXY_MEP_RE.search(object_kind)), False
+        return False, False
+
+    def _mesh_key(verts_mm, faces):
+        rounded = np.round(verts_mm, decimals=4)
+        rounded[rounded == 0] = 0
+        coords, ids = np.unique(rounded, axis=0, return_inverse=True)
+        triangles = np.unique(np.sort(ids.ravel()[faces], axis=1), axis=0)
+        digest = hashlib.sha256(coords.tobytes())
+        digest.update(triangles.tobytes())
+        return digest.digest()
+
     meta, prods = {}, []
     failed_shapes = 0
     degenerate_meshes = 0
     ambiguous_fire_terminals = []
+    ambiguous_dist_elements = []
     init_ok = bool(it.initialize())
     if init_ok:
         while True:
@@ -2345,7 +2301,11 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                     else:
                         tree.add_element(sh)
                         verts_mm = verts * 1000.0
-                        is_sp, is_amb_ft, defl_assumed = _classify_sprinkler(e)
+                        etype = _effective_type_obj(e)
+                        is_dist, is_amb_dist = _distribution_kind(e, etype)
+                        is_sp, is_amb_ft, defl_assumed = _classify_sprinkler(e, etype)
+                        if check_mep and is_amb_dist:
+                            ambiguous_dist_elements.append(f"#{e.id()}:{e.is_a()}:{e.Name or ''}")
                         if is_amb_ft:
                             ambiguous_fire_terminals.append(f"#{e.id()}:{e.is_a()}:{e.Name or ''}")
                         meta[e.id()] = {
@@ -2356,7 +2316,10 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                             "name": e.Name or f"#{e.id()}",
                             "lo": verts_mm.min(0),
                             "hi": verts_mm.max(0),
+                            "mesh_key": _mesh_key(verts_mm, faces),
                             "storey_id": elem_storey.get(e.id()),
+                            "is_dist": is_dist,
+                            "is_structural": any(e.is_a(cls) for cls in STRUCT_OBS),
                             "is_sprinkler": is_sp,
                             "defl_assumed": defl_assumed,
                         }
@@ -2395,11 +2358,12 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                     unresolved += 1
                     continue
                 key = (min(ia, ib), max(ia, ib))
-                ctype = str(getattr(c, "clash_type", "") or "")
+                raw_type = getattr(c, "clash_type", "")
+                ctype = {0: "protrusion", 1: "pierce", 2: "collision"}.get(raw_type, str(raw_type))
                 dist = getattr(c, "distance", None)
-                dist_mm = round(float(dist) * 1000.0, 2) if isinstance(dist, (int, float)) and math.isfinite(float(dist)) else None
+                metric_mm = round(float(dist) * 1000.0, 2) if isinstance(dist, (int, float)) and math.isfinite(float(dist)) else None
                 if key not in pairs:
-                    pairs[key] = {"clash_type": ctype, "distance_mm": dist_mm}
+                    pairs[key] = {"clash_type": ctype, "clash_metric_mm": metric_mm}
             except Exception:
                 unresolved += 1
         return pairs, unresolved
@@ -2415,11 +2379,39 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
             "aabb_gap_xyz_mm": [round(float(x), 2) for x in gap],
         }
         if extra:
-            if extra.get("clash_type"):
-                d["clash_type"] = extra["clash_type"]
-            if extra.get("distance_mm") is not None:
-                d["distance_mm"] = extra["distance_mm"]
+            d.update({k: v for k, v in extra.items() if v is not None})
         return d
+
+    def _bbox_overlap(a, b):
+        return np.minimum(a["hi"], b["hi"]) - np.maximum(a["lo"], b["lo"])
+
+    def _coincident_candidates():
+        # Sweep on the least congested axis. Compare equal bounds on all products,
+        # and coplanar/contained runs, without treating all overlapping envelopes as clashes.
+        if len(meta) < 2:
+            return
+        lows = np.array([m["lo"] for m in meta.values()])
+        spans = np.array([m["hi"] - m["lo"] for m in meta.values()])
+        axis = int(np.argmax(np.ptp(lows, axis=0) / np.maximum(spans.mean(axis=0), 1)))
+        active = []
+        for b in sorted(meta.values(), key=lambda m: (m["lo"][axis], m["id"])):
+            active = [a for a in active if a["hi"][axis] - b["lo"][axis] > tol_mm]
+            for a in active:
+                key = tuple(sorted((a["id"], b["id"])))
+                if key in pen_pairs or key in col_pairs:
+                    continue
+                depth = float(min(_bbox_overlap(a, b)))
+                if depth <= tol_mm:
+                    continue
+                same_bounds = (np.abs(a["lo"] - b["lo"]) <= 1e-6) & (np.abs(a["hi"] - b["hi"]) <= 1e-6)
+                if bool(same_bounds.all()) and a["mesh_key"] == b["mesh_key"]:
+                    yield key, {"clash_type": "duplicate_geometry", "overlap_depth_mm": round(depth, 2)}
+                elif a["is_dist"] and b["is_dist"]:
+                    a_contains_b = bool(((a["lo"] <= b["lo"]) & (a["hi"] >= b["hi"])).all())
+                    b_contains_a = bool(((b["lo"] <= a["lo"]) & (b["hi"] >= a["hi"])).all())
+                    if int(same_bounds.sum()) >= 2 or a_contains_b or b_contains_a:
+                        yield key, {"clash_type": "aabb_overlap_unconfirmed", "overlap_depth_mm": round(depth, 2)}
+            active.append(b)
 
     pen_pairs, pen_unres, pen_status = {}, 0, "ok"
     col_pairs, col_unres, col_status = {}, 0, "ok"
@@ -2442,23 +2434,32 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
             col_status = f"error:{type(exc).__name__}"
             bvh_note += f"collision_err:{exc}; "
 
-    # Deep penetrations (> tol_mm) are NEVER silently hidden behind IFC relations.
-    # For verified port/opening interfaces, ONLY exempt explicit `touch` clash_type
-    # (never exempt `collision` merely because IfcOpenShell 0.8.0 reports distance=0!).
-    def _is_pure_touch(info: dict) -> bool:
-        ct = str(info.get("clash_type") or "").strip().lower()
-        return ct in ("touch", "touching", "collision_touch")
-
+    # IfcOpenShell's pierce metric is the pierced line length. The smallest
+    # bounding-box overlap is a separate depth estimate for the tolerance gate.
+    for key, info in list(pen_pairs.items()):
+        depth = float(min(_bbox_overlap(meta[key[0]], meta[key[1]])))
+        if depth <= tol_mm:
+            del pen_pairs[key]
+        else:
+            info["overlap_depth_mm"] = round(depth, 2)
+    pen_pairs.update(_coincident_candidates())
     pen_design = {k: v for k, v in pen_pairs.items() if k not in interface_touch_pairs}
     pen_on_interfaces = {k: v for k, v in pen_pairs.items() if k in interface_touch_pairs}
-    touch_design = {
-        k: v for k, v in col_pairs.items()
-        if k not in pen_pairs and not (k in interface_touch_pairs and _is_pure_touch(v))
-    }
-    iface_touch_excluded = sum(
-        1 for k, v in col_pairs.items()
-        if k not in pen_pairs and k in interface_touch_pairs and _is_pure_touch(v)
-    )
+    touch_design, structural_contacts = {}, {}
+    iface_touch_excluded = 0
+    for key, info in col_pairs.items():
+        if key in pen_pairs:
+            continue
+        a, b = (meta[i] for i in key)
+        depth = float(min(_bbox_overlap(a, b)))
+        if depth <= tol_mm and key in interface_touch_pairs:
+            iface_touch_excluded += 1
+        elif 1e-6 < depth <= tol_mm:
+            continue
+        elif depth <= 1e-6 and a["is_structural"] and b["is_structural"]:
+            structural_contacts[key] = info
+        else:
+            touch_design[key] = info
 
     touch_by_cls = defaultdict(int)
     for i, j in touch_design:
@@ -2466,7 +2467,12 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         touch_by_cls[f"{c1} x {c2}"] += 1
 
     # Spatial-indexed stacked-run vertical clearance: checks global x global AND local x (local + global)!
-    runs = [m for m in meta.values() if m["cls"] in MEP_DIST]
+    dist_elems = [m for m in meta.values() if check_mep and m["is_dist"]]
+    vertical_ids = {
+        m["id"] for m in dist_elems
+        if m["hi"][2] - m["lo"][2] >= max(m["hi"][:2] - m["lo"][:2])
+    }
+    runs = [m for m in dist_elems if stack_h is not None and m["id"] not in vertical_ids]
     cell_sz = 2000.0
     grid = defaultdict(list)
     global_idxs = []
@@ -2539,7 +2545,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
             for ib in global_idxs:
                 if not _check_run_pair(ia, ib):
                     break
-    headroom_complete = hr_state["complete"]
+    headroom_complete = hr_state["complete"] if runs else "not_applicable"
 
     # Per-storey FFL datum resolution: only use single-storey fallback when model truly has 1 storey!
     datum_missing_elements = 0
@@ -2561,6 +2567,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
 
     env_raw = {}
     low_elems, upper_viols, plenum_viols = [], [], []
+    datum_needed = False
     for m in meta.values():
         gk = f"{m['cls']}|{m['otype']}" if m["otype"] else m["cls"]
         zmin, zmax = float(m["lo"][2]), float(m["hi"][2])
@@ -2570,13 +2577,22 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         env_raw[gk][1] = min(env_raw[gk][1], zmin)
         env_raw[gk][2] = max(env_raw[gk][2], zmax)
 
-        if m["cls"] in MEP_DIST or m["cls"] == "IfcBuildingElementProxy":
+        if check_mep and m["is_dist"]:
+            if upper_z is not None and zmax > float(upper_z) + 0.5:
+                upper_viols.append({
+                    "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
+                    "z_max_mm": round(zmax, 1),
+                    "limit_mm": float(upper_z),
+                })
+            check_clear_height = clear_h is not None and m["id"] not in vertical_ids
+            if not (check_clear_height or plenum):
+                continue
+            datum_needed = True
             efl = _elem_ffl_mm(m)
             if efl is None:
                 datum_missing_elements += 1
             else:
-                # Flag ANY element whose Z-interval intersects the occupied clearance band (efl, efl + clear_h)
-                if clear_h is not None and zmax > efl + 1.0 and zmin < efl + clear_h - 1.0:
+                if check_clear_height and zmax > efl + 1.0 and zmin < efl + clear_h - 1.0:
                     low_elems.append({
                         "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
                         "otype": m["otype"],
@@ -2584,12 +2600,6 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                         "z_range_mm": [round(zmin, 1), round(zmax, 1)],
                         "height_above_ffl_mm": round(zmin - efl, 1),
                         "deficit_mm": round((efl + clear_h) - zmin, 1),
-                    })
-                if upper_z is not None and zmax > float(upper_z) + 0.5:
-                    upper_viols.append({
-                        "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
-                        "z_max_mm": round(zmax, 1),
-                        "limit_mm": float(upper_z),
                     })
                 if plenum and len(plenum) == 2:
                     z_slab, z_floor = float(plenum[0]), float(plenum[1])
@@ -2601,7 +2611,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                                 "plenum_mm": [z_slab, z_floor],
                             })
 
-    datum_complete = (datum_missing_elements == 0)
+    datum_complete = (datum_missing_elements == 0) if datum_needed else "not_applicable"
 
     env_grp = {
         gk: {"count": v[0], "min_z_mm": round(v[1], 1), "max_z_mm": round(v[2], 1)}
@@ -2609,12 +2619,12 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
     }
 
     # IFC4 + IFC2X3 sprinkler obstruction check (includes columns/risers extending from below FFL!).
-    sprinklers = [m for m in meta.values() if m.get("is_sprinkler")]
+    sprinklers = [m for m in meta.values() if check_mep and m["is_sprinkler"]]
     sprinkler_viols = []
     if sprinklers:
         obstructions = [
             m for m in meta.values()
-            if (m["cls"] in MEP_DIST or m["cls"] in STRUCT_OBS or m["cls"] == "IfcBuildingElementProxy")
+            if m["is_dist"] or m["is_structural"] or m["cls"] == "IfcBuildingElementProxy"
         ]
         for sp in sprinklers:
             cx = 0.5 * (sp["lo"][0] + sp["hi"][0])
@@ -2646,7 +2656,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
 
     is_complete = (
         geometry_status == "complete"
-        and validation_status in ("ok", "errors")
+        and (validation_status in ("ok", "errors") or validation_status.startswith("schema_only:"))
         and pen_status == "ok"
         and col_status == "ok"
         and pen_unres == 0
@@ -2654,7 +2664,8 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         and headroom_complete
         and datum_complete
         and len(unchecked_profile_curves) == 0
-        and len(ambiguous_fire_terminals) == 0
+        and (not check_mep or len(ambiguous_fire_terminals) == 0)
+        and len(ambiguous_dist_elements) == 0
     )
     has_issues = (
         schema_error_total > 0
@@ -2687,6 +2698,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         "failed_shapes": failed_shapes,
         "degenerate_meshes": degenerate_meshes,
         "validation_status": validation_status,
+        "express_status": "unverified" if validation_status.startswith("schema_only:") else validation_status,
         "validation_aborted_rules_count": aborted_rule_total,
         "validation_aborted_rules": aborted_rule_notes[:10],
         "schema_error_count": schema_error_total,
@@ -2711,7 +2723,13 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         "bvh_touching_examples": [fmt_pair(i, j, touch_design[(i, j)]) for i, j in touch_sorted[:25]],
         "bvh_touching_omitted_count": max(0, len(touch_sorted) - 25),
         "interface_touch_excluded_count": iface_touch_excluded,
+        "structural_contacts_count": len(structural_contacts),
+        "structural_contacts": [fmt_pair(i, j, structural_contacts[(i, j)]) for i, j in sorted(structural_contacts)[:20]],
         "headroom_complete": headroom_complete,
+        "vertical_runs_count": len(vertical_ids),
+        "vertical_runs": [f"#{m['id']}:{m['name']}" for m in dist_elems if m["id"] in vertical_ids][:25],
+        "ambiguous_dist_elements_count": len(ambiguous_dist_elements),
+        "ambiguous_dist_elements": ambiguous_dist_elements[:15],
         "stacked_headroom_violation_count": len(stack_viols),
         "stacked_headroom_violations": stack_viols[:25],
         "clear_height_band_count": len(low_elems),
@@ -2721,8 +2739,8 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         "underfloor_plenum_violation_count": len(plenum_viols),
         "underfloor_plenum_violations": plenum_viols[:20],
         "sprinklers_detected": len(sprinklers),
-        "ambiguous_fire_terminals_count": len(ambiguous_fire_terminals),
-        "ambiguous_fire_terminals": ambiguous_fire_terminals[:15],
+        "ambiguous_fire_terminals_count": len(ambiguous_fire_terminals) if check_mep else 0,
+        "ambiguous_fire_terminals": ambiguous_fire_terminals[:15] if check_mep else [],
         "sprinkler_deflector_assumed_bbox_count": sum(1 for sp in sprinklers if sp.get("defl_assumed")),
         "sprinkler_zone_violation_count": len(sprinkler_viols),
         "sprinkler_zone_violations": sprinkler_viols[:20],
@@ -2732,6 +2750,152 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
         report["bvh_note"] = bvh_note.strip()
 
     emit(report)
+"""
+
+
+_IFC_3D_SCRIPT = _COMMON_PAYLOAD_HELPERS + "\nworker_src = " + repr(_IFC_3D_WORKER) + r"""
+import subprocess, tempfile, time
+
+cfg = json.loads(sys.argv[1])
+allowed_root_raw = cfg.get("allowed_root")
+read_only = bool(cfg.get("read_only", False))
+ifc_raw = cfg["ifc_path"]
+gen_script = cfg.get("generator_script")
+check_det = bool(cfg.get("check_determinism", False))
+script_to = int(cfg.get("script_timeout_sec", 120))
+budget_sec = float(cfg.get("budget_sec", 240.0))
+deadline = time.monotonic() + max(1.0, budget_sec)
+
+if read_only and gen_script:
+    emit({"status": "error", "error": "generator_script is disabled in read-only Auditor mode; audit ifc_path directly."})
+    sys.exit(0)
+
+def stream_sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+def stream_header_norm_sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    in_header = True
+    with open(p, "rb") as fh:
+        for raw_ln in fh:
+            if in_header and raw_ln.startswith(b"DATA;"):
+                in_header = False
+            if in_header and raw_ln.lstrip().startswith(b"FILE_NAME("):
+                continue
+            h.update(raw_ln)
+    return h.hexdigest()
+
+_tmp_base = "/tmp" if os.path.isdir("/tmp") else None
+with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_tmp:
+    os.chmod(snap_tmp, 0o700)
+    snap_path = Path(snap_tmp) / "delivered.ifc"
+    real_ifc, ifc_sha, ifc_hdr_sha, _, snap_err = snapshot_confined_file(
+        ifc_raw, allowed_root_raw, snap_path, hash_ifc_header_norm=True
+    )
+    if snap_err:
+        emit({"status": "error", "error": snap_err})
+        sys.exit(0)
+    try:
+        os.chmod(snap_path, 0o444)
+    except OSError:
+        pass
+
+    report = {
+        "ifc_file": real_ifc,
+        "ifc_sha256": ifc_sha,
+    }
+
+    # Engineer-only optional determinism comparison (compares against exact snapshotted hash!).
+    if gen_script and not read_only:
+        g_real, _, g_err = resolve_confined(
+            gen_script, allowed_root_raw, expect="file", allow_tmp_work=True
+        )
+        if g_err:
+            report["generator"] = {"error": f"generator_script rejected: {g_err}"}
+        else:
+            with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifcgen_") as gtmp:
+                os.chmod(gtmp, 0o700)
+                gtmp_p = Path(gtmp)
+                out1 = gtmp_p / "gen_run1.ifc"
+                rem1 = max(10, int(min(script_to, max(10.0, deadline - time.monotonic() - 40.0))))
+                t0 = time.monotonic()
+                try:
+                    r1 = subprocess.run(
+                        [sys.executable, g_real, str(out1)],
+                        capture_output=True, text=True, timeout=rem1,
+                        env={**os.environ, "PYTHONHASHSEED": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                    dt1 = round(time.monotonic() - t0, 2)
+                    g_ok = r1.returncode == 0 and out1.exists() and out1.stat().st_size > 0
+                    report["generator"] = {
+                        "script": g_real,
+                        "exit_code": r1.returncode,
+                        "seconds": dt1,
+                        "matches_delivered_sha256": (g_ok and stream_sha256(out1) == ifc_sha),
+                        "matches_delivered_excl_filename": (g_ok and stream_header_norm_sha256(out1) == ifc_hdr_sha),
+                        "stderr_tail": (r1.stderr or "")[-400:],
+                    }
+                    if g_ok and check_det and (deadline - time.monotonic() > 35.0):
+                        out2 = gtmp_p / "gen_run2.ifc"
+                        rem2 = max(10, int(min(script_to, deadline - time.monotonic() - 25.0)))
+                        r2 = subprocess.run(
+                            [sys.executable, g_real, str(out2)],
+                            capture_output=True, text=True, timeout=rem2,
+                            env={**os.environ, "PYTHONHASHSEED": "42", "PYTHONDONTWRITEBYTECODE": "1"},
+                        )
+                        g2_ok = r2.returncode == 0 and out2.exists() and out2.stat().st_size > 0
+                        report["determinism"] = {
+                            "run2_exit_code": r2.returncode,
+                            "sha256_exact_match": (g2_ok and stream_sha256(out1) == stream_sha256(out2)),
+                            "sha256_excl_filename_match": (g2_ok and stream_header_norm_sha256(out1) == stream_header_norm_sha256(out2)),
+                        }
+                except subprocess.TimeoutExpired:
+                    report["generator"] = {"script": g_real, "status": "timed_out"}
+            # Confirm generator did not tamper with our read-only snapshot before opening.
+            if stream_sha256(snap_path) != ifc_sha:
+                emit({"status": "error", "error": "IFC snapshot hash mutated during generator_script execution"})
+                sys.exit(0)
+
+
+    # Native geometry and validation can hang inside ifcopenshell for some
+    # models. The parent owns the snapshot and can still publish a report.
+    loader = (
+        "import json,sys;"
+        "d=json.load(sys.stdin);"
+        "sys.argv=['ifc_worker',json.dumps(d['input'])];"
+        "exec(d['script'],{'__name__':'__main__'})"
+    )
+    job = {
+        "script": worker_src,
+        "input": {"cfg": cfg, "snapshot": str(snap_path), "report": report},
+    }
+    try:
+        result = subprocess.run(
+            [sys.executable, "-P", "-c", loader],
+            input=json.dumps(job), capture_output=True,
+            encoding="utf-8", errors="replace", cwd=snap_tmp,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"},
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+        result.check_returncode()
+        worker_report = json.loads(result.stdout.strip().splitlines()[-1])
+        if not isinstance(worker_report, dict) or "status" not in worker_report:
+            raise ValueError("invalid IFC worker report")
+    except subprocess.TimeoutExpired:
+        worker_report = {**report, "status": "incomplete", "geometry_status": "timeout"}
+    except (OSError, subprocess.CalledProcessError, IndexError, ValueError) as exc:
+        worker_report = {
+            **report, "status": "incomplete", "geometry_status": "worker_error",
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+        }
+    emit(worker_report)
 """
 
 
@@ -2898,7 +3062,8 @@ def extract_text(p: Path) -> tuple[str, dict]:
                     ocr_pages = []
                     partial = False
                     limit = min(len(doc), 40)
-                    img_filter = [_pdfium.raw.FPDF_PAGEOBJ_IMAGE]
+                    image_type = _pdfium.raw.FPDF_PAGEOBJ_IMAGE
+                    form_type = _pdfium.raw.FPDF_PAGEOBJ_FORM
                     def _pdfium_page_needs_ocr(pg_obj, txt_s: str) -> bool:
                         s_len = len(txt_s.strip())
                         if s_len < 20:
@@ -2909,9 +3074,19 @@ def extract_text(p: Path) -> tuple[str, dict]:
                                 p_area = abs(pw * ph)
                                 if p_area > 0:
                                     img_area = 0.0
-                                    for im_o in pg_obj.get_objects(filter=img_filter):
-                                        l, b, r, top = im_o.get_pos()
-                                        img_area += abs((r - l) * (top - b))
+                                    forms = {}
+                                    for obj in pg_obj.get_objects(
+                                        filter=[image_type, form_type], max_depth=16
+                                    ):
+                                        parent = forms.get(obj.level - 1)
+                                        if obj.type == form_type:
+                                            matrix = obj.get_matrix()
+                                            forms[obj.level] = matrix if parent is None else matrix.multiply(parent)
+                                            continue
+                                        get_bounds = getattr(obj, "get_bounds", None) or obj.get_pos
+                                        bounds = get_bounds()
+                                        l, b, r, top = bounds if parent is None else parent.on_rect(*bounds)
+                                        img_area += max(0, min(r, pw) - max(l, 0)) * max(0, min(top, ph) - max(b, 0))
                                     if img_area / p_area > 0.50:
                                         return True
                             except Exception:
@@ -3320,6 +3495,7 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
         not cap_hit
         and not timed_out
         and skipped_oversize == 0
+        and skipped_hidden_files == 0
         and unreadable_files == 0
         and len(walk_errors) == 0
         and len(skipped_symlink_dirs) == 0
@@ -3655,6 +3831,16 @@ async def run_audit_tool(
       check_det = args.get("check_determinism", False)
       if not isinstance(check_det, bool):
         return "error: check_determinism must be a boolean."
+      checks = args.get("checks", ["clash", "validation", "mep"])
+      if (
+          not isinstance(checks, list)
+          or any(not isinstance(check, str) or check not in ("clash", "validation", "mep") for check in checks)
+          or not {"clash", "validation"}.issubset(checks)
+      ):
+        return "error: checks must include 'clash' and 'validation', and may include 'mep'."
+      include_proxies = args.get("include_proxies", False)
+      if not isinstance(include_proxies, bool):
+        return "error: include_proxies must be a boolean."
       tol_mm = _reject_bool_number(
           args["clash_tolerance_mm"] if "clash_tolerance_mm" in args else 1.0,
           "clash_tolerance_mm",
@@ -3722,6 +3908,8 @@ async def run_audit_tool(
           "ifc_path": resolved_ifc,
           "allowed_root": workdir,
           "read_only": is_read_only,
+          "checks": checks,
+          "include_proxies": include_proxies,
           "generator_script": resolved_gen,
           "check_determinism": check_det,
           "clash_tolerance_mm": tol_mm,

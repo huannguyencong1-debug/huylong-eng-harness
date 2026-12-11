@@ -103,6 +103,7 @@ COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
+MCP_SERVER_START_TIMEOUT_SEC = 30.0
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
@@ -443,6 +444,14 @@ def unique_name(name: str, taken: Any) -> str:
     n += 1
     candidate = f"{name[:63 - len(str(n))]}_{n}"
   return candidate
+
+
+def mcp_registration(
+    qualified_name: str, taken: Any, tool: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+  """Keep the original name with the alias used for dispatch."""
+  alias = unique_name(qualified_name, taken)
+  return alias, {**tool, "_original_mcp_qualified_name": qualified_name}
 
 
 def visible(text: str) -> str:
@@ -1479,19 +1488,36 @@ class Agent:
     Returns:
       The system-prompt section describing the available MCP tools.
     """
-    for spec in self.session.mcp_servers:
-      server = MCPServer(self.session, spec)
+    async def connect(spec: dict[str, Any]) -> MCPServer | None:
       try:
-        await server.start()
-      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
-        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
-        continue
-      for t in server.tools:
-        name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
-        self.mcp[unique_name(name, self.mcp)] = (server, t)
+        server = MCPServer(self.session, spec)
+        await asyncio.wait_for(server.start(), timeout=MCP_SERVER_START_TIMEOUT_SEC)
+      except asyncio.TimeoutError:
+        await self.session.log(f"MCP server {spec.get('name', '?')} timed out")
+        return None
+      except (taskbridge.TaskError, RuntimeError, ValueError, KeyError) as exc:
+        await self.session.log(f"MCP server {spec.get('name', '?')} unavailable: {exc}")
+        return None
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
+      return server
+
+    pending = [asyncio.create_task(connect(spec)) for spec in self.session.mcp_servers]
+    try:
+      await asyncio.gather(*pending)
+    finally:
+      # Preserve configuration order for aliases, even after a bootstrap timeout.
+      for task in pending:
+        if not task.done() or task.cancelled() or task.exception() is not None:
+          continue
+        server = task.result()
+        if server is None:
+          continue
+        for t in server.tools:
+          name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+          alias, registered = mcp_registration(name, self.mcp, t)
+          self.mcp[alias] = (server, registered)
     return self.finalize_mcp_registration()
 
   def finalize_mcp_registration(self) -> str:
@@ -1536,7 +1562,9 @@ class Agent:
         )
     )
 
-  def find_mcp(self, query: str) -> str:
+  def find_mcp(
+      self, query: str, *, registry: dict[str, tuple[Any, dict[str, Any]]] | None = None
+  ) -> str:
     """Finds MCP tools matching `query` and formats their schemas.
 
     Returns as many matching tool schemas as fit within `TOOL_RESULT_CHARS`
@@ -1544,6 +1572,7 @@ class Agent:
 
     Args:
       query: Tool name or search keywords.
+      registry: Optional phase-specific view of the registered tools.
 
     Returns:
       Formatted descriptions and JSON parameter schemas of matching tools.
@@ -1559,9 +1588,10 @@ class Agent:
           + sum(w in text for w in words)
       )
 
+    tools = self.mcp if registry is None else registry
     best = [
         item
-        for item in sorted(self.mcp.items(), key=score, reverse=True)[:8]
+        for item in sorted(tools.items(), key=score, reverse=True)[:8]
         if score(item) > 0
     ]
     if not best:
@@ -2010,7 +2040,7 @@ class Agent:
               visible(head + reply.text) or self.session.final_message
           )
         raise CutOff() from None
-    except _TRANSPORT_ERRORS as exc:
+    except _TRANSPORT_ERRORS + (openai.APIConnectionError,) as exc:
       # If the model already delivered a valid finish_reason (stop/tool_calls)
       # and transport dropped only while awaiting trailing usage/EOF, accept
       # the completed turn instead of replaying inference (H1).
@@ -2145,6 +2175,12 @@ class Agent:
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
 
+  def _registered_mcp_permitted(
+      self, name: str, entry: tuple[Any, dict[str, Any]]
+  ) -> bool:
+    """Allow a registered tool unless the active phase restricts its use."""
+    return True
+
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
 
@@ -2163,8 +2199,11 @@ class Agent:
         args = json.loads(args) if isinstance(args, str) else args
         if name not in self.mcp:
           return f"error: no tool named {name!r}; use mcp_find"
-      if name in self.mcp:
-        server, t = self.mcp[name]
+      entry = self.mcp.get(name)
+      if entry is not None:
+        if not self._registered_mcp_permitted(name, entry):
+          return f"error: MCP tool {name!r} is blocked in this phase"
+        server, t = entry
         return clip(await server.call(t["name"], args))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
@@ -2784,7 +2823,7 @@ except Exception as exc:
           candidate = await self.session.read_file(resolved)
           if candidate.startswith(b"%PDF-"):
             is_pdf = True
-            if _fitz is not None:
+            if _pdfium is not None:
               raw_bytes, meta = await asyncio.to_thread(
                   self._render_pdf_bytes_locally,
                   candidate,
