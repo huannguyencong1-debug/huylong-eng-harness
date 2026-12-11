@@ -1,7 +1,11 @@
 # Copyright 2026 Contributors
+# Portions of PhaseAgent.run_phase and PhaseAgent.finish are adapted from
+# sample_submissions/custom-openai/serve.py, Copyright 2026 Google LLC
+# (Apache-2.0). Modified 2026 by Contributors: phase deadlines, turn caps,
+# read-only policy, verdict handling.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Huy Long V3.0 4-Phase Physical Engineering Agent Harness for Kaggle PLE.
+"""Huy Long V3.5 4-Phase Physical Engineering Agent Harness for Kaggle PLE.
 
 Architecture:
   - Short tasks (<= 10 min, e.g. `kit check` smoke/MCP/cancel tests): single
@@ -20,7 +24,7 @@ Architecture:
         cache-preserving independent session reuse on Rounds 2–3, read-only,
         AUDIT_EFFORT, ~25% time, up to MAX_AUDIT_ROUNDS=3): executes Dual-Mode
         adversarial QA-QC (Lens A Quantitative/Geometry/Register/Spec + Lens B
-        5-Point Forensic Peer-Review Falsification), returning PASS or severity-
+        Claim-Triggered Forensic Peer-Review Probes), returning PASS or severity-
         ranked FIX ITEMS routed back to the Engineer with phase fault containment.
 """
 
@@ -61,24 +65,41 @@ FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "50"))
 TURN_WARN_REMAINING = 5
 _UNSET = object()
 
+_TAG_PREFIX_RE = r"^\s*(?:[*_`]*\s*(?:[-*•]|\d+[.)]|#{1,6})\s*)?[*_`]*\["
+_ALL_TAGS_PAT = "|".join(re.escape(t) for t in prompts.ALL_SEVERITY_TAGS)
+_BLOCKING_TAGS_PAT = "|".join(
+    re.escape(t) for t in prompts.BLOCKING_SEVERITY_TAGS
+)
+_CRIT_TAGS_PAT = "|".join(re.escape(t) for t in prompts.CRITICAL_SEVERITY_TAGS)
+
 PASS_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?"
     r"(?:[*_`\"']*(?:audit\s+)?(?:verdict|status|result)[*_`\"']*\s*"
     r"[:\-–—][*_`\"']*\s*)?"
-    r"[*_`\"']*PASS[*_`\"']*(?:[.!][*_`\"']*)?\s*$",
+    r"[*_`\"']*PASS[*_`\"']*(?:\s*\([^)\n]*\))?(?:[.!][*_`\"']*)?\s*$",
     re.I,
 )
 STRUCTURED_PASS_LINE_RE = re.compile(
-    r"(?im)^\s*(?:#{1,6}\s*)?[*_`\"']*(?:audit\s+)?verdict[*_`\"']*\s*[:\-–—]\s*[*_`\"']*PASS[*_`\"']*(?:[.!][*_`\"']*)?\s*$"
+    r"(?im)^\s*(?:#{1,6}\s*)?[*_`\"']*(?:audit\s+)?verdict[*_`\"']*\s*[:\-–—]\s*"
+    r"[*_`\"']*PASS[*_`\"']*(?:\s*\([^)\n]*\))?(?:[.!][*_`\"']*)?\s*$"
 )
 STRUCTURED_FIX_LINE_RE = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*)?[*_`\"']*(?:audit\s+)?verdict[*_`\"']*\s*[:\-–—]\s*[*_`\"']*FIX[*_`\"']*"
 )
 ANY_FIX_ITEM_RE = re.compile(
-    r"(?im)^\s*(?:[-*•]|\d+[.)]|#{1,6})?\s*[*_`]*\[(?:CRITICAL-SAFETY|CRITICAL-FORENSIC|MISSING-DELIVERABLE|HIGH|MEDIUM|LOW|FIX)[^\]]*\]"
+    rf"(?im){_TAG_PREFIX_RE}(?:{_ALL_TAGS_PAT})(?:\b[^\]]*)?\]"
+)
+BLOCKING_FIX_RE = re.compile(
+    rf"(?im){_TAG_PREFIX_RE}(?:{_BLOCKING_TAGS_PAT})(?:\b[^\]]*)?\]"
 )
 CRITICAL_FIX_RE = re.compile(
-    r"(?im)^\s*(?:[-*•]|\d+[.)]|#{1,6})?\s*[*_`]*\[(?:CRITICAL-SAFETY|CRITICAL-FORENSIC|MISSING-DELIVERABLE)\]"
+    rf"(?im){_TAG_PREFIX_RE}(?:{_CRIT_TAGS_PAT})(?:\b[^\]]*)?\]"
+)
+_HIGH_LINE_RE = re.compile(rf"(?im){_TAG_PREFIX_RE}HIGH(?:\b[^\]]*)?\].*$")
+_UNVERIFIED_HINT_RE = re.compile(
+    r"\b(?:unverified|partial|needs_ocr|partial_needs_ocr|needs_visual_review|"
+    r"archive_not_expanded|oversize|unsupported|cannot\s+verify|not\s+verified)\b",
+    re.I,
 )
 
 
@@ -90,6 +111,8 @@ class AuditVerdict:
   completed: bool
   round_num: int
   critical_tags: list[str] = field(default_factory=list)
+  blocking_tags: list[str] = field(default_factory=list)
+  unverified_only_high: bool = False
   raw_text: str = ""
 
 KNOWLEDGE_TOOLS = [
@@ -261,7 +284,6 @@ def _is_pass_verdict(text: str) -> bool:
   last_ln = non_empty[-1]
   if (
       STRUCTURED_PASS_LINE_RE.fullmatch(last_ln)
-      and not ANY_FIX_ITEM_RE.search(cleaned)
       and not STRUCTURED_FIX_LINE_RE.search(cleaned)
   ):
     return True
@@ -310,12 +332,25 @@ def _parse_audit_verdict(
         round_num=round_num,
         raw_text=text,
     )
-  crit_tags = [m.group(0).strip() for m in CRITICAL_FIX_RE.finditer(cleaned)]
+  # Only count severity tags in the FIX ITEMS section AFTER the last VERDICT: FIX line
+  # (or across cleaned text when neither VERDICT: PASS nor VERDICT: FIX appears).
+  fix_matches = list(STRUCTURED_FIX_LINE_RE.finditer(cleaned))
+  fix_section = cleaned[fix_matches[-1].end():] if fix_matches else cleaned
+  crit_tags = [m.group(0).strip() for m in CRITICAL_FIX_RE.finditer(fix_section)]
+  blocking_tags = [m.group(0).strip() for m in BLOCKING_FIX_RE.finditer(fix_section)]
+  high_lines = [m.group(0) for m in _HIGH_LINE_RE.finditer(fix_section)]
+  unverified_only_high = (
+      not crit_tags
+      and bool(blocking_tags)
+      and len(high_lines) == len(blocking_tags)
+      and all(bool(_UNVERIFIED_HINT_RE.search(ln)) for ln in high_lines)
+  )
   has_actionable = bool(
       crit_tags
-      or ANY_FIX_ITEM_RE.search(cleaned)
-      or STRUCTURED_FIX_LINE_RE.search(cleaned)
-      or re.search(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+\S", cleaned)
+      or blocking_tags
+      or ANY_FIX_ITEM_RE.search(fix_section)
+      or bool(fix_matches)
+      or re.search(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+\S", fix_section)
   )
   if not has_actionable:
     return AuditVerdict(
@@ -329,6 +364,8 @@ def _parse_audit_verdict(
       completed=True,
       round_num=round_num,
       critical_tags=crit_tags,
+      blocking_tags=blocking_tags,
+      unverified_only_high=unverified_only_high,
       raw_text=text,
   )
 
@@ -891,11 +928,12 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 @dataclass
 class _WorkspaceSnapshot:
-  """Host-held snapshot manifest (never trusts container-side manifest files)."""
+  """Host-held snapshot digest & manifest hash (never overflows evaluator stdout)."""
 
   snap_dir: str
   target: str
-  rels: tuple[str, ...]
+  file_count: int
+  manifest_sha256: str
   pre_digest: str
 
 
@@ -980,7 +1018,10 @@ async def _snapshot_workspace_dir(
       "   if not b: break\n"
       "   d_fh.write(b); fh_h.update(b)\n"
       " h.update(f'{rel}:{sz}:{fh_h.hexdigest()}\\n'.encode()); rels.append(rel)\n"
-      "print(json.dumps({'target':target,'rels':rels,'digest':h.hexdigest()}))\""
+      "mbytes=json.dumps({'target':target,'rels':rels},separators=(',',':')).encode('utf-8')\n"
+      "msha=hashlib.sha256(mbytes).hexdigest()\n"
+      "with open(os.path.join(dst,'manifest.json'),'wb') as mfh: mfh.write(mbytes)\n"
+      "print(json.dumps({'target':target,'n':len(rels),'digest':h.hexdigest(),'manifest_sha256':msha}))\""
   )
   try:
     res = await asyncio.wait_for(session.exec(cmd, 25), timeout=30.0)
@@ -991,12 +1032,21 @@ async def _snapshot_workspace_dir(
       return None
     data = json.loads(lines[-1])
     target = str(data["target"])
-    rels = tuple(str(r) for r in data["rels"])
+    file_count = int(data["n"])
     digest = str(data["digest"])
-    if not target or not _HEX64_RE.fullmatch(digest):
+    manifest_sha256 = str(data["manifest_sha256"])
+    if (
+        not target
+        or not _HEX64_RE.fullmatch(digest)
+        or not _HEX64_RE.fullmatch(manifest_sha256)
+    ):
       return None
     return _WorkspaceSnapshot(
-        snap_dir=snap_dir, target=target, rels=rels, pre_digest=digest
+        snap_dir=snap_dir,
+        target=target,
+        file_count=file_count,
+        manifest_sha256=manifest_sha256,
+        pre_digest=digest,
     )
   except Exception:  # pylint: disable=broad-exception-caught
     return None
@@ -1005,15 +1055,16 @@ async def _snapshot_workspace_dir(
 async def _restore_workspace_dir(
     session: taskbridge.Session, snap: _WorkspaceSnapshot
 ) -> bool:
-  """Restores from host-held manifest, verifies post-restore content digest, THEN removes backup."""
-  import base64 as _b64  # pylint: disable=import-outside-toplevel
-  manifest_b64 = _b64.b64encode(
-      json.dumps({"target": snap.target, "rels": list(snap.rels)}).encode("utf-8")
-  ).decode("ascii")
+  """Verifies host-held manifest_sha256, restores files, verifies post-restore content digest, THEN removes backup."""
   cmd = (
       "PYTHONDONTWRITEBYTECODE=1 python3 -c \""
-      f"import base64,json,os,shutil,sys;src={snap.snap_dir!r};"
-      f"m=json.loads(base64.b64decode({manifest_b64!r}).decode());"
+      f"import hashlib,json,os,shutil,sys;src={snap.snap_dir!r};"
+      f"exp_msha={snap.manifest_sha256!r};"
+      "mpath=os.path.join(src,'manifest.json')\n"
+      "if not os.path.isfile(mpath): sys.exit(1)\n"
+      "mbytes=open(mpath,'rb').read()\n"
+      "if hashlib.sha256(mbytes).hexdigest()!=exp_msha: sys.exit(4)\n"
+      "m=json.loads(mbytes.decode('utf-8'))\n"
       "target=m['target']; keep=set(m['rels']); fdir=os.path.join(src,'files')\n"
       "if not os.path.isdir(fdir): sys.exit(1)\n"
       "excl={'.git','__pycache__','artifacts'}\n"
@@ -1060,7 +1111,7 @@ def _step_down_effort(level: str) -> str:
 
 
 async def solve(session: taskbridge.Session) -> str:
-  """Runs the V3.0 4-phase engineering harness on a PLE task session."""
+  """Runs the V3.5 4-phase engineering harness on a PLE task session."""
   engine.SUMMARY_PROMPT = prompts.SUMMARY_PROMPT
   total_left = session.time_left()
   print(
@@ -1122,6 +1173,17 @@ async def solve(session: taskbridge.Session) -> str:
 
   # Phase 1: Read-only Reconnaissance & Specification Brief (snapshot-protected)
   recon_snap = await _snapshot_workspace_dir(session, "recon")
+  audit_enabled = recon_snap is not None
+  if not audit_enabled:
+    # Snapshot unavailable: do not reserve 25% of time for an audit phase that cannot verify integrity.
+    if session_end is not None:
+      engineer_deadline = max(now + MIN_PHASE_SEC, session_end - MIN_PHASE_SEC)
+    else:
+      engineer_deadline = now + max(MIN_PHASE_SEC, total_sec)
+    await session.log(
+        "phase[AUDITOR]: snapshot unavailable before RECON; skipping audit loop"
+        " and extending ENGINEER budget"
+    )
   recon = PhaseAgent(
       session,
       role_name="RECON",
@@ -1278,7 +1340,7 @@ async def solve(session: taskbridge.Session) -> str:
         session.final_message = summary
 
   try:
-    for round_idx in range(1, MAX_AUDIT_ROUNDS + 1):
+    for round_idx in range(1, (MAX_AUDIT_ROUNDS + 1) if audit_enabled else 1):
       rem = session.time_left()
       if rem is not None and rem < MIN_PHASE_SEC * 2:
         await session.log(
@@ -1286,6 +1348,18 @@ async def solve(session: taskbridge.Session) -> str:
         )
         await _rollback_pending_fix(
             f"round {round_idx} verification skipped due to low remaining budget"
+        )
+        break
+
+      aud_snap = await _snapshot_workspace_dir(session, f"aud_r{round_idx}")
+      if aud_snap is None:
+        await session.log(
+            f"phase[AUDITOR-{round_idx}]: WARNING [AUDITOR-SNAPSHOT-FAILED]"
+            " unable to snapshot workspace before audit; skipping AUDITOR to"
+            " avoid wasted cost"
+        )
+        await _rollback_pending_fix(
+            f"AUDITOR-{round_idx} skipped because workspace snapshot failed"
         )
         break
 
@@ -1304,9 +1378,11 @@ async def solve(session: taskbridge.Session) -> str:
           "Independently audit every deliverable directly against raw source"
           " files on disk now (a polished summary or passing arithmetic is NOT"
           " sufficient without running applicable deterministic tools and"
-          " adversarial probes). End with `VERDICT: PASS` only if all checked"
-          " deliverables hold, or `VERDICT: FIX` followed by numbered concrete"
-          " FIX ITEMS."
+          " adversarial probes). Never start Evidence Summary lines with"
+          " bracketed severity tags; put any HOLD/memo-quality note ABOVE the"
+          " verdict, and end with exact `VERDICT: PASS` alone on the final line"
+          " (never `VERDICT: HOLD`), or `VERDICT: FIX` followed by numbered"
+          " concrete FIX ITEMS."
       )
       if reuse_auditor and auditor is not None:
         auditor.role_name = f"AUDITOR-{round_idx}"
@@ -1318,8 +1394,12 @@ async def solve(session: taskbridge.Session) -> str:
             "Re-verify every prior fix item directly on disk (re-running"
             " inspect_xlsx_live / inspect_ifc_3d / scan_corpus_obligations /"
             " view_image as applicable) and confirm no regressions were"
-            " introduced. End with `VERDICT: PASS` if all deliverables hold, or"
-            " `VERDICT: FIX` followed by any remaining concrete FIX ITEMS."
+            " introduced. In the Evidence Summary report resolved items as"
+            " `RESOLVED - <description>` without starting lines with bracketed"
+            " severity tags; put any HOLD/memo-quality note ABOVE the verdict,"
+            " and end with exact `VERDICT: PASS` alone on the final line (never"
+            " `VERDICT: HOLD`), or `VERDICT: FIX` followed by any remaining"
+            " concrete FIX ITEMS."
         )
         audit_sys = ""
       else:
@@ -1342,7 +1422,6 @@ async def solve(session: taskbridge.Session) -> str:
       audit_max_turns = (
           min(AUDITOR_MAX_TURNS, 30) if round_idx == MAX_AUDIT_ROUNDS else AUDITOR_MAX_TURNS
       )
-      aud_snap = await _snapshot_workspace_dir(session, f"aud_r{round_idx}")
       verdict = ""
       audit_degraded = False
       aud_integrity_ok = False
@@ -1453,17 +1532,14 @@ async def solve(session: taskbridge.Session) -> str:
         await session.log(f"phase[AUDITOR-{round_idx}]: PASSED")
         break
 
-      # Keep pending_fix_snap whenever ANY defect blocker remains ([CRITICAL-*],
-      # [MISSING-DELIVERABLE], [HIGH], or [CONSISTENCY]) — only release it on
-      # PASS or pure non-blocking [OPTIMIZATION]-only feedback.
+      # Keep pending_fix_snap whenever ANY concrete defect blocker remains
+      # ([CRITICAL-*], [MISSING-DELIVERABLE], [CONSISTENCY], or non-UNVERIFIED [HIGH]).
+      # Pure residual UNVERIFIED-only [HIGH] or [OPTIMIZATION] items must NOT roll back
+      # a confirmed prior fix.
       rem_after = session.time_left()
       has_defect_blocker = bool(
           verdict_obj.critical_tags
-          or re.search(
-              r"(?m)^\s*(?:\d+[.)]|[-*•])\s*(?:[*_`]*)\[(?:HIGH|CONSISTENCY|CRITICAL-[A-Z-]+|MISSING-DELIVERABLE)\]",
-              _strip_code_fences(verdict),
-              re.I,
-          )
+          or (verdict_obj.blocking_tags and not verdict_obj.unverified_only_high)
       )
       if round_idx == MAX_AUDIT_ROUNDS and not verdict_obj.critical_tags:
         if not has_defect_blocker and pending_fix_snap is not None:
@@ -1474,8 +1550,13 @@ async def solve(session: taskbridge.Session) -> str:
               f"AUDITOR-{round_idx} reported residual defect blocker on prior fix"
           )
         await session.log(
-            f"phase[AUDITOR-{round_idx}]: residual non-critical items only;"
-            " concluding cleanly without unverified final edit"
+            f"phase[AUDITOR-{round_idx}]: residual"
+            + (
+                " UNVERIFIED-only [HIGH]"
+                if verdict_obj.unverified_only_high
+                else " non-critical"
+            )
+            + " items only; concluding cleanly without unverified final edit"
         )
         break
 
@@ -1620,7 +1701,10 @@ async def solve(session: taskbridge.Session) -> str:
                   f"## Post-Emergency-Fix Delivery Summary\n{summary}\n\n"
                   "Run deterministic re-verification on the modified deliverables"
                   " to confirm the critical blocker is resolved with zero"
-                  " regressions. End with `VERDICT: PASS` or `VERDICT: FIX`.",
+                  " regressions. Report resolved items as `RESOLVED - ...`"
+                  " without starting summary lines with bracketed severity tags;"
+                  " put any HOLD note ABOVE the verdict and end with exact"
+                  " `VERDICT: PASS` alone on the final line or `VERDICT: FIX`.",
                   continue_existing=True,
                   update_final_message=False,
                   max_turns=min(15, AUDITOR_MAX_TURNS),

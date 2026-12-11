@@ -95,14 +95,14 @@ AUDIT_TOOLS = [
             "type": "number",
             "description": (
                 "Penetration tolerance in mm for hard intersection clashes"
-                " (default 2.0)."
+                " (default 1.0)."
             ),
         },
         clear_height_min_mm={
             "type": "number",
             "description": (
-                "Minimum overhead clear height above storey FFL in mm"
-                " (default 2600)."
+                "Optional minimum overhead clear height above storey FFL in mm"
+                " (supply from governing project criteria to check clearance)."
             ),
         },
         ffl_mm={
@@ -115,8 +115,9 @@ AUDIT_TOOLS = [
         stack_headroom_min_mm={
             "type": "number",
             "description": (
-                "Minimum vertical clear gap in mm between XY-overlapping"
-                " distribution runs (default 300)."
+                "Optional minimum vertical clear gap in mm between"
+                " XY-overlapping distribution runs (supply from governing"
+                " project criteria)."
             ),
         },
         upper_boundary_z_mm={
@@ -231,20 +232,29 @@ COUNT_ONLY_RE = re.compile(
 PLACEHOLDER_RE = re.compile(
     r"\b(?:TBD|TODO|FIXME|XXX|PLACEHOLDER)\b", re.I
 )
-# Require >=1 digit in standard designation; support multi-body prefixes (ISO/IEC, ANSI/ASHRAE, etc.)
-# and optional edition suffixes (:2022) without trailing punctuation.
-STD_REF_RE = re.compile(
-    r"\b(?:ANSI/(?:IES|IEEE|NEMA|NFPA|UL|ASME|ASHRAE|TIA|AISC|AWWA)|"
+# Require >=1 digit in standard designation within the same token (or short 1-3 letter series
+# followed by a digit token, e.g. 'NEMA PB 1', 'ASTM A 36'); allow hyphen after org (TIA-568.1);
+# do NOT cross '/' into another known standards org (NEMA WC 74/ICEA S-93-639 splits cleanly).
+_STD_ORGS_PAT = (
+    r"ANSI/(?:IES|IEEE|NEMA|NFPA|UL|ASME|ASHRAE|TIA|AISC|AWWA)|"
     r"ISO/IEC|BS/EN|EN/ISO|IEEE/ANSI|ACI/ASME|"
     r"AEIC|ANSI|ASHRAE|ASME|ASTM|AWS|CSA|EIA|FCC|ICEA|IEC|IEEE|IES|ISO|"
-    r"MSS|NEMA|NETA|NFPA|SSPC|TIA|UFM|UFC|UL)"
-    r"\s+(?=[A-Z0-9.\-–—/:\s]*\d)"
-    r"[A-Z0-9]+(?:[.\-–—/:][A-Z0-9]+)*(?:\s+\d+(?:[.\-–—/:][A-Z0-9]+)*)?\b"
+    r"MSS|NEMA|NETA|NFPA|SSPC|TIA|UFM|UFC|UL"
+)
+STD_REF_RE = re.compile(
+    rf"\b(?:{_STD_ORGS_PAT})"
+    r"(?:[\s\-]+)"
+    r"(?:"
+    r"(?=[A-Z0-9.\-–—/:]*\d)[A-Z0-9]+(?:(?:[.\-–—:]|/(?!(?:ANSI|ISO|IEC|IEEE|NEMA|ICEA|NFPA|UL|ASTM|ASME|ASHRAE|TIA|EIA|CSA|AWS|AWWA|AISC|ACI|NETA|AEIC|MSS|SSPC|BS|EN)\b))[A-Z0-9]+)*"
+    r"|[A-Z]{1,3}\s+\d+(?:(?:[.\-–—:]|/(?!(?:ANSI|ISO|IEC|IEEE|NEMA|ICEA|NFPA|UL|ASTM|ASME|ASHRAE|TIA|EIA|CSA|AWS|AWWA|AISC|ACI|NETA|AEIC|MSS|SSPC|BS|EN)\b))[A-Z0-9]+)*"
+    r")\b"
+)
+_NEMA_NON_STD_RE = re.compile(
+    r"^NEMA\s+(?:(?:1[23]K?|[1-6][RSXP]?)|L?\d+-\d+[RP])$",
+    re.I,
 )
 CSI_XREF_RE = re.compile(
-    r"\bSection\s+(\d{2}\s+\d{2}\s+\d{2}(?:\.\d{2})?)(?:\s+([A-Z0-9][A-Z0-9\s/\-,&()]+?))?"
-    r"(?=[.;,\n]|(?:\s+(?:and|or|for|in|to|as|is|are|applies|apply|paragraph|"
-    r"part|regarding)\b)|$)",
+    r"\bSection\s+(\d{2}\s+\d{2}\s+\d{2}(?:\.\d{2}(?:\s+\d{2})?)?)",
     re.I,
 )
 BRACKET_RE = re.compile(r"\[[^\]]{1,120}\]")
@@ -330,10 +340,26 @@ def _reject_bool_number(
 
 
 def _norm_std_ref(raw: str) -> str:
-  """Normalizes dashes and internal whitespace in a standard citation."""
+  """Normalizes dashes, org-number hyphen, whitespace, and trailing edition year."""
   s = re.sub(r"[\u2010-\u2015\u2212]", "-", raw.strip())
-  s = re.sub(r"\s+", " ", s)
-  return s.upper()
+  s = re.sub(r"\s+", " ", s).upper()
+  # Normalize 'TIA-568.1' -> 'TIA 568.1' for parity with spaced citations
+  s = re.sub(r"^([A-Z]+(?:/[A-Z]+)?)-(\d)", r"\1 \2", s)
+  # Strip trailing edition year suffix (:2022, :2009, -2020) for edition-agnostic parity
+  s = re.sub(r"(?:[:\-](?:19|20)\d{2})$", "", s)
+  return s
+
+
+def _extract_std_refs(text: str) -> set[str]:
+  """Extracts normalized standard references while excluding NEMA enclosure/receptacle ratings."""
+  out: set[str] = set()
+  for m in STD_REF_RE.finditer(text):
+    raw = re.sub(r"[\u2010-\u2015\u2212]", "-", m.group(0).strip())
+    raw = re.sub(r"\s+", " ", raw)
+    if _NEMA_NON_STD_RE.match(raw):
+      continue
+    out.add(_norm_std_ref(raw))
+  return out
 
 
 def _extract_signed_decimals(text: str) -> set[Decimal]:
@@ -360,16 +386,33 @@ def _safe_str(val: Any) -> str:
 
 
 def read_docx_body_paras(p: Path) -> tuple[list[str], str]:
-  """Extracts paragraphs strictly from OOXML w:document/w:body with OPC checks."""
+  """Extracts paragraphs strictly from OOXML w:document/w:body with OPC _rels/.rels resolution."""
   paras: list[str] = []
   try:
     with zipfile.ZipFile(p) as zf:
       names = set(zf.namelist())
       if "[Content_Types].xml" not in names:
         return [], "corrupt:missing_content_types"
-      if "word/document.xml" not in names:
+      doc_part: str | None = None
+      if "_rels/.rels" in names:
+        try:
+          rels_rt = ET.fromstring(zf.read("_rels/.rels"))
+          for rel_el in rels_rt.iter():
+            if rel_el.tag.endswith("Relationship"):
+              rtype = rel_el.attrib.get("Type", "")
+              target = rel_el.attrib.get("Target", "")
+              if rtype.endswith("/officeDocument") and target:
+                cand = posixpath.normpath(target.replace("\\", "/").lstrip("/"))
+                if cand in names:
+                  doc_part = cand
+                  break
+        except Exception:
+          pass
+      if doc_part is None and "word/document.xml" in names:
+        doc_part = "word/document.xml"
+      if doc_part is None:
         return [], "corrupt:missing_document_xml"
-      raw_xml = zf.read("word/document.xml")
+      raw_xml = zf.read(doc_part)
       rt = ET.fromstring(raw_xml)
       m_ns = re.match(r"^\{([^}]+)\}document$", rt.tag)
       if not m_ns or m_ns.group(1) not in _OOXML_W_NAMESPACES:
@@ -383,6 +426,8 @@ def read_docx_body_paras(p: Path) -> tuple[list[str], str]:
       tab_tag = f"{{{ns}}}tab"
       br_tag = f"{{{ns}}}br"
       cr_tag = f"{{{ns}}}cr"
+      nbh_tag = f"{{{ns}}}noBreakHyphen"
+      sh_tag = f"{{{ns}}}softHyphen"
       for pel in body.iter(p_tag):
         chunks: list[str] = []
         for el in pel.iter():
@@ -392,6 +437,10 @@ def read_docx_body_paras(p: Path) -> tuple[list[str], str]:
             chunks.append("\t")
           elif el.tag == br_tag or el.tag == cr_tag:
             chunks.append("\n")
+          elif el.tag == nbh_tag:
+            chunks.append("-")
+          elif el.tag == sh_tag:
+            continue
         txt = "".join(chunks).strip()
         if txt:
           paras.append(txt)
@@ -447,11 +496,17 @@ def audit_register_rows(
           base_k,
       )
       if dn == full_k:
-        score = 3.0 + len(full_k) / 10000.0
+        score = 3.0
       elif dn == base_k or dn == stem_k:
-        score = 2.0 + len(stem_k) / 10000.0
-      elif len(dn) >= 4 and (dn in full_k or stem_k in dn):
-        score = 1.0 + len(stem_k) / 10000.0
+        score = 2.0
+      elif len(dn) >= 4 and dn in full_k:
+        score = 1.0
+      elif (
+          len(dn) >= 4
+          and len(stem_k) >= 4
+          and re.search(r"(?:^| )" + re.escape(stem_k) + r"(?: |$)", dn)
+      ):
+        score = 1.0
       else:
         f_tokens = set(full_k.split())
         if not d_tokens:
@@ -471,11 +526,24 @@ def audit_register_rows(
   verified_cited_active: set[str] = set()
   findings: list[dict[str, Any]] = []
   non_empty_rows = 0
+  rows_verified = 0
+  unverified_rows: list[Any] = []
 
   next_clause_re = re.compile(
       r"\n\s*(?:(?:Section|Clause|Article|Table|Part)\s+[A-Z0-9]|§\s*\d|\d+\.\d+(?:\.\d+)?\s+[A-Za-z])",
       re.I,
   )
+  bare_num_re = re.compile(r"^\d+(?:\.\d+)+$")
+  clause_kw_before_re = re.compile(
+      r"(?:section|clause|article|table|note|part|para(?:graph)?|item|§)\s+$",
+      re.I,
+  )
+  unit_after_re = re.compile(
+      r"^\s*(?:m|mm|cm|km|ft|in|yd|psi|psf|ksi|kip|kips|kn|mpa|gpa|pa|mph|"
+      r"v|kv|a|ma|w|kw|mw|kva|hz|gpm|cfm|lb|lbs|kg|ton|tons|s|sec|min|hr|%|deg|°)\b",
+      re.I,
+  )
+  page_marker_re = re.compile(r"\[p\.\d+\]", re.I)
 
   for idx, row in enumerate(rows, 1):
     rnum = row.get("row_num", idx)
@@ -625,7 +693,13 @@ def audit_register_rows(
     row_value_ok = True
     if matched_active and clause_s and not is_guid_clause:
       doc_txt = active_docs[matched_active]
-      if doc_txt:
+      if not doc_txt:
+        findings.append({
+            "row": rnum,
+            "code": "DOC_TEXT_EMPTY_UNVERIFIED",
+            "detail": f"extracted text for {matched_active} is empty; cannot verify clause {clause_s[:40]!r}",
+        })
+      else:
         c_tokens = re.findall(
             r"(?:Pset_[A-Za-z0-9_]+|"
             r"(?:Section|Clause|Article|Table|Note|Part)\s+[A-Za-z0-9.\-]+|"
@@ -634,42 +708,50 @@ def audit_register_rows(
             clause_s,
             re.I,
         )
-        found_positions: list[int] = []
+        all_found_positions: list[tuple[int, int]] = []
         missing_toks: list[str] = []
-        for tok in c_tokens[:4]:
+        weak_toks: list[str] = []
+        for tok in c_tokens:
           clean_tok = tok.lstrip("§").strip().lower()
+          tok_pat = r"\s+".join(re.escape(part) for part in clean_tok.split())
           rx = re.compile(
-              r"(?<![A-Za-z0-9.])" + re.escape(clean_tok) + r"(?![A-Za-z0-9.])",
+              r"(?<![A-Za-z0-9.])" + tok_pat + r"(?![A-Za-z0-9])(?!\.\d)",
               re.I,
           )
-          m_pos = rx.search(doc_txt)
-          if m_pos:
-            found_positions.append(m_pos.start())
-          else:
+          matches = list(rx.finditer(doc_txt))
+          if not matches:
             missing_toks.append(tok)
-        if c_tokens and missing_toks:
-          findings.append({
-              "row": rnum,
-              "code": "CLAUSE_NOT_FOUND",
-              "detail": f"clause tokens {missing_toks[:3]} not found in {matched_active}",
-          })
-        elif found_positions:
-          row_clause_ok = True
-          if val_nums:
-            fpos = found_positions[0]
-            end_limit = min(len(doc_txt), fpos + 1500)
-            m_next = next_clause_re.search(doc_txt, pos=min(len(doc_txt), fpos + 160), endpos=end_limit)
-            win_end = m_next.start() if m_next else end_limit
-            window = doc_txt[max(0, fpos - 200) : win_end]
-            win_decs = _extract_signed_decimals(window)
-            missing_vals: list[str] = []
-            for num_str in val_nums[:12]:
-              raw_clean = num_str.replace("\u2212", "-")
-              try:
-                dv = Decimal(raw_clean).normalize()
-              except InvalidOperation:
-                continue
-              # Check all signed decimals, zeros, decimals, multi-number values, and integers >= 3.
+            continue
+          if bare_num_re.fullmatch(clean_tok):
+            strong_pos: list[tuple[int, int]] = []
+            for m_pos in matches:
+              st_i, en_i = m_pos.start(), m_pos.end()
+              line_start = (st_i == 0) or (doc_txt[doc_txt.rfind("\n", 0, st_i) + 1 : st_i].strip() == "")
+              before_snip = doc_txt[max(0, st_i - 24) : st_i]
+              after_snip = doc_txt[en_i : min(len(doc_txt), en_i + 16)]
+              has_kw = bool(clause_kw_before_re.search(before_snip))
+              has_unit = bool(unit_after_re.match(after_snip))
+              if (line_start or has_kw) and not has_unit:
+                strong_pos.append((0 if line_start else 1, st_i))
+            if strong_pos:
+              all_found_positions.extend(strong_pos)
+            else:
+              weak_toks.append(tok)
+          else:
+            for m_pos in matches:
+              st_i = m_pos.start()
+              line_start = (st_i == 0) or (doc_txt[doc_txt.rfind("\n", 0, st_i) + 1 : st_i].strip() == "")
+              all_found_positions.append((0 if line_start else 1, st_i))
+
+        def _check_vals_in_windows(positions: list[int], is_freeform: bool) -> list[str]:
+          req_decs: list[tuple[str, Decimal]] = []
+          for num_str in val_nums[:12]:
+            raw_clean = num_str.replace("\u2212", "-")
+            try:
+              dv = Decimal(raw_clean).normalize()
+            except InvalidOperation:
+              continue
+            if not is_freeform:
               is_isolated_small_int = (
                   len(val_nums) == 1
                   and raw_clean in ("1", "2")
@@ -679,8 +761,45 @@ def audit_register_rows(
               )
               if is_isolated_small_int:
                 continue
-              if dv not in win_decs:
-                missing_vals.append(num_str)
+            req_decs.append((num_str, dv))
+          if not req_decs:
+            return []
+          best_missing: list[str] | None = None
+          for fpos in positions:
+            end_limit = min(len(doc_txt), fpos + 1500)
+            if is_freeform:
+              win_end = end_limit
+              win_start = max(0, fpos - 100)
+            else:
+              m_next = next_clause_re.search(doc_txt, pos=min(len(doc_txt), fpos + 160), endpos=end_limit)
+              win_end = m_next.start() if m_next else end_limit
+              win_start = max(0, fpos - 200)
+            window = page_marker_re.sub(" ", doc_txt[win_start:win_end])
+            win_decs = _extract_signed_decimals(window)
+            miss = [ns for ns, dv in req_decs if dv not in win_decs]
+            if not miss:
+              return []
+            if best_missing is None or len(miss) < len(best_missing):
+              best_missing = miss
+          return best_missing or []
+
+        if c_tokens and missing_toks:
+          findings.append({
+              "row": rnum,
+              "code": "CLAUSE_NOT_FOUND",
+              "detail": f"clause tokens {missing_toks[:3]} not found in {matched_active}",
+          })
+        elif c_tokens and weak_toks:
+          findings.append({
+              "row": rnum,
+              "code": "WEAK_CLAUSE_MATCH",
+              "detail": f"bare numeric clause {weak_toks[:3]} only matched mid-sentence in {matched_active}",
+          })
+        elif all_found_positions:
+          row_clause_ok = True
+          if val_nums:
+            ordered_pos = [p for _, p in sorted(all_found_positions)]
+            missing_vals = _check_vals_in_windows(ordered_pos, is_freeform=False)
             if missing_vals:
               row_value_ok = False
               findings.append({
@@ -693,21 +812,15 @@ def audit_register_rows(
               })
         else:
           # Freeform clause header (e.g. 'General Notes') without numeric token
-          idx_free = doc_txt.lower().find(clause_s.lower())
-          if idx_free >= 0:
+          free_words = clause_s.strip().split()
+          free_positions: list[int] = []
+          if free_words:
+            free_rx = re.compile(r"\s+".join(re.escape(w) for w in free_words), re.I)
+            free_positions = [m.start() for m in free_rx.finditer(doc_txt)]
+          if free_positions:
             row_clause_ok = True
             if val_nums:
-              win_free = doc_txt[max(0, idx_free - 100) : min(len(doc_txt), idx_free + 1500)]
-              win_decs = _extract_signed_decimals(win_free)
-              miss_free = []
-              for num_str in val_nums[:12]:
-                raw_clean = num_str.replace("\u2212", "-")
-                try:
-                  dv = Decimal(raw_clean).normalize()
-                except InvalidOperation:
-                  continue
-                if dv not in win_decs:
-                  miss_free.append(num_str)
+              miss_free = _check_vals_in_windows(free_positions, is_freeform=True)
               if miss_free:
                 row_value_ok = False
                 findings.append({
@@ -718,15 +831,25 @@ def audit_register_rows(
                         f" {clause_s[:40]!r} in {matched_active}"
                     ),
                 })
+          else:
+            findings.append({
+                "row": rnum,
+                "code": "CLAUSE_NOT_FOUND",
+                "detail": f"freeform clause {clause_s[:60]!r} not found in {matched_active}",
+            })
 
-    if (
+    row_verified = bool(
         matched_active
         and is_exact_doc
         and row_clause_ok
         and row_value_ok
         and matched_active not in incomplete_set
-    ):
+    )
+    if row_verified:
       verified_cited_active.add(matched_active)
+      rows_verified += 1
+    else:
+      unverified_rows.append(rnum)
 
   if non_empty_rows > row_cap_warn:
     findings.append({
@@ -750,6 +873,9 @@ def audit_register_rows(
   return {
       "rows_read": len(rows),
       "rows_audited": non_empty_rows,
+      "rows_verified": rows_verified,
+      "rows_unverified": len(unverified_rows),
+      "unverified_rows": unverified_rows[:40],
       "active_files_total": total_active,
       "active_files_cited": len(verified_in_denom),
       "raw_cited_active_files": len(raw_cited_active & denom_set),
@@ -773,26 +899,61 @@ def audit_csi_spec_paragraphs(
     expected_submittal_codes: set[str] | None = None,
 ) -> dict[str, Any]:
   """Pure-Python CSI MasterFormat specification hygiene audit."""
-  full = "\n".join(paragraphs)
+  norm_paras = [re.sub(r"[\u2010-\u2015\u2212]", "-", p) for p in paragraphs]
+  full = "\n".join(norm_paras)
+  numbered_hdr_re = re.compile(r"^(?:PART\s+[123]\b|\d+\.\d+(?:\.\d+)*\s+[A-Z])")
+  known_unnum_hdr_re = re.compile(
+      r"^(?:REFERENCES?(?:\s+STANDARDS)?|(?:(?:ACTION|INFORMATIONAL|CLOSEOUT)\s+)?SUBMITTALS|"
+      r"SUMMARY|RELATED\s+REQUIREMENTS|DEFINITIONS|QUALITY\s+ASSURANCE|"
+      r"DELIVERY,\s*STORAGE,\s*AND\s*HANDLING|WARRANTY|GENERAL|PRODUCTS|EXECUTION|"
+      r"PANELBOARDS|MATERIALS|EQUIPMENT|INSTALLATION|FIELD\s+QUALITY\s+CONTROL|"
+      r"TESTING|CLEANING|PROTECTION)$"
+  )
+  has_numbered = any(re.match(r"^\d+\.\d+(?:\.\d+)*\s+[A-Z]", p) for p in norm_paras)
+
+  def _is_article_heading(p: str) -> bool:
+    ps = p.strip()
+    if numbered_hdr_re.match(ps):
+      return True
+    if known_unnum_hdr_re.match(ps):
+      return True
+    if (
+        not has_numbered
+        and 4 <= len(ps) <= 60
+        and ps == ps.upper()
+        and any(ch.isalpha() for ch in ps)
+        and ";" not in ps
+        and "." not in ps
+        and not re.match(r"^(?:SD-\d+|SECTION\s+\d{2}|END\s+OF\s+SECTION)\b", ps)
+        and not STD_REF_RE.search(ps)
+    ):
+      return True
+    return False
+
   articles: list[tuple[str, str]] = []
   cur, buf = "_HEADER", []
-  for p in paragraphs:
-    if re.match(r"^(?:PART\s+[123]\b|\d+\.\d+(?:\.\d+)*\s+[A-Z])", p):
+  for p in norm_paras:
+    if _is_article_heading(p):
       articles.append((cur, "\n".join(buf)))
-      cur, buf = p, [p]
+      cur, buf = p.strip(), [p]
     else:
       buf.append(p)
   articles.append((cur, "\n".join(buf)))
 
-  ref_chunks = [
-      txt for hdr, txt in articles if re.match(r"^1\.\d+\s+REFERENCES\b", hdr, re.I)
-  ]
-  body_chunks = [
-      txt for hdr, txt in articles if not re.match(r"^1\.\d+\s+REFERENCES\b", hdr, re.I)
-  ]
+  ref_hdr_re = re.compile(r"^(?:\d+\.\d+\s+)?REFERENCES?(?:\s+STANDARDS)?\b", re.I)
+  sub_hdr_re = re.compile(
+      r"^(?:\d+\.\d+\s+)?(?:(?:ACTION|INFORMATIONAL|CLOSEOUT)\s+)?SUBMITTALS\b",
+      re.I,
+  )
+  ref_chunks = [txt for hdr, txt in articles if ref_hdr_re.match(hdr)]
+  body_chunks = [txt for hdr, txt in articles if not ref_hdr_re.match(hdr)]
   has_refs_article = bool(ref_chunks)
-  listed = {_norm_std_ref(m.group(0)) for m in STD_REF_RE.finditer("\n".join(ref_chunks))}
-  cited = {_norm_std_ref(m.group(0)) for m in STD_REF_RE.finditer("\n".join(body_chunks))}
+  article_headings = [h for h, _ in articles if h != "_HEADER"]
+  structure_status = (
+      "ok" if (article_headings or has_refs_article) else "no_numbered_articles"
+  )
+  listed = _extract_std_refs("\n".join(ref_chunks))
+  cited = _extract_std_refs("\n".join(body_chunks))
 
   pats = list(DEFAULT_PROHIBITED_SPEC_PATTERNS)
   if prohibited_patterns:
@@ -812,64 +973,102 @@ def audit_csi_spec_paragraphs(
       prohibited_hits[pat] = hits[:15]
 
   def _norm_sec_num(s: str) -> str:
-    digits = re.sub(r"\s+", "", s.strip())
-    if len(digits) == 6 and digits.isdigit():
-      return f"{digits[:2]} {digits[2:4]} {digits[4:6]}"
-    return re.sub(r"\s+", " ", s.strip())
+    s_clean = re.sub(r"\s+", " ", s.strip())
+    m6 = re.fullmatch(r"(\d{2})(\d{2})(\d{2})(\.\d{2}(?:\s+\d{2})?)?", s_clean)
+    if m6:
+      return f"{m6.group(1)} {m6.group(2)} {m6.group(3)}{m6.group(4) or ''}"
+    return s_clean
 
   norm_toc = {_norm_sec_num(k): str(v).strip().upper() for k, v in (project_toc or {}).items()}
   xref_issues: list[str] = []
   div_prefix = ""
+  own_sec_num = ""
   m_div = re.search(
-      r"(?:^|[^0-9])(\d{2})[\s_-]?\d{2}[\s_-]?\d{2}(?:[^0-9]|$)",
+      r"(?:^|[^0-9])(\d{2})[\s_-]?(\d{2})[\s_-]?(\d{2})(?:\.(\d{2})(?:[\s_-]?(\d{2}))?)?(?:[^0-9]|$)",
       posixpath.basename(filename),
   )
   if m_div:
     div_prefix = m_div.group(1)
-  for m in CSI_XREF_RE.finditer(full):
-    sec_num = _norm_sec_num(m.group(1))
-    cited_title = (m.group(2) or "").strip()
-    if sec_num in norm_toc:
-      req_title = norm_toc[sec_num]
-      if cited_title and cited_title.upper() != req_title:
-        xref_issues.append(
-            f"Section {sec_num}: got {cited_title!r}, expected {req_title!r}"
-        )
-    elif norm_toc and div_prefix and sec_num.startswith(div_prefix):
-      xref_issues.append(
-          f"Dangling same-division reference to excluded Section {sec_num}"
-      )
+    own_sec_num = f"{m_div.group(1)} {m_div.group(2)} {m_div.group(3)}"
+    if m_div.group(4):
+      own_sec_num += f".{m_div.group(4)}"
+      if m_div.group(5):
+        own_sec_num += f" {m_div.group(5)}"
 
-  sub_chunks = [
-      txt for hdr, txt in articles if re.match(r"^1\.\d+\s+SUBMITTALS\b", hdr, re.I)
-  ]
+  self_hdr_re = re.compile(r"^\s*(?:SECTION\s+\d{2}\s+\d{2}\s+\d{2}|END\s+OF\s+SECTION\b)", re.I)
+  upper_title_re = re.compile(
+      r"^([A-Z0-9][A-Z0-9/\-,&()]*(?:\s+[A-Z0-9][A-Z0-9/\-,&()]*)*)"
+  )
+  for p in norm_paras:
+    if self_hdr_re.match(p):
+      continue
+    for m in CSI_XREF_RE.finditer(p):
+      sec_num = _norm_sec_num(m.group(1))
+      if own_sec_num and sec_num == own_sec_num and sec_num not in norm_toc:
+        continue
+      tail = re.sub(r"\s+", " ", p[m.end(1):]).lstrip(" \t")
+      if sec_num in norm_toc:
+        req_title = norm_toc[sec_num]
+        tail_up = tail.upper()
+        if tail_up.startswith(req_title):
+          rest = tail[len(req_title):]
+          # Valid if followed by end/punctuation/lowercase prose (not extra all-caps title words)
+          if not rest or not re.match(r"^\s+[A-Z]{2,}\b", rest):
+            continue
+        m_up = upper_title_re.match(tail)
+        if m_up:
+          cited_title = m_up.group(1).strip(" ,.-")
+          if cited_title and cited_title.upper() != req_title:
+            xref_issues.append(
+                f"Section {sec_num}: got {cited_title!r}, expected {req_title!r}"
+            )
+      elif norm_toc and div_prefix and sec_num.startswith(div_prefix):
+        xref_issues.append(
+            f"Dangling same-division reference to excluded Section {sec_num}"
+        )
+
+  sub_chunks = [txt for hdr, txt in articles if sub_hdr_re.match(hdr)]
   sub_text = "\n".join(sub_chunks)
   bad_sub_codes: list[str] = []
+  submittal_lines_unparsed: list[str] = []
   submittal_items_checked = 0
   submittal_status = "not_configured"
+  sub_code_shape_re = re.compile(r"^[A-Z][A-Za-z0-9,\s/\-]{0,18}$")
   if expected_submittal_codes:
     if not sub_chunks:
       submittal_status = "missing_submittals_article"
     else:
       for ln in sub_text.splitlines():
         s_ln = ln.strip()
-        if ";" in s_ln and not re.match(r"^SD-\d+\b", s_ln):
-          code = s_ln.split(";", 1)[1].strip()
-          if code:
+        if not s_ln or re.match(r"^SD-\d+\b", s_ln, re.I):
+          continue
+        if ";" in s_ln:
+          _, code_raw = s_ln.rsplit(";", 1)
+          code = code_raw.strip()
+          if (
+              code
+              and sub_code_shape_re.fullmatch(code)
+              and len(code.split()) <= 3
+              and '"' not in code
+              and not code.endswith(".")
+          ):
             submittal_items_checked += 1
             if code not in expected_submittal_codes:
               bad_sub_codes.append(f"{s_ln[:80]} (code={code!r})")
+          else:
+            submittal_lines_unparsed.append(s_ln[:120])
       submittal_status = (
           "checked" if submittal_items_checked > 0 else "no_submittal_items_parsed"
       )
 
   return {
       "file": filename,
+      "structure_status": structure_status,
       "has_references_article": has_refs_article,
       "listed_count": len(listed),
       "cited_count": len(cited),
       "listed_not_cited": sorted(listed - cited),
-      "cited_not_listed": sorted(cited - listed),
+      "cited_not_listed": ([] if structure_status == "no_numbered_articles" else sorted(cited - listed)),
       "prohibited_hits": prohibited_hits,
       "invalid_patterns": invalid_patterns,
       "unresolved_brackets": BRACKET_RE.findall(full)[:20],
@@ -878,9 +1077,10 @@ def audit_csi_spec_paragraphs(
       "submittal_check_status": submittal_status,
       "submittal_items_checked": submittal_items_checked,
       "bad_submittal_codes": bad_sub_codes[:20],
+      "submittal_lines_unparsed": submittal_lines_unparsed[:20],
       "fused_word_glitches": FUSED_WORD_RE.findall(full)[:15],
-      "dangling_colons": [p[:100] for p in paragraphs if p.endswith(":.")][:10],
-      "article_headings": [h for h, _ in articles if h != "_HEADER"][:40],
+      "dangling_colons": [p[:100] for p in norm_paras if p.endswith(":.")][:10],
+      "article_headings": article_headings[:40],
   }
 
 
@@ -1081,7 +1281,7 @@ def snapshot_confined_file(raw_path: str, allowed_root_raw, dst_path: Path, *, h
 # ---------------------------------------------------------------------------
 
 _XLSX_LIVE_SCRIPT = _COMMON_PAYLOAD_HELPERS + r"""
-import math, shutil, subprocess, tempfile, time
+import math, shutil, subprocess, tempfile, time, xml.etree.ElementTree as _ET, zipfile as _zf
 
 cfg = json.loads(sys.argv[1])
 allowed_root_raw = cfg.get("allowed_root")
@@ -1092,10 +1292,16 @@ deadline = time.monotonic() + max(20.0, budget_sec)
 
 try:
     import openpyxl
+    from openpyxl.utils import column_index_from_string as _col_idx
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 except ImportError as exc:
     emit({"status": "error", "error": f"openpyxl unavailable: {exc}"})
     sys.exit(0)
+
+try:
+    from openpyxl.formula import Tokenizer as _FormulaTokenizer
+except Exception:
+    _FormulaTokenizer = None
 
 EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"}
 CALC_COL_RE = re.compile(
@@ -1113,7 +1319,13 @@ RATE_QTY_RE = re.compile(
     re.I,
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
-NONDET_VOLATILE_RE = re.compile(r"\b(?:RAND|RANDBETWEEN|NOW|TODAY)\s*\(", re.I)
+# TODAY() is deterministic within a run and is handled by the unperturbed control pass.
+NONDET_VOLATILE_RE = re.compile(r"\b(?:RAND|RANDBETWEEN|NOW)\s*\(", re.I)
+_CELL_COORD_RE = re.compile(r"^\$?([A-Z]{1,3})\$?(\d+)$", re.I)
+_REF_FALLBACK_RE = re.compile(
+    r"(?:(?:'[^']+'|[A-Za-z0-9_.\-]+)!)?\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?",
+    re.I,
+)
 
 def is_formula_cell(cell) -> bool:
     v = cell.value
@@ -1135,7 +1347,130 @@ def is_error_cell(cell) -> bool:
     v = cell.value
     return isinstance(v, str) and (v.strip() in EXCEL_ERRORS or v.strip().startswith("Err:"))
 
-def recalc_lo(file_path: Path, out_dir: Path) -> tuple[Path | None, str]:
+def cached_empty_str_coords(xlsx_path: Path) -> set[tuple[str, str]]:
+    # Returns (sheet, coord) for formula cells explicitly cached as empty string (t='str'/'inlineStr' with <v>).
+    cached: set[tuple[str, str]] = set()
+    try:
+        with _zf.ZipFile(xlsx_path, "r") as z:
+            names = set(z.namelist())
+            if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+                return cached
+            rels = {}
+            for el in _ET.fromstring(z.read("xl/_rels/workbook.xml.rels")).iter():
+                if el.tag.endswith("Relationship"):
+                    rid = el.attrib.get("Id")
+                    tgt = el.attrib.get("Target", "")
+                    if rid and tgt:
+                        norm_t = posixpath.normpath(("xl/" + tgt.lstrip("/")) if not tgt.startswith("xl/") and not tgt.startswith("/") else tgt.lstrip("/"))
+                        rels[rid] = norm_t
+            sheet_targets = {}
+            for el in _ET.fromstring(z.read("xl/workbook.xml")).iter():
+                if el.tag.endswith("sheet"):
+                    sname = el.attrib.get("name")
+                    rid = None
+                    for ak, av in el.attrib.items():
+                        if ak.endswith("}id") or ak == "r:id":
+                            rid = av
+                            break
+                    if sname and rid and rid in rels:
+                        sheet_targets[sname] = rels[rid]
+            for sname, spath in sheet_targets.items():
+                if spath not in names:
+                    continue
+                rt = _ET.fromstring(z.read(spath))
+                for c_el in rt.iter():
+                    if not c_el.tag.endswith("}c") and c_el.tag != "c":
+                        continue
+                    t_attr = c_el.attrib.get("t", "")
+                    coord = c_el.attrib.get("r", "")
+                    if not coord or t_attr not in ("str", "inlineStr", "s"):
+                        continue
+                    has_f = any(ch.tag.endswith("}f") or ch.tag == "f" for ch in c_el)
+                    has_v = any(ch.tag.endswith("}v") or ch.tag == "v" for ch in c_el)
+                    if has_f and has_v:
+                        cached.add((sname, coord))
+    except Exception:
+        pass
+    return cached
+
+def is_formula_uncached(cv, s: str, coord: str, empty_str_set: set[tuple[str, str]]) -> bool:
+    if cv.value is not None:
+        return False
+    if cv.data_type in ("s", "str") or (s, coord) in empty_str_set:
+        return False
+    return True
+
+def _parse_coord_rc(coord: str):
+    m = _CELL_COORD_RE.match(coord)
+    if not m:
+        return None
+    try:
+        return (_col_idx(m.group(1).upper()), int(m.group(2)))
+    except Exception:
+        return None
+
+def _extract_formula_refs(ftxt: str, cur_sheet: str) -> list[tuple[str, str]]:
+    refs: list[tuple[str, str]] = []
+    tokens_raw: list[str] = []
+    if _FormulaTokenizer is not None and ftxt.startswith("="):
+        try:
+            tok = _FormulaTokenizer(ftxt)
+            for item in tok.items:
+                if item.type == "OPERAND" and item.subtype == "RANGE":
+                    tokens_raw.append(item.value)
+        except Exception:
+            tokens_raw = _REF_FALLBACK_RE.findall(ftxt)
+    else:
+        tokens_raw = _REF_FALLBACK_RE.findall(ftxt)
+    for raw in tokens_raw:
+        if "!" in raw:
+            sh_part, ref_part = raw.split("!", 1)
+            sh_name = sh_part.strip()
+            if sh_name.startswith("'") and sh_name.endswith("'"):
+                sh_name = sh_name[1:-1].replace("''", "'")
+        else:
+            sh_name, ref_part = cur_sheet, raw
+        refs.append((sh_name, ref_part.replace("$", "").upper()))
+    return refs
+
+def compute_transitive_volatile(orig_formulas: dict, seed_coords: set) -> set:
+    if not seed_coords:
+        return set()
+    # Map formula cell coordinates to (col, row) per sheet for range matching
+    by_sheet_rc: dict[str, list[tuple[int, int, str]]] = {}
+    for s, coord in orig_formulas:
+        rc = _parse_coord_rc(coord)
+        if rc:
+            by_sheet_rc.setdefault(s, []).append((rc[0], rc[1], coord))
+    dependents: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for (s, coord), ftxt in orig_formulas.items():
+        dst = (s, coord)
+        for rsh, rref in _extract_formula_refs(ftxt, s):
+            if ":" in rref:
+                p1, p2 = rref.split(":", 1)
+                rc1, rc2 = _parse_coord_rc(p1), _parse_coord_rc(p2)
+                if rc1 and rc2:
+                    cmin, cmax = min(rc1[0], rc2[0]), max(rc1[0], rc2[0])
+                    rmin, rmax = min(rc1[1], rc2[1]), max(rc1[1], rc2[1])
+                    for cc, rr, fcoord in by_sheet_rc.get(rsh, ()):
+                        if cmin <= cc <= cmax and rmin <= rr <= rmax:
+                            dependents.setdefault((rsh, fcoord), set()).add(dst)
+            else:
+                if _CELL_COORD_RE.match(rref):
+                    dependents.setdefault((rsh, rref), set()).add(dst)
+    tainted = set(seed_coords)
+    queue = list(tainted)
+    while queue:
+        cur = queue.pop()
+        for nxt in dependents.get(cur, ()):
+            if nxt not in tainted:
+                tainted.add(nxt)
+                queue.append(nxt)
+    return tainted
+
+def recalc_lo(lo_bin: str | None, file_path: Path, out_dir: Path) -> tuple[Path | None, str]:
+    if not lo_bin:
+        return None, "missing"
     rem = deadline - time.monotonic()
     if rem < 8.0:
         return None, "timed_out"
@@ -1145,7 +1480,7 @@ def recalc_lo(file_path: Path, out_dir: Path) -> tuple[Path | None, str]:
     try:
         r = subprocess.run(
             [
-                "libreoffice", "--headless", "--norestore", "--nolockcheck",
+                lo_bin, "--headless", "--norestore", "--nolockcheck",
                 f"-env:UserInstallation={prof.as_uri()}",
                 "--convert-to", "xlsx", "--outdir", str(out_dir), str(file_path),
             ],
@@ -1199,6 +1534,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         emit({"status": "error", "error": f"openpyxl load failed: {exc}"})
         sys.exit(0)
 
+    orig_empty_str_cached = cached_empty_str_coords(snap_xlsx)
     orig_formulas = {}
     nondet_volatile_coords = set()
     disk_uncached = 0
@@ -1215,12 +1551,13 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                     orig_formulas[(s, cf.coordinate)] = ftxt
                     if NONDET_VOLATILE_RE.search(ftxt):
                         nondet_volatile_coords.add((s, cf.coordinate))
-                    if cv.value is None:
+                    if is_formula_uncached(cv, s, cf.coordinate, orig_empty_str_cached):
                         disk_uncached += 1
 
-    lo_avail = shutil.which("libreoffice") is not None
+    lo_bin = shutil.which("libreoffice") or shutil.which("soffice")
+    lo_avail = lo_bin is not None
     lo_status = "ok" if lo_avail else "missing"
-    errors, hardcoded, lost_formulas = [], [], []
+    errors, tool_errors, hardcoded, lost_formulas = [], [], [], []
     sheet_prop = {}
     untested_sheets = []
     truncated_col_sheets = []
@@ -1232,22 +1569,26 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
     timed_out = False
 
     wb_f, wb_v = wb_of, wb_ov
+    recalc_empty_str_cached = orig_empty_str_cached
     if lo_avail:
         bdir = tmp_p / "base"
         bdir.mkdir()
         bcopy = bdir / "delivered.xlsx"
         try:
             wb_of.save(bcopy)
-            rec_base, st = recalc_lo(bcopy, bdir / "out")
+            rec_base, st = recalc_lo(lo_bin, bcopy, bdir / "out")
             lo_status = st
             if rec_base is not None:
+                recalc_empty_str_cached = cached_empty_str_coords(rec_base)
                 wb_f = openpyxl.load_workbook(rec_base, data_only=False)
                 wb_v = openpyxl.load_workbook(rec_base, data_only=True)
             else:
-                errors.append(f"LibreOffice baseline recalc {st}")
+                tool_errors.append(f"LibreOffice baseline recalc {st}")
+                if st == "timed_out":
+                    timed_out = True
                 lo_avail = False
         except OSError as exc:
-            errors.append(f"Temp I/O error: {exc}")
+            tool_errors.append(f"Temp I/O error: {exc}")
             lo_avail = False
 
     # Detect ANY original formula lost during LibreOffice recalculation — INCLUDING disappeared sheets!
@@ -1269,7 +1610,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         ccopy = cdir / "delivered.xlsx"
         try:
             wb_of.save(ccopy)
-            rec_ctrl, cst = recalc_lo(ccopy, cdir / "out")
+            rec_ctrl, cst = recalc_lo(lo_bin, ccopy, cdir / "out")
             if rec_ctrl is not None:
                 wb_cf = openpyxl.load_workbook(rec_ctrl, data_only=False)
                 wb_cv = openpyxl.load_workbook(rec_ctrl, data_only=True)
@@ -1308,7 +1649,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                 coord = cf.coordinate
                 cv = ws_v[coord]
                 if is_formula_cell(cf):
-                    if cv.value is None and lo_avail:
+                    if lo_avail and is_formula_uncached(cv, s, coord, recalc_empty_str_cached):
                         errors.append(f"{s}!{coord}: None after recalc")
                     continue
                 fv = cf.value
@@ -1336,7 +1677,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         untested_sheets.extend(ordered_sheets[max_sheets:])
         ordered_sheets = ordered_sheets[:max_sheets]
 
-    volatile_excl = unstable_coords | nondet_volatile_coords
+    volatile_excl = compute_transitive_volatile(orig_formulas, unstable_coords | nondet_volatile_coords)
 
     if orig_formulas and req_live and lo_avail:
         for idx, s in enumerate(ordered_sheets):
@@ -1361,7 +1702,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                         ws_p.cell(r, c).value = round(fval * 1.10 + (1.0 if fval >= 0 else -1.0), 6)
                 wb_p.save(pfile)
                 wb_p.close()
-                rec_p, pst = recalc_lo(pfile, pdir / "out")
+                rec_p, pst = recalc_lo(lo_bin, pfile, pdir / "out")
                 if rec_p is None:
                     sheet_prop[s] = {"status": pst, "propagates": False}
                     if pst == "timed_out":
@@ -1421,6 +1762,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
 
     is_complete = (
         not timed_out
+        and (len(orig_formulas) == 0 or lo_avail)
         and (
             not req_live
             or (
@@ -1431,17 +1773,25 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
             )
         )
     )
-    has_issues = (
-        len(errors) > 0
-        or len(lost_formulas) > 0
-        or (req_live and len(orig_formulas) == 0)
-        or (
-            req_live
-            and lo_avail
-            and len(orig_formulas) > 0
-            and (not any_prop or len(non_prop_sheets) > 0)
-        )
-    )
+    issues: list[str] = []
+    if len(errors) > 0:
+        issues.append("excel_errors_present")
+    if len(lost_formulas) > 0:
+        issues.append("lost_formulas_after_recalc")
+    if len(hardcoded) > 0:
+        issues.append("hardcoded_totals_found")
+    if lo_avail and disk_uncached > 0:
+        issues.append("disk_uncached_formulas")
+    if req_live and len(orig_formulas) == 0:
+        issues.append("no_formulas_but_live_required")
+    if (
+        req_live
+        and lo_avail
+        and len(orig_formulas) > 0
+        and (not any_prop or len(non_prop_sheets) > 0)
+    ):
+        issues.append("non_propagating_sheets")
+    has_issues = len(issues) > 0
     if timed_out:
         final_status = "timed_out"
     elif has_issues:
@@ -1460,6 +1810,8 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
 
     out = {
         "status": final_status,
+        "issues": issues,
+        "tool_errors": tool_errors[:10],
         "file": real_src,
         "sha256": src_sha,
         "sheets": sheets_list,
@@ -1498,10 +1850,12 @@ read_only = bool(cfg.get("read_only", False))
 ifc_raw = cfg["ifc_path"]
 gen_script = cfg.get("generator_script")
 check_det = bool(cfg.get("check_determinism", False))
-tol_mm = float(cfg.get("clash_tolerance_mm", 2.0))
-clear_h = float(cfg.get("clear_height_min_mm", 2600.0))
+tol_mm = float(cfg.get("clash_tolerance_mm", 1.0))
+clear_h = cfg.get("clear_height_min_mm")
+clear_h = float(clear_h) if clear_h is not None else None
 ffl_cfg = cfg.get("ffl_mm")
-stack_h = float(cfg.get("stack_headroom_min_mm", 300.0))
+stack_h = cfg.get("stack_headroom_min_mm")
+stack_h = float(stack_h) if stack_h is not None else None
 upper_z = cfg.get("upper_boundary_z_mm")
 plenum = cfg.get("underfloor_bounds_mm")
 script_to = int(cfg.get("script_timeout_sec", 120))
@@ -2150,7 +2504,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
             # Exempt port-connected pairs ONLY when directly touching (dz <= 1 mm); never skip stacked runs!
             if dz <= 1.0 and (min(a["id"], b["id"]), max(a["id"], b["id"])) in interface_touch_pairs:
                 return True
-            if 0.0 <= dz < stack_h:
+            if stack_h is not None and 0.0 <= dz < stack_h:
                 low, high = (a, b) if a["hi"][2] <= b["lo"][2] else (b, a)
                 stack_viols.append({
                     "lower": f"#{low['id']}:{low['name']}",
@@ -2222,7 +2576,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_ifc_snap_") as snap_t
                 datum_missing_elements += 1
             else:
                 # Flag ANY element whose Z-interval intersects the occupied clearance band (efl, efl + clear_h)
-                if zmax > efl + 1.0 and zmin < efl + clear_h - 1.0:
+                if clear_h is not None and zmax > efl + 1.0 and zmin < efl + clear_h - 1.0:
                     low_elems.append({
                         "elem": f"#{m['id']}:{m['cls']}:{m['name']}",
                         "otype": m["otype"],
@@ -2394,6 +2748,7 @@ def _build_corpus_shared_src() -> str:
       f"COUNT_ONLY_RE = re.compile({COUNT_ONLY_RE.pattern!r}, re.I)",
       f"PLACEHOLDER_RE = re.compile({PLACEHOLDER_RE.pattern!r}, re.I)",
       f"STD_REF_RE = re.compile({STD_REF_RE.pattern!r})",
+      f"_NEMA_NON_STD_RE = re.compile({_NEMA_NON_STD_RE.pattern!r}, re.I)",
       f"CSI_XREF_RE = re.compile({CSI_XREF_RE.pattern!r}, re.I)",
       f"BRACKET_RE = re.compile({BRACKET_RE.pattern!r})",
       f"FUSED_WORD_RE = re.compile({FUSED_WORD_RE.pattern!r})",
@@ -2404,6 +2759,7 @@ def _build_corpus_shared_src() -> str:
       inspect.getsource(fn)
       for fn in (
           _norm_std_ref,
+          _extract_std_refs,
           _extract_signed_decimals,
           _safe_str,
           read_docx_body_paras,
@@ -2437,7 +2793,7 @@ root = Path(root_real)
 
 SKIP_DIRS = {"output", "artifacts", ".git", "__pycache__", "node_modules", ".venv", "venv"}
 ARCHIVE_PATH_RE = re.compile(
-    r"(?:^|/)(?:archive|superseded|cancelled|withdrawn|preliminary|other_agencies|record_fy|old|obsolete)(?:/|$)",
+    r"(?:^|/)(?:archive|superseded|cancelled|withdrawn|preliminary|old|obsolete)(?:/|$)",
     re.I,
 )
 # Only mark a document SUPERSEDED from body text on explicit self-referential declarations
@@ -2530,6 +2886,118 @@ def extract_text(p: Path) -> tuple[str, dict]:
                 meta["extract_status"] = "partial"
             return joined[:120000], meta
         if ext == ".pdf":
+            pdf_extracted = False
+            pdf_last_exc = None
+            # 1. Try permissive pypdfium2 first (V-27 + V-06 image-coverage OCR detection)
+            try:
+                import pypdfium2 as _pdfium
+                doc = _pdfium.PdfDocument(str(p))
+                try:
+                    meta["pages"] = len(doc)
+                    chunks = []
+                    ocr_pages = []
+                    partial = False
+                    limit = min(len(doc), 40)
+                    img_filter = [_pdfium.raw.FPDF_PAGEOBJ_IMAGE]
+                    def _pdfium_page_needs_ocr(pg_obj, txt_s: str) -> bool:
+                        s_len = len(txt_s.strip())
+                        if s_len < 20:
+                            return True
+                        if s_len < 200:
+                            try:
+                                pw, ph = pg_obj.get_size()
+                                p_area = abs(pw * ph)
+                                if p_area > 0:
+                                    img_area = 0.0
+                                    for im_o in pg_obj.get_objects(filter=img_filter):
+                                        l, b, r, top = im_o.get_pos()
+                                        img_area += abs((r - l) * (top - b))
+                                    if img_area / p_area > 0.50:
+                                        return True
+                            except Exception:
+                                pass
+                        return False
+                    for i in range(limit):
+                        pg = doc[i]
+                        try:
+                            tp = pg.get_textpage()
+                            try:
+                                t = tp.get_text_range() or ""
+                            finally:
+                                tp.close()
+                            if _pdfium_page_needs_ocr(pg, t):
+                                ocr_pages.append(i + 1)
+                            chunks.append(f"[p.{i+1}] " + t)
+                        finally:
+                            pg.close()
+                    if len(doc) > 40:
+                        partial = True
+                        for i in range(40, min(len(doc), 150)):
+                            pg = doc[i]
+                            try:
+                                tp = pg.get_textpage()
+                                try:
+                                    t = tp.get_text_range() or ""
+                                finally:
+                                    tp.close()
+                                if _pdfium_page_needs_ocr(pg, t):
+                                    ocr_pages.append(i + 1)
+                                if re.search(r"\b(?:shall|table\s+\d|note\s+\d|prohibited|minimum|maximum)\b", t, re.I):
+                                    chunks.append(f"[p.{i+1}] " + t[:1500])
+                            finally:
+                                pg.close()
+                    joined = "\n".join(chunks)
+                    if len(joined) > 140000:
+                        partial = True
+                    if ocr_pages:
+                        meta["needs_ocr_pages"] = ocr_pages[:30]
+                    if meta["pages"] > 0 and len(ocr_pages) == min(meta["pages"], 150):
+                        meta["extract_status"] = "needs_ocr"
+                    elif ocr_pages:
+                        meta["extract_status"] = "partial_needs_ocr"
+                    elif partial:
+                        meta["extract_status"] = "partial"
+                    return joined[:140000], meta
+                finally:
+                    doc.close()
+            except Exception as exc:
+                pdf_last_exc = exc
+            # 2. Try permissive pypdf next
+            if not pdf_extracted:
+                try:
+                    import pypdf
+                    rd = pypdf.PdfReader(str(p))
+                    meta["pages"] = len(rd.pages)
+                    chunks = []
+                    ocr_pages = []
+                    limit = min(len(rd.pages), 35)
+                    for i in range(limit):
+                        pg = rd.pages[i]
+                        t = pg.extract_text() or ""
+                        s_len = len(t.strip())
+                        has_img = False
+                        if s_len < 200:
+                            try:
+                                has_img = len(pg.images) > 0
+                            except Exception:
+                                has_img = False
+                        if s_len < 20 or (has_img and s_len < 200):
+                            ocr_pages.append(i + 1)
+                        chunks.append(f"[p.{i+1}] " + t)
+                    joined = "\n".join(chunks)
+                    partial = len(rd.pages) > 35 or len(joined) > 100000
+                    if ocr_pages:
+                        meta["needs_ocr_pages"] = ocr_pages[:30]
+                    if meta["pages"] > 0 and len(ocr_pages) == limit and not partial:
+                        meta["extract_status"] = "needs_ocr"
+                    elif ocr_pages:
+                        meta["extract_status"] = "partial_needs_ocr"
+                    elif partial:
+                        meta["extract_status"] = "partial"
+                    return joined[:100000], meta
+                except Exception as exc:
+                    pdf_last_exc = exc
+            # 3. Last-resort optional container-provided pymupdf/fitz
             try:
                 try:
                     import pymupdf as _fitz
@@ -2541,16 +3009,34 @@ def extract_text(p: Path) -> tuple[str, dict]:
                 ocr_pages = []
                 partial = False
                 limit = min(len(doc), 40)
+                def _fitz_page_needs_ocr(pg_obj, txt_s: str) -> bool:
+                    s_len = len(txt_s.strip())
+                    if s_len < 20:
+                        return True
+                    if s_len < 200:
+                        try:
+                            p_area = abs(pg_obj.rect.width * pg_obj.rect.height)
+                            if p_area > 0:
+                                img_area = 0.0
+                                for info in pg_obj.get_image_info():
+                                    bb = info.get("bbox")
+                                    if bb and len(bb) == 4:
+                                        img_area += abs((bb[2] - bb[0]) * (bb[3] - bb[1]))
+                                if img_area / p_area > 0.50:
+                                    return True
+                        except Exception:
+                            pass
+                    return False
                 for i in range(limit):
                     t = doc[i].get_text("text") or ""
-                    if len(t.strip()) < 20:
+                    if _fitz_page_needs_ocr(doc[i], t):
                         ocr_pages.append(i + 1)
                     chunks.append(f"[p.{i+1}] " + t)
                 if len(doc) > 40:
                     partial = True
                     for i in range(40, min(len(doc), 150)):
                         t = doc[i].get_text("text") or ""
-                        if len(t.strip()) < 20:
+                        if _fitz_page_needs_ocr(doc[i], t):
                             ocr_pages.append(i + 1)
                         if re.search(r"\b(?:shall|table\s+\d|note\s+\d|prohibited|minimum|maximum)\b", t, re.I):
                             chunks.append(f"[p.{i+1}] " + t[:1500])
@@ -2567,33 +3053,10 @@ def extract_text(p: Path) -> tuple[str, dict]:
                 elif partial:
                     meta["extract_status"] = "partial"
                 return joined[:140000], meta
-            except Exception:
-                try:
-                    import pypdf
-                    rd = pypdf.PdfReader(str(p))
-                    meta["pages"] = len(rd.pages)
-                    chunks = []
-                    ocr_pages = []
-                    limit = min(len(rd.pages), 35)
-                    for i in range(limit):
-                        t = rd.pages[i].extract_text() or ""
-                        if len(t.strip()) < 20:
-                            ocr_pages.append(i + 1)
-                        chunks.append(t)
-                    joined = "\n".join(chunks)
-                    partial = len(rd.pages) > 35 or len(joined) > 100000
-                    if ocr_pages:
-                        meta["needs_ocr_pages"] = ocr_pages[:30]
-                    if meta["pages"] > 0 and len(ocr_pages) == limit and not partial:
-                        meta["extract_status"] = "needs_ocr"
-                    elif ocr_pages:
-                        meta["extract_status"] = "partial_needs_ocr"
-                    elif partial:
-                        meta["extract_status"] = "partial"
-                    return joined[:100000], meta
-                except Exception as exc:
-                    meta["extract_status"] = f"error:{type(exc).__name__}"
-                    return "", meta
+            except Exception as exc:
+                err_exc = exc if pdf_last_exc is None else pdf_last_exc
+                meta["extract_status"] = f"error:{type(err_exc).__name__}"
+                return "", meta
         if ext == ".ifc":
             import ifcopenshell
             import ifcopenshell.util.unit
@@ -2667,6 +3130,11 @@ active_texts = {}
 superseded_texts = {}
 incomplete_active_docs = set()
 excluded_dirs = []
+skipped_symlink_dirs = []
+skipped_hidden_files = 0
+skipped_hidden_samples = []
+skipped_binary_files = 0
+skipped_binary_samples = []
 walk_errors = []
 skipped_oversize = 0
 skipped_cap = 0
@@ -2675,6 +3143,19 @@ seen_files = 0
 total_entries_seen = 0
 cap_hit = False
 timed_out = False
+
+RASTER_IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+ARCHIVE_EXTS = {".zip", ".tar", ".gz", ".tgz", ".7z", ".rar"}
+COMPILED_BIN_EXTS = {".pyc", ".pyo", ".so", ".dll", ".dylib", ".bin", ".exe", ".o", ".obj", ".class"}
+
+def _classify_rel_only(rel_s: str) -> str:
+    if TEMPLATE_RE.search(rel_s):
+        return "TEMPLATE"
+    if ARCHIVE_PATH_RE.search(rel_s):
+        return "ARCHIVE_SUPERSEDED"
+    if LIBRARY_RE.search(rel_s):
+        return "LIBRARY_STD"
+    return "ACTIVE"
 
 def _on_walk_err(exc):
     walk_errors.append(str(exc)[:140])
@@ -2699,8 +3180,12 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                 cap_hit = True
                 skipped_cap += 1
                 break
-            if d.lower() in SKIP_DIRS or d.startswith("."):
-                excluded_dirs.append(Path(dirpath, d).relative_to(root).as_posix())
+            d_full = Path(dirpath, d)
+            d_rel = d_full.relative_to(root).as_posix()
+            if os.path.islink(d_full):
+                skipped_symlink_dirs.append(d_rel)
+            elif d.lower() in SKIP_DIRS or d.startswith("."):
+                excluded_dirs.append(d_rel)
             else:
                 kept_dirs.append(d)
         dirnames[:] = kept_dirs
@@ -2716,6 +3201,9 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                 timed_out = True
                 break
             if fn.startswith("."):
+                skipped_hidden_files += 1
+                if len(skipped_hidden_samples) < 20:
+                    skipped_hidden_samples.append((Path(dirpath) / fn).relative_to(root).as_posix())
                 continue
             fp = Path(dirpath) / fn
             try:
@@ -2735,7 +3223,27 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                 continue
             rel = fp.relative_to(root).as_posix()
             ext = fp.suffix.lower()
-            if ext in (".zip", ".tar", ".gz", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pyc", ".so", ".bin", ".exe"):
+            if ext in COMPILED_BIN_EXTS:
+                skipped_binary_files += 1
+                if len(skipped_binary_samples) < 20:
+                    skipped_binary_samples.append(rel)
+                continue
+            if ext in RASTER_IMG_EXTS or ext in ARCHIVE_EXTS:
+                seen_files += 1
+                if seen_files > 180:
+                    skipped_cap += 1
+                    cap_hit = True
+                    break
+                st_cls = _classify_rel_only(rel)
+                est_non_text = "needs_visual_review" if ext in RASTER_IMG_EXTS else "archive_not_expanded"
+                if st_cls in ("ACTIVE", "LIBRARY_STD"):
+                    incomplete_active_docs.add(rel)
+                inventory.append({
+                    "rel": rel,
+                    "status": st_cls,
+                    "extract_status": est_non_text,
+                    "bytes": st_info.st_size,
+                })
                 continue
             if st_info.st_size > 25_000_000:
                 skipped_oversize += 1
@@ -2814,6 +3322,7 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
         and skipped_oversize == 0
         and unreadable_files == 0
         and len(walk_errors) == 0
+        and len(skipped_symlink_dirs) == 0
     )
     ext_complete = inv_complete and len(incomplete_active_docs) == 0
 
@@ -2823,13 +3332,23 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
         "inventory_complete": inv_complete,
         "extraction_complete": ext_complete,
         "files_scanned": len(inventory),
+        "inventory_truncated": len(inventory) > 80,
+        "inventory_omitted_count": max(0, len(inventory) - 80),
+        "all_scanned_files": [x["rel"] for x in inventory],
         "total_entries_seen": total_entries_seen,
         "skipped_oversize": skipped_oversize,
         "skipped_cap": skipped_cap,
+        "skipped_hidden_files": skipped_hidden_files,
+        "skipped_hidden_samples": skipped_hidden_samples,
+        "skipped_binary_files": skipped_binary_files,
+        "skipped_binary_samples": skipped_binary_samples,
+        "skipped_symlink_dir_count": len(skipped_symlink_dirs),
+        "skipped_symlink_dirs": skipped_symlink_dirs[:40],
         "unreadable_files": unreadable_files,
         "walk_error_count": len(walk_errors),
         "walk_errors": walk_errors[:10],
         "incomplete_active_files": sorted(incomplete_active_docs)[:40],
+        "incomplete_active_omitted_count": max(0, len(incomplete_active_docs) - 40),
         "excluded_dirs": excluded_dirs[:20],
         "status_counts": {
             st: sum(1 for x in inventory if x.get("status") == st)
@@ -2858,56 +3377,97 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                     rows = []
                     col_warnings = []
                     def _map_header(v: str):
-                        vl = v.strip().lower()
-                        if any(x in vl for x in ("doc", "source")): return "document"
-                        if any(x in vl for x in ("clause", "section", "ref")): return "clause"
-                        if any(x in vl for x in ("req", "rule", "desc", "obligation")): return "requirement"
-                        if any(x in vl for x in ("val", "limit", "threshold")): return "value"
-                        if any(x in vl for x in ("appl", "scope", "target")): return "applies_to"
-                        return None
+                        vl = re.sub(r"[\s_\-]+", " ", v.strip().lower())
+                        if not vl:
+                            return None, 0
+                        # Reject ID/number/index columns for non-clause roles (e.g. 'Doc ID', 'Req #')
+                        if re.search(r"(?:^| )(?:id|no|num|number|#)$", vl) and vl not in ("clause", "section", "ref", "reference"):
+                            return None, 0
+                        if vl in ("document", "source", "source document", "source file", "file", "filename", "document name"):
+                            return "document", 2
+                        if vl in ("clause", "section", "reference", "clause ref", "section ref", "ref"):
+                            return "clause", 2
+                        if vl in ("requirement", "obligation", "rule", "description"):
+                            return "requirement", 2
+                        if vl in ("value", "limit", "threshold", "parameter"):
+                            return "value", 2
+                        if vl in ("applies to", "scope", "target"):
+                            return "applies_to", 2
+                        if any(x in vl for x in ("doc", "source")):
+                            return "document", 1
+                        if any(x in vl for x in ("clause", "section", "ref")):
+                            return "clause", 1
+                        if any(x in vl for x in ("req", "rule", "desc", "obligation")):
+                            return "requirement", 1
+                        if any(x in vl for x in ("val", "limit", "threshold")):
+                            return "value", 1
+                        if any(x in vl for x in ("appl", "scope", "target")):
+                            return "applies_to", 1
+                        return None, 0
+
+                    def _build_col_map(hdr_names: list[str]) -> tuple[dict[str, int], list[str]]:
+                        best: dict[str, tuple[int, int]] = {}
+                        warns: list[str] = []
+                        for ci, raw_h in enumerate(hdr_names):
+                            role, prio = _map_header(raw_h)
+                            if not role:
+                                continue
+                            if role not in best or prio > best[role][1]:
+                                best[role] = (ci, prio)
+                            elif prio == best[role][1]:
+                                warns.append(f"Multiple columns map to register role '{role}' (kept col {best[role][0]+1}, saw col {ci+1}={raw_h!r})")
+                        return {role: ci for role, (ci, _) in best.items()}, warns
 
                     if reg_ext == ".csv":
                         with open(snap_reg, encoding="utf-8-sig", errors="replace", newline="") as fh:
-                            reader = csv.DictReader(fh)
-                            mapped_cols = set()
-                            for i, r in enumerate(reader, 2):
+                            reader = csv.reader(fh)
+                            raw_hdr = next(reader, None) or []
+                            col_map, m_warns = _build_col_map(raw_hdr)
+                            col_warnings.extend(m_warns)
+                            for req_c in ("document", "clause"):
+                                if req_c not in col_map:
+                                    col_warnings.append(f"Required CSV header '{req_c}' not detected")
+                            used_cis = set(col_map.values())
+                            for i, rvals in enumerate(reader, 2):
+                                if not any(v and str(v).strip() for v in rvals):
+                                    continue
                                 rd = {"row_num": i}
-                                extras = []
-                                for k, v in r.items():
-                                    if not k:
-                                        continue
-                                    mapped = _map_header(k)
-                                    if mapped and mapped not in rd:
-                                        rd[mapped] = v
-                                        mapped_cols.add(mapped)
-                                    else:
-                                        extras.append("" if v is None else str(v))
+                                for role, ci in col_map.items():
+                                    rd[role] = rvals[ci] if ci < len(rvals) else ""
+                                extras = [str(rvals[ci]) for ci in range(len(rvals)) if ci not in used_cis and rvals[ci]]
                                 if extras:
                                     rd["_extra"] = " ".join(extras)
                                 rows.append(rd)
-                            for req_c in ("document", "clause"):
-                                if req_c not in mapped_cols:
-                                    col_warnings.append(f"Required CSV header '{req_c}' not detected")
                     else:
                         import openpyxl
                         wb = openpyxl.load_workbook(snap_reg, data_only=True, read_only=True)
                         skip_sh = ("instruction", "readme", "guide", "cover")
-                        ws_name = next(
-                            (s for s in wb.sheetnames if any(k in s.lower() for k in ("reg", "const", "req")) and not any(x in s.lower() for x in skip_sh)),
-                            next((s for s in wb.sheetnames if not any(x in s.lower() for x in skip_sh)), wb.sheetnames[0]),
+                        cand_sheets = (
+                            [s for s in wb.sheetnames if any(k in s.lower() for k in ("reg", "const", "req")) and not any(x in s.lower() for x in skip_sh)]
+                            + [s for s in wb.sheetnames if not any(x in s.lower() for x in skip_sh) and not any(k in s.lower() for k in ("reg", "const", "req"))]
+                            + [s for s in wb.sheetnames if any(x in s.lower() for x in skip_sh)]
                         )
-                        ws = wb[ws_name]
+                        ws_name = cand_sheets[0] if cand_sheets else wb.sheetnames[0]
                         hdr_row, col_map = 1, {}
-                        all_rows_iter = list(ws.iter_rows(max_row=20, max_col=40, values_only=True))
-                        for ri, rvals in enumerate(all_rows_iter, 1):
-                            vals = [("" if v is None else str(v)).strip().lower() for v in rvals]
-                            if any(k in " ".join(vals) for k in ("document", "source", "clause", "requirement")):
-                                hdr_row = ri
-                                for ci, v in enumerate(vals):
-                                    m = _map_header(v)
-                                    if m:
-                                        col_map.setdefault(m, ci)
+                        found_valid = False
+                        for s_cand in cand_sheets:
+                            ws_c = wb[s_cand]
+                            if not hasattr(ws_c, "iter_rows"):
+                                continue
+                            preview = list(ws_c.iter_rows(max_row=20, max_col=40, values_only=True))
+                            for ri, rvals in enumerate(preview, 1):
+                                vals = [("" if v is None else str(v)).strip() for v in rvals]
+                                cmap, cwarns = _build_col_map(vals)
+                                if "document" in cmap and "clause" in cmap:
+                                    ws_name = s_cand
+                                    hdr_row = ri
+                                    col_map = cmap
+                                    col_warnings.extend(cwarns)
+                                    found_valid = True
+                                    break
+                            if found_valid:
                                 break
+                        ws = wb[ws_name]
                         for req_c in ("document", "clause"):
                             if req_c not in col_map:
                                 col_warnings.append(f"Required XLSX header '{req_c}' not found in sheet {ws_name!r}")
@@ -2942,7 +3502,12 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                     reg_res["schema_warnings"] = col_warnings
                     reg_res["corpus_extraction_complete"] = ext_complete
                     result["register_audit"] = reg_res
-                    if reg_res.get("precision_issue_count", 0) > 0 or col_warnings or reg_res.get("zero_citation_active_files"):
+                    if (
+                        reg_res.get("precision_issue_count", 0) > 0
+                        or reg_res.get("rows_unverified", 0) > 0
+                        or col_warnings
+                        or reg_res.get("zero_citation_active_files")
+                    ):
                         mode_issues = True
                 except Exception as exc:
                     result["register_audit"] = {"register_file": reg_real, "error": f"register parse failed: {type(exc).__name__}: {str(exc)[:140]}"}
@@ -3091,14 +3656,15 @@ async def run_audit_tool(
       if not isinstance(check_det, bool):
         return "error: check_determinism must be a boolean."
       tol_mm = _reject_bool_number(
-          args["clash_tolerance_mm"] if "clash_tolerance_mm" in args else 2.0,
+          args["clash_tolerance_mm"] if "clash_tolerance_mm" in args else 1.0,
           "clash_tolerance_mm",
           min_val=0.0,
           max_val=500.0,
       )
       clear_h = _reject_bool_number(
-          args["clear_height_min_mm"] if "clear_height_min_mm" in args else 2600.0,
+          args.get("clear_height_min_mm"),
           "clear_height_min_mm",
+          allow_none=True,
           min_val=0.0,
           max_val=50000.0,
       )
@@ -3110,8 +3676,9 @@ async def run_audit_tool(
           max_val=500000.0,
       )
       stack_h = _reject_bool_number(
-          args["stack_headroom_min_mm"] if "stack_headroom_min_mm" in args else 300.0,
+          args.get("stack_headroom_min_mm"),
           "stack_headroom_min_mm",
+          allow_none=True,
           min_val=0.0,
           max_val=20000.0,
       )

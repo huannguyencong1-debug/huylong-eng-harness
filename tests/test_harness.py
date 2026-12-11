@@ -16,11 +16,13 @@ import base64
 import importlib.util
 import io
 import json
+import math
 import os
 import pathlib
 import py_compile
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import time
@@ -236,13 +238,14 @@ class _FakeSession:
 
   async def exec(self, command: str, timeout_sec: int = 120) -> dict:
     self.exec_calls.append((command, timeout_sec))
-    if "'rels':rels,'digest':" in command:
+    if "'manifest_sha256':msha" in command or "'rels':rels,'digest':" in command:
       return {
           "exit_code": 0,
           "output": json.dumps({
               "target": self.workdir,
-              "rels": [],
+              "n": 0,
               "digest": "a" * 64,
+              "manifest_sha256": "b" * 64,
           }),
           "timed_out": False,
       }
@@ -1611,9 +1614,12 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
         "knowledge_loader.py",
         "tests/test_harness.py",
     ):
-      head = (HARNESS_DIR / rel).read_text(encoding="utf-8")[:220]
+      head = (HARNESS_DIR / rel).read_text(encoding="utf-8")[:450]
       self.assertIn("SPDX-License-Identifier: Apache-2.0", head, rel)
       self.assertIn("Copyright 2026 Contributors", head, rel)
+    serve_head = (HARNESS_DIR / "serve.py").read_text(encoding="utf-8")[:450]
+    self.assertIn("Copyright 2026 Google LLC", serve_head)
+    self.assertIn("Modified 2026 by Contributors", serve_head)
     eng_head = (HARNESS_DIR / "engine.py").read_text(encoding="utf-8")[:350]
     self.assertIn("Copyright 2026 Google LLC", eng_head)
     self.assertIn("Modified 2026 by Contributors", eng_head)
@@ -2416,7 +2422,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
     )
     self.assertEqual(csi_empty_sub["submittal_check_status"], "no_submittal_items_parsed")
 
-    # 5. Fail-closed Auditor integrity: if snapshot fails, PASS is rejected as INCONCLUSIVE
+    # 5. Fail-closed Auditor integrity: if snapshot fails, AUDITOR is skipped before wasting calls (no PASS)
     session = _FakeSession(time_left_sec=21600.0)
 
     async def _fail_snap_exec(cmd: str, timeout_sec: int = 120):
@@ -2433,8 +2439,1455 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
 
     with mock.patch.object(serve.PhaseAgent, "complete", _fake_complete):
       asyncio.run(serve.solve(session))
-    self.assertTrue(any("status=INCONCLUSIVE" in lg for lg in session.logs))
+    self.assertTrue(any("skip" in lg.lower() and "AUDITOR" in lg for lg in session.logs))
     self.assertFalse(any("AUDITOR-1]: PASSED" in lg for lg in session.logs))
+
+
+def _make_fake_lo_shim(bin_dir: pathlib.Path, mode: str = "eval", name: str = "libreoffice") -> pathlib.Path:
+  """Creates a cross-platform fake LibreOffice/soffice executable for subprocess tests."""
+  helper_py = bin_dir / f"_lo_helper_{name}_{mode}.py"
+  helper_code = r'''import os, random, re, sys, zipfile
+from pathlib import Path
+import openpyxl
+
+mode = sys.argv[1]
+args = sys.argv[2:]
+outdir = None
+infile = None
+for i, a in enumerate(args):
+    if a == "--outdir" and i + 1 < len(args):
+        outdir = Path(args[i + 1])
+    elif a.endswith(".xlsx") and not a.startswith("-"):
+        infile = Path(a)
+
+if mode == "crash":
+    sys.stderr.write("simulated crash\n")
+    sys.exit(1)
+if mode == "timeout":
+    import time
+    time.sleep(25)
+    sys.exit(0)
+
+if outdir is None or infile is None:
+    sys.exit(2)
+outdir.mkdir(parents=True, exist_ok=True)
+out_xlsx = outdir / infile.name
+
+wb = openpyxl.load_workbook(infile, data_only=False)
+if mode == "drop_sheet":
+    if len(wb.sheetnames) > 1:
+        del wb[wb.sheetnames[-1]]
+    wb.save(out_xlsx)
+    sys.exit(0)
+
+# Evaluate basic formulas deterministically (except RAND which is stochastic)
+# and write OOXML cached <v> tags (including t="str" for empty string "").
+vals = {}
+for s in wb.sheetnames:
+    ws = wb[s]
+    if not hasattr(ws, "iter_rows"):
+        continue
+    for row in ws.iter_rows():
+        for c in row:
+            v = c.value
+            if not (isinstance(v, str) and v.startswith("=")):
+                vals[(s, c.coordinate)] = v
+
+def _get(sh, ref):
+    v = vals.get((sh, ref.replace("$", "").upper()), 0)
+    return 0 if v is None else v
+
+def _eval_formula(sh, ftxt):
+    body = ftxt.lstrip("=").strip()
+    up = body.upper()
+    if up == "RAND()":
+        return random.random()
+    if up == "1/0":
+        return ("#DIV/0!", "e")
+    if up == "BADFUNC(1)":
+        return ("#NAME?", "e")
+    if up == '1+"A"':
+        return ("#VALUE!", "e")
+    if up == "NA()":
+        return ("#N/A", "e")
+    m = re.fullmatch(r'IF\(([A-Z]+\d+)>(\d+(?:\.\d+)?),"([^"]*)","([^"]*)"\)', body, re.I)
+    if m:
+        lhs = float(_get(sh, m.group(1)))
+        res = m.group(3) if lhs > float(m.group(2)) else m.group(4)
+        return (res, "str")
+    m = re.fullmatch(r'IF\(([A-Z]+\d+)>(\d+(?:\.\d+)?),(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\)', body, re.I)
+    if m:
+        lhs = float(_get(sh, m.group(1)))
+        return (float(m.group(3)) if lhs > float(m.group(2)) else float(m.group(4)), "n")
+    m = re.fullmatch(r'IF\(TODAY\(\)>DATE\(2020,1,1\),([A-Z]+\d+)\*([A-Z]+\d+),0\)', body, re.I)
+    if m:
+        return (float(_get(sh, m.group(1))) * float(_get(sh, m.group(2))), "n")
+    m = re.fullmatch(r'([A-Z]+\d+)\*([A-Z]+\d+)', body, re.I)
+    if m:
+        return (float(_get(sh, m.group(1))) * float(_get(sh, m.group(2))), "n")
+    m = re.fullmatch(r'([A-Za-z0-9_]+)!([A-Z]+\d+)\*(\d+(?:\.\d+)?)', body)
+    if m:
+        return (float(_get(m.group(1), m.group(2))) * float(m.group(3)), "n")
+    m = re.fullmatch(r'SUM\(([A-Z]+\d+):([A-Z]+\d+)\)', body, re.I)
+    if m:
+        ws = wb[sh]
+        tot = 0.0
+        for row in ws[f"{m.group(1)}:{m.group(2)}"]:
+            for cell in row:
+                v = _get(sh, cell.coordinate)
+                if isinstance(v, (int, float)):
+                    tot += float(v)
+        return (tot, "n")
+    return (0.0, "n")
+
+# Two passes so dependent formulas (e.g. C2 = IF(B2>0.5,1,0)) see B2=RAND()
+computed = {}
+for _ in range(3):
+    for s in wb.sheetnames:
+        ws = wb[s]
+        if not hasattr(ws, "iter_rows"):
+            continue
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and c.value.startswith("="):
+                    res = _eval_formula(s, c.value)
+                    if isinstance(res, tuple):
+                        vals[(s, c.coordinate)] = res[0]
+                        computed[(s, c.coordinate)] = res
+                    else:
+                        vals[(s, c.coordinate)] = res
+                        computed[(s, c.coordinate)] = (res, "n")
+
+# Save workbook with formulas, then inject cached <v> and t="..." into worksheet XMLs
+tmp_xlsx = outdir / ("_raw_" + infile.name)
+wb.save(tmp_xlsx)
+import xml.etree.ElementTree as ET
+NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+ET.register_namespace("", NS)
+sheet_map = {f"xl/worksheets/sheet{i+1}.xml": s for i, s in enumerate(wb.sheetnames)}
+with zipfile.ZipFile(tmp_xlsx, "r") as zin, zipfile.ZipFile(out_xlsx, "w") as zout:
+    for item in zin.infolist():
+        data = zin.read(item.filename)
+        if item.filename in sheet_map:
+            sh = sheet_map[item.filename]
+            root = ET.fromstring(data)
+            for c_el in root.iter(f"{{{NS}}}c"):
+                coord = c_el.attrib.get("r")
+                if (sh, coord) in computed:
+                    val, dtype = computed[(sh, coord)]
+                    c_el.attrib["t"] = dtype
+                    v_el = c_el.find(f"{{{NS}}}v")
+                    if v_el is None:
+                        v_el = ET.SubElement(c_el, f"{{{NS}}}v")
+                    v_el.text = "" if val is None else str(val)
+            data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        zout.writestr(item, data)
+try:
+    tmp_xlsx.unlink()
+except OSError:
+    pass
+'''
+  helper_py.write_text(helper_code, encoding="utf-8")
+  if os.name == "nt":
+    shim = bin_dir / f"{name}.cmd"
+    shim.write_text(f'@echo off\n"{sys.executable}" "{helper_py}" {mode} %*\n', encoding="utf-8")
+  else:
+    shim = bin_dir / name
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper_py}" {mode} "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+  return shim
+
+
+def _run_embedded_script(script_src: str, cfg: dict, *, env_override: dict | None = None) -> dict:
+  """Runs an embedded audit_tools container script via subprocess and parses JSON."""
+  import subprocess as _subprocess
+  with tempfile.TemporaryDirectory() as rtmp:
+    runner = pathlib.Path(rtmp) / "runner.py"
+    runner.write_text(script_src, encoding="utf-8")
+    env = os.environ.copy()
+    if env_override is not None:
+      env.update(env_override)
+    res = _subprocess.run(
+        [sys.executable, str(runner), json.dumps(cfg)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=90,
+        check=True,
+    )
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def _write_minimal_docx(path: pathlib.Path, body_xml: str, *, doc_part: str = "word/document.xml", include_rels: bool = True) -> None:
+  import zipfile as _zipfile
+  ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  doc_xml = f'<w:document xmlns:w="{ns}"><w:body>{body_xml}</w:body></w:document>'
+  rels_xml = (
+      '<?xml version="1.0" encoding="UTF-8"?>'
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{doc_part}"/>'
+      '</Relationships>'
+  )
+  with _zipfile.ZipFile(path, "w") as zf:
+    zf.writestr("[Content_Types].xml", "<Types/>")
+    if include_rels:
+      zf.writestr("_rels/.rels", rels_xml)
+    zf.writestr(doc_part, doc_xml)
+
+
+class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
+  """Behavioral verification tests for V3.5 council round-1 fixes (V-01..V-31, K-1)."""
+
+  def test_V01_UV4_01_05_verdict_parser_tags_and_e2e_no_false_rollback(self) -> None:
+    # B1: Evidence Summary uses bracketed tags with RESOLVED (PASS), ends with VERDICT: PASS
+    b1 = (
+        "Audit Evidence Summary:\n"
+        "1. [CRITICAL-SAFETY] Shear check on beam B1 - RESOLVED (PASS)\n"
+        "2. [MISSING-DELIVERABLE] Calc sheet added - RESOLVED (PASS)\n\n"
+        "VERDICT: PASS"
+    )
+    v_b1 = serve._parse_audit_verdict(b1, completed=True, round_num=2)
+    self.assertEqual(v_b1.status, "PASS", f"B1 misparsed: {v_b1}")
+    self.assertEqual(v_b1.critical_tags, [])
+
+    # B15: Round 2 re-verification of prior fix item with tag at line start -> PASS
+    b15 = (
+        "Re-verification of prior fix items:\n"
+        "1. [MISSING-DELIVERABLE] output/calc.xlsx verified on disk - RESOLVED (PASS)\n\n"
+        "VERDICT: PASS"
+    )
+    v_b15 = serve._parse_audit_verdict(b15, completed=True, round_num=2)
+    self.assertEqual(v_b15.status, "PASS", f"B15 misparsed: {v_b15}")
+
+    # B12: VERDICT: PASS with parenthetical memo-quality / HOLD note on same line -> PASS
+    b12 = (
+        "Audit Evidence Summary:\n"
+        "| Probe | Status |\n|---|---|\n| Lens B | PASS |\n\n"
+        "VERDICT: PASS (memo-quality level; project remains on HOLD pending permit)"
+    )
+    v_b12 = serve._parse_audit_verdict(b12, completed=True, round_num=1)
+    self.assertEqual(v_b12.status, "PASS", f"B12 misparsed: {v_b12}")
+
+    # UV4-05: Shared tag list parity with prompts.AUDITOR_SYSTEM across formatting variants
+    prompt_tags = sorted(set(re.findall(
+        r"\[(CRITICAL-SAFETY|CRITICAL-FORENSIC|MISSING-DELIVERABLE|HIGH|CONSISTENCY|OPTIMIZATION)\]",
+        prompts.AUDITOR_SYSTEM,
+    )))
+    self.assertEqual(len(prompt_tags), 6)
+    self.assertEqual(sorted(prompts.ALL_SEVERITY_TAGS), prompt_tags)
+    for tag in prompt_tags:
+      is_crit = tag in ("CRITICAL-SAFETY", "CRITICAL-FORENSIC", "MISSING-DELIVERABLE")
+      for fmt in (
+          f"1. [{tag}] Concrete issue.",
+          f"1. **[{tag}]** Concrete issue.",
+          f"**1. [{tag}]** Concrete issue.",
+          f"- [{tag}] Concrete issue.",
+          f"1. [{tag} / HIGH] Concrete issue.",
+      ):
+        txt = f"Audit Evidence Summary:\n- Gate 1: FAIL\n\nVERDICT: FIX\n{fmt}"
+        parsed = serve._parse_audit_verdict(txt, completed=True, round_num=1)
+        self.assertEqual(parsed.status, "FIX", fmt)
+        if is_crit:
+          self.assertTrue(parsed.critical_tags, f"Missed critical tag in: {fmt}")
+        self.assertTrue(serve.ANY_FIX_ITEM_RE.search(fmt), f"ANY_FIX_ITEM_RE missed: {fmt}")
+
+    # E2E Scenario S1 & S4: Round 1 FIX -> ENGINEER-FIX-1 -> Round 2 PASS (B15 / B12) -> NO rollback!
+    for label, aud2_reply in (("S1", b15), ("S4", b12)):
+      session = _FakeSession(time_left_sec=21600.0)
+      roles_called: list[str] = []
+
+      async def _fake_complete(self_agent: serve.PhaseAgent, _r=aud2_reply, **kwargs):
+        roles_called.append(self_agent.role_name)
+        if self_agent.role_name == "RECON":
+          return _make_reply(text="Brief.")
+        if self_agent.role_name == "ENGINEER":
+          return _make_reply(text="Delivered v0 (memo missing)")
+        if self_agent.role_name == "AUDITOR-1":
+          return _make_reply(text="VERDICT: FIX\n1. [MISSING-DELIVERABLE] Create memo.")
+        if self_agent.role_name == "ENGINEER-FIX-1":
+          return _make_reply(text="Delivered v1 (memo added)")
+        if self_agent.role_name == "AUDITOR-2":
+          return _make_reply(text=_r)
+        return _make_reply(text="VERDICT: PASS")
+
+      with (
+          mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
+          mock.patch.object(engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")),
+      ):
+        out = asyncio.run(serve.solve(session))
+      self.assertEqual(out, "Delivered v1 (memo added)", f"{label} rolled back!")
+      self.assertNotIn("ENGINEER-FIX-2", roles_called, f"{label} ran extra fix")
+      self.assertFalse(any("phase[ROLLBACK]" in lg for lg in session.logs), f"{label} rolled back")
+
+  def test_V02_UV4_02_unverified_resolution_hold_and_no_rollback(self) -> None:
+    # (i) Every extract_status emitted by _CORPUS_SCAN_BODY must be documented in K06
+    k06 = (HARNESS_DIR / "knowledge" / "06_independent_safety_audit_checklist.md").read_text(encoding="utf-8")
+    emitted_statuses = set(re.findall(r'extract_status["\']\s*\]\s*=\s*["\']([a-z_]+)["\']', audit_tools._CORPUS_SCAN_BODY))
+    emitted_statuses.update({"partial", "partial_needs_ocr", "needs_ocr", "unsupported", "oversize"})
+    for st in sorted(emitted_statuses):
+      if st == "ok":
+        continue
+      self.assertIn(st, k06, f"K06 missing extract_status {st!r}")
+    self.assertIn("PASS (manual read:", prompts.AUDITOR_SYSTEM)
+    self.assertIn("HOLD", prompts.AUDITOR_SYSTEM.split("Non-Negotiable Rules:")[1].split("### Lens A")[0])
+
+    # (ii) E2E Scenario S2: Round 1 fixes [MISSING-DELIVERABLE], Rounds 2-3 only have pure UNVERIFIED [HIGH] -> NO rollback
+    session = _FakeSession(time_left_sec=21600.0)
+
+    async def _fake_complete_s2(self_agent: serve.PhaseAgent, **kwargs):
+      if self_agent.role_name == "RECON":
+        return _make_reply(text="Brief.")
+      if self_agent.role_name == "ENGINEER":
+        return _make_reply(text="v0 missing deliverable")
+      if self_agent.role_name == "AUDITOR-1":
+        return _make_reply(
+            text="VERDICT: FIX\n1. [MISSING-DELIVERABLE] Add report.docx.\n"
+                 "2. [HIGH] UNVERIFIED: spec_45p.pdf returned partial from scanner."
+        )
+      if self_agent.role_name == "ENGINEER-FIX-1":
+        return _make_reply(text="v1 report.docx added")
+      if self_agent.role_name in ("AUDITOR-2", "AUDITOR-3"):
+        return _make_reply(
+            text="VERDICT: FIX\n1. [HIGH] UNVERIFIED: spec_45p.pdf still partial in scanner."
+        )
+      if self_agent.role_name.startswith("ENGINEER-FIX-"):
+        return _make_reply(text="v1 report.docx added (manual read logged)")
+      return _make_reply(text="VERDICT: PASS")
+
+    with (
+        mock.patch.object(serve.PhaseAgent, "complete", _fake_complete_s2),
+        mock.patch.object(engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")),
+    ):
+      out = asyncio.run(serve.solve(session))
+    self.assertIn("v1 report.docx added", out)
+    self.assertFalse(any("phase[ROLLBACK]" in lg for lg in session.logs), session.logs)
+
+    # (iii) K02 FOS fallback hierarchy uses ASSUMED rather than unconditional UNVERIFIED block
+    k02 = knowledge_loader.read_knowledge("02_civil_geotechnical")
+    self.assertIn("ASSUMED", k02)
+
+  def test_V03_UV4_03_UV5_03_corpus_inventory_images_archives_dotfiles_symlinks_truncation(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      for i in range(100):
+        (tp / f"doc_{i:03d}.txt").write_text(f"Section 1.{i}: limit is {i+10} kN.\n", encoding="utf-8")
+      (tp / "permit_scan.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+      (tp / "calc_package.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+      (tp / ".hidden_criteria").write_text("hidden note\n", encoding="utf-8")
+
+      data = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp), "root_dir": str(tp)},
+      )
+      self.assertEqual(data["status"], "incomplete")
+      self.assertFalse(data["extraction_complete"])
+      self.assertTrue(data.get("inventory_truncated"))
+      self.assertGreater(data.get("inventory_omitted_count", 0), 0)
+      all_files = data.get("all_scanned_files", [])
+      self.assertIn("doc_099.txt", all_files)
+      self.assertIn("permit_scan.png", all_files)
+      self.assertIn("calc_package.zip", all_files)
+      self.assertIn("permit_scan.png", data["incomplete_active_files"])
+      self.assertIn("calc_package.zip", data["incomplete_active_files"])
+      self.assertEqual(data.get("skipped_hidden_files"), 1)
+
+    # Symlink dir detection -> inventory_complete must be False
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ext:
+      tp, ep = pathlib.Path(tmp), pathlib.Path(ext)
+      (tp / "ok.txt").write_text("Section 1.0 limit 50 mm.\n", encoding="utf-8")
+      (ep / "secret.txt").write_text("outside data\n", encoding="utf-8")
+      try:
+        os.symlink(str(ep), str(tp / "linked_dir"), target_is_directory=True)
+      except OSError:
+        pass
+      else:
+        data_sym = _run_embedded_script(
+            audit_tools._CORPUS_SCAN_SCRIPT,
+            {"allowed_root": str(tp), "root_dir": str(tp)},
+        )
+        self.assertFalse(data_sym["inventory_complete"])
+        self.assertGreaterEqual(data_sym.get("skipped_symlink_dir_count", 0), 1)
+
+    # State 1 definition in prompts.py and K06 must require direct disk check
+    self.assertIn("find", prompts.RECON_SYSTEM.lower() + prompts.AUDITOR_SYSTEM.lower())
+    k06 = (HARNESS_DIR / "knowledge" / "06_independent_safety_audit_checklist.md").read_text(encoding="utf-8")
+    self.assertIn("find", k06.lower())
+
+  def test_V04_UV5_01_mode2_unverified_rows_and_fifth_clause_token(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      (tp / "criteria.txt").write_text(
+          "Section 3.1: Minimum FOS shall be 3.0.\n"
+          "Section 3.2: Max drift 2.0.\n"
+          "Section 3.3: Min cover 50.\n"
+          "Section 3.4: Max spacing 300.\n",
+          encoding="utf-8",
+      )
+      (tp / "brief.txt").write_text("Section 1.0: Design life shall be 50 years.\n", encoding="utf-8")
+      (tp / "reg.csv").write_text(
+          "document,clause,requirement,value\n"
+          "criteria.txt,Section 3.1,Min FOS,3.0\n"
+          "brief.txt,Section 1.0,Design life,50 years\n"
+          "criteria.txt,Seismic Notes,Fake seismic,9999 kips\n"
+          "criteria.txt,Appendix Q,Fake wind,777 mph\n"
+          "brief.txt,Paragraph 9,Fake cost,123456 USD\n",
+          encoding="utf-8",
+      )
+      data = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp), "root_dir": str(tp), "register_path": str(tp / "reg.csv")},
+      )
+      self.assertEqual(data["status"], "issues_found")
+      ra = data["register_audit"]
+      self.assertEqual(ra.get("rows_verified"), 2)
+      self.assertEqual(ra.get("rows_unverified"), 3)
+      cnf_rows = sorted(f["row"] for f in ra["precision_findings"] if f["code"] == "CLAUSE_NOT_FOUND")
+      self.assertEqual(cnf_rows, [4, 5, 6])
+
+      # 5th token 99.9 must NOT be dropped by [:4]
+      res5 = audit_tools.audit_register_rows(
+          [{"row_num": 2, "document": "criteria.txt", "clause": "3.1/3.2/3.3/3.4/99.9", "requirement": "Test", "value": "3.0"}],
+          {"criteria.txt": (tp / "criteria.txt").read_text(encoding="utf-8").lower()},
+      )
+      self.assertIn("CLAUSE_NOT_FOUND", res5["precision_counts_by_code"])
+      self.assertEqual(res5.get("rows_unverified"), 1)
+
+      # Empty doc_txt must emit DOC_TEXT_EMPTY_UNVERIFIED
+      res_emp = audit_tools.audit_register_rows(
+          [{"row_num": 2, "document": "empty.txt", "clause": "Section 1.0", "requirement": "Req", "value": "10"}],
+          {"empty.txt": ""},
+      )
+      self.assertIn("DOC_TEXT_EMPTY_UNVERIFIED", res_emp["precision_counts_by_code"])
+
+  def test_V05_UV5_02_clause_matching_period_newline_toc_and_no_substr_fp(self) -> None:
+    cases = [
+        ("3.2. concrete\nminimum strength shall be 4000 psi.", "3.2"),
+        ("section 3.2. concrete\nminimum strength shall be 4000 psi.", "Section 3.2"),
+        ("section\n3.2 concrete\nminimum strength shall be 4000 psi.", "Section 3.2"),
+        ("table of contents\nsection 3.2 concrete ........ 7\n" + ("filler text line.\n" * 120) + "section 3.2 concrete\nminimum strength shall be 4000 psi.", "Section 3.2"),
+    ]
+    for doc_txt, clause in cases:
+      res = audit_tools.audit_register_rows(
+          [{"row_num": 2, "document": "spec.txt", "clause": clause, "requirement": "Concrete", "value": "4000 psi"}],
+          {"spec.txt": doc_txt},
+      )
+      self.assertEqual(res["precision_issue_count"], 0, f"False positive for clause={clause!r}: {res['precision_findings']}")
+      self.assertEqual(res["active_files_cited"], 1)
+
+    # Guard: "3.2" must STILL NOT match "13.2", "3.21", or "3.2.4"
+    res_neg = audit_tools.audit_register_rows(
+        [{"row_num": 2, "document": "spec.txt", "clause": "3.2", "requirement": "Concrete", "value": "4000 psi"}],
+        {"spec.txt": "13.2 concrete 4000 psi.\n3.21 steel 4000 psi.\n3.2.4 wood 4000 psi.\n"},
+    )
+    self.assertIn("CLAUSE_NOT_FOUND", res_neg["precision_counts_by_code"])
+    self.assertEqual(res_neg["active_files_cited"], 0)
+
+  def test_V06_UV5_04_scanned_pdf_with_footer_needs_ocr(self) -> None:
+    # Build a 1-page PDF with full-page raster image + 40-char text footer, and a pure-text 1-line PDF
+    if engine._PILImage is None:
+      self.skipTest("Pillow unavailable")
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      # Pure text minimal PDF (no images, 34 chars of text)
+      text_pdf = tp / "pure_text.pdf"
+      txt_stream = b"BT /F1 12 Tf 72 720 Td (Section 3.1: Minimum FOS shall be 3.0.) Tj ET"
+      objs = [
+          b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+          b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+          b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+          b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+          f"5 0 obj << /Length {len(txt_stream)} >> stream\n".encode() + txt_stream + b"\nendstream endobj\n",
+      ]
+      body = b"%PDF-1.4\n"
+      offs = []
+      for o in objs:
+        offs.append(len(body))
+        body += o
+      xref_pos = len(body)
+      body += f"xref\n0 {len(objs)+1}\n0000000000 65535 f \n".encode()
+      for off in offs:
+        body += f"{off:010d} 00000 n \n".encode()
+      body += f"trailer << /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
+      text_pdf.write_bytes(body)
+
+      # Scanned image PDF + 40-char footer text
+      scan_pdf = tp / "S-101_scan_with_footer.pdf"
+      # 10x10 RGB raw image drawn covering full 612x792 page + footer text
+      img_bytes = b"\x80\x80\x80" * 100
+      sc_stream = (
+          b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+          b"BT /F1 10 Tf 36 24 Td (Project 24-117  Sheet S-101  Page 1 of 1) Tj ET"
+      )
+      objs2 = [
+          b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+          b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+          b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 6 0 R >> >> /Contents 5 0 R >> endobj\n",
+          b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+          f"5 0 obj << /Length {len(sc_stream)} >> stream\n".encode() + sc_stream + b"\nendstream endobj\n",
+          f"6 0 obj << /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {len(img_bytes)} >> stream\n".encode() + img_bytes + b"\nendstream endobj\n",
+      ]
+      body2 = b"%PDF-1.4\n"
+      offs2 = []
+      for o in objs2:
+        offs2.append(len(body2))
+        body2 += o
+      xref2 = len(body2)
+      body2 += f"xref\n0 {len(objs2)+1}\n0000000000 65535 f \n".encode()
+      for off in offs2:
+        body2 += f"{off:010d} 00000 n \n".encode()
+      body2 += f"trailer << /Size {len(objs2)+1} /Root 1 0 R >>\nstartxref\n{xref2}\n%%EOF\n".encode()
+      scan_pdf.write_bytes(body2)
+
+      data = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp), "root_dir": str(tp)},
+      )
+      by_rel = {x["rel"]: x for x in data["inventory"]}
+      self.assertEqual(by_rel["pure_text.pdf"]["extract_status"], "ok")
+      self.assertIn(by_rel["S-101_scan_with_footer.pdf"]["extract_status"], ("needs_ocr", "partial_needs_ocr"))
+      self.assertEqual(data["status"], "incomplete")
+
+  def test_V07_UV5_05_doc_match_no_length_tiebreak_and_short_stem_rejected(self) -> None:
+    # A3: document='spec' with {spec_a.pdf, spec_bb.pdf} -> AMBIGUOUS_DOC_MATCH
+    res_a3 = audit_tools.audit_register_rows(
+        [{"row_num": 2, "document": "spec", "clause": "Section 1.0", "requirement": "Req", "value": "10"}],
+        {"spec_a.pdf": "section 1.0 limit 10.", "spec_bb.pdf": "section 1.0 limit 10."},
+    )
+    self.assertIn("AMBIGUOUS_DOC_MATCH", res_a3["precision_counts_by_code"])
+    self.assertNotIn("FUZZY_DOC_MATCH", res_a3["precision_counts_by_code"])
+
+    # A5: document='Geotech Report' with {geotechnical_report.pdf, e.pdf} -> UNRESOLVED_DOC (not e.pdf)
+    res_a5 = audit_tools.audit_register_rows(
+        [{"row_num": 2, "document": "Geotech Report", "clause": "Section 1.0", "requirement": "Req", "value": "10"}],
+        {"geotechnical_report.pdf": "section 1.0 limit 10.", "e.pdf": "unrelated note."},
+    )
+    self.assertIn("UNRESOLVED_DOC", res_a5["precision_counts_by_code"])
+    self.assertNotIn("FUZZY_DOC_MATCH", res_a5["precision_counts_by_code"])
+
+  def test_V08_UV5_06_weak_bare_clause_and_page_marker_stripped(self) -> None:
+    # Bare number matching mid-sentence measurement "3.2 m" -> WEAK_CLAUSE_MATCH, not verified
+    res_weak = audit_tools.audit_register_rows(
+        [{"row_num": 2, "document": "spec.txt", "clause": "3.2", "requirement": "Width", "value": "3.2 m"}],
+        {"spec.txt": "corridor clear width shall be 3.2 m minimum."},
+    )
+    self.assertIn("WEAK_CLAUSE_MATCH", res_weak["precision_counts_by_code"])
+    self.assertEqual(res_weak["active_files_cited"], 0)
+
+    # Value matching page marker "[p.7]" -> CROSS_CLAUSE_VALUE_MISMATCH, not verified
+    res_pg = audit_tools.audit_register_rows(
+        [{"row_num": 2, "document": "spec.txt", "clause": "Clause 4.1", "requirement": "Bolts", "value": "7 bolts min"}],
+        {"spec.txt": "[p.7] clause 4.1 anchor bolts shall be provided per drawings."},
+    )
+    self.assertIn("CROSS_CLAUSE_VALUE_MISMATCH", res_pg["precision_counts_by_code"])
+    self.assertEqual(res_pg["active_files_cited"], 0)
+
+  def test_V09_UV5_07_register_doc_id_title_row_and_data_sheet(self) -> None:
+    import openpyxl as _openpyxl
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+
+      # Case 1: CSV with "Doc ID" before "Document"
+      tp1 = root / "c1"
+      tp1.mkdir()
+      (tp1 / "criteria.txt").write_text("Section 3.1: Minimum FOS shall be 3.0.\n", encoding="utf-8")
+      reg_csv = tp1 / "reg_docid.csv"
+      reg_csv.write_text(
+          "Doc ID,Document,Clause,Requirement,Value\n"
+          "D-01,criteria.txt,Section 3.1,Min FOS,3.0\n",
+          encoding="utf-8",
+      )
+      d1 = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp1), "root_dir": str(tp1), "register_path": str(reg_csv)},
+      )
+      self.assertEqual(d1["status"], "ok", d1)
+      self.assertEqual(d1["register_audit"]["active_file_coverage_pct"], 100.0)
+
+      # Case 2: XLSX with title row 1 + header row 3
+      tp2 = root / "c2"
+      tp2.mkdir()
+      (tp2 / "criteria.txt").write_text("Section 3.1: Minimum FOS shall be 3.0.\n", encoding="utf-8")
+      reg_title = tp2 / "reg_title.xlsx"
+      wb1 = _openpyxl.Workbook()
+      ws1 = wb1.active
+      ws1.title = "Register"
+      ws1["A1"] = "Project Constraint Requirement Register"
+      ws1.append([])
+      ws1.append(["Document", "Clause", "Requirement", "Value"])
+      ws1.append(["criteria.txt", "Section 3.1", "Min FOS", "3.0"])
+      wb1.save(reg_title)
+      d2 = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp2), "root_dir": str(tp2), "register_path": str(reg_title)},
+      )
+      self.assertEqual(d2["status"], "ok", d2)
+      self.assertEqual(d2["register_audit"]["active_file_coverage_pct"], 100.0)
+
+      # Case 3: XLSX with Summary sheet first + Data sheet having header
+      tp3 = root / "c3"
+      tp3.mkdir()
+      (tp3 / "criteria.txt").write_text("Section 3.1: Minimum FOS shall be 3.0.\n", encoding="utf-8")
+      reg_sheets = tp3 / "reg_sheets.xlsx"
+      wb2 = _openpyxl.Workbook()
+      ws_sum = wb2.active
+      ws_sum.title = "Summary"
+      ws_sum["A1"] = "Overview"
+      ws_data = wb2.create_sheet("Data")
+      ws_data.append(["Document", "Clause", "Requirement", "Value"])
+      ws_data.append(["criteria.txt", "Section 3.1", "Min FOS", "3.0"])
+      wb2.save(reg_sheets)
+      d3 = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp3), "root_dir": str(tp3), "register_path": str(reg_sheets)},
+      )
+      self.assertEqual(d3["status"], "ok", d3)
+      self.assertEqual(d3["register_audit"]["active_file_coverage_pct"], 100.0)
+
+  def test_V10_UV5_08_UV3_14_confinement_real_and_clean_csi_control(self) -> None:
+    ns: dict = {}
+    exec(audit_tools._COMMON_PAYLOAD_HELPERS, ns)
+    resolve_confined = ns["resolve_confined"]
+    open_confined_rb = ns["open_confined_rb"]
+
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ext:
+      tp, ep = pathlib.Path(tmp), pathlib.Path(ext)
+      sub = tp / "sub"
+      sub.mkdir()
+      ok_file = sub / "ok.txt"
+      ok_file.write_text("inside", encoding="utf-8")
+      out_file = ep / "secret.txt"
+      out_file.write_text("SECRET_OUTSIDE", encoding="utf-8")
+      art_dir = tp / "artifacts"
+      art_dir.mkdir()
+      (art_dir / "leak.txt").write_text("nope", encoding="utf-8")
+
+      # Basic confinement rejections
+      for bad_path in ("./artifacts/../artifacts/leak.txt", "ARTIFACTS/leak.txt", str(out_file)):
+        rp, _, err = resolve_confined(bad_path, str(tp), expect="file")
+        self.assertIsNone(rp, bad_path)
+        self.assertIsNotNone(err, bad_path)
+      rp, _, err = resolve_confined(str(ok_file), "/", expect="file")
+      self.assertIsNone(rp)
+
+      # Symlink TOCTOU & corpus escape tests when platform supports symlinks
+      sym_leaf = tp / "sym_leaf.txt"
+      try:
+        os.symlink(str(out_file), str(sym_leaf))
+      except OSError:
+        pass
+      else:
+        rp, _, err = resolve_confined(str(sym_leaf), str(tp), expect="file")
+        self.assertIsNone(rp)
+        # Direct open_confined_rb on symlink leaf (POSIX O_NOFOLLOW)
+        if hasattr(os, "O_NOFOLLOW"):
+          with self.assertRaises(OSError):
+            open_confined_rb(str(sym_leaf), os.path.realpath(str(tp)))
+          # Parent dir swapped to symlink after resolve
+          real_ok, base_real, err = resolve_confined(str(ok_file), str(tp), expect="file")
+          self.assertIsNone(err)
+          shutil.rmtree(sub)
+          os.symlink(str(ep), str(sub), target_is_directory=True)
+          with self.assertRaises(OSError):
+            open_confined_rb(real_ok, base_real)
+        # Corpus scan rejects external symlink
+        data_sym = _run_embedded_script(
+            audit_tools._CORPUS_SCAN_SCRIPT,
+            {"allowed_root": str(tp), "root_dir": str(tp)},
+        )
+        self.assertGreaterEqual(data_sym["unreadable_files"], 1)
+        self.assertFalse(data_sym["inventory_complete"])
+        self.assertNotIn("SECRET_OUTSIDE", json.dumps(data_sym))
+
+    # Clean CSI spec control test (UV3-14): zero false positives across all lists
+    clean_paras = [
+        "SECTION 26 24 16",
+        "PANELBOARDS",
+        "PART 1 GENERAL",
+        "1.1 REFERENCES",
+        "ISO/IEC 27001:2022 Information Security",
+        "NEMA PB 1 Panelboards",
+        "UL 67 Panelboards",
+        "1.2 SUBMITTALS",
+        "Government approval is required for submittals with a G designation; submittals not having a G designation are for information only.",
+        "SD-03 Product Data",
+        "Panelboards; G, AE",
+        "PART 2 PRODUCTS",
+        "2.1 PANELBOARDS",
+        "Comply with UL 67, NEMA PB 1, and ISO/IEC 27001 in NEMA 3R enclosures.",
+        "See Section 26 05 26 GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS and Section 26 05 19.00 10 LOW-VOLTAGE CONDUCTORS.",
+        "END OF SECTION",
+    ]
+    clean_res = audit_tools.audit_csi_spec_paragraphs(
+        clean_paras,
+        filename="26 24 16.docx",
+        project_toc={
+            "26 05 26": "GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS",
+            "26 05 19.00 10": "LOW-VOLTAGE CONDUCTORS",
+        },
+        expected_submittal_codes={"G, AE", "FIO"},
+    )
+    for k in (
+        "listed_not_cited",
+        "cited_not_listed",
+        "prohibited_hits",
+        "invalid_patterns",
+        "unresolved_brackets",
+        "xref_issues",
+        "bad_submittal_codes",
+        "fused_word_glitches",
+        "dangling_colons",
+    ):
+      self.assertFalse(clean_res[k], f"Unexpected issue in {k}: {clean_res[k]}")
+
+  @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO only")
+  def test_V10_UV5_08_posix_fifo_nonblocking_rejected(self) -> None:
+    import threading
+    ns: dict = {}
+    exec(audit_tools._COMMON_PAYLOAD_HELPERS, ns)
+    open_confined_rb = ns["open_confined_rb"]
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      fifo = tp / "pipe.txt"
+      os.mkfifo(fifo)
+      err_box: list = []
+
+      def _worker():
+        try:
+          with open_confined_rb(str(fifo), os.path.realpath(str(tp))):
+            pass
+        except OSError as exc:
+          err_box.append(exc)
+
+      t = threading.Thread(target=_worker, daemon=True)
+      t.start()
+      t.join(timeout=5.0)
+      self.assertFalse(t.is_alive(), "open_confined_rb hung on FIFO!")
+      self.assertTrue(err_box, "Expected OSError on FIFO")
+
+  def test_V11_UV5_09_corpus_mode2_mode3_coverage_and_build_exec_cmd(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      # (a) Long txt > 120,000 chars -> partial + incomplete
+      (tp / "big.txt").write_text("Section 1.0: value 42.\n" + ("A" * 125000), encoding="utf-8")
+      d_part = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp), "root_dir": str(tp)},
+      )
+      self.assertEqual(d_part["status"], "incomplete")
+      self.assertFalse(d_part["extraction_complete"])
+      by_rel = {x["rel"]: x for x in d_part["inventory"]}
+      self.assertEqual(by_rel["big.txt"]["extract_status"], "partial")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      # (b) Clean Mode 2 + invalid regex Mode 3
+      (tp / "a.txt").write_text("Section 1.1: Minimum depth 1200 mm.\n", encoding="utf-8")
+      (tp / "b.txt").write_text("Section 2.2: Maximum speed 15 m/s.\n", encoding="utf-8")
+      (tp / "reg.csv").write_text(
+          "document,clause,requirement,value\n"
+          "a.txt,Section 1.1,Depth,1200 mm\n"
+          "b.txt,Section 2.2,Speed,15 m/s\n",
+          encoding="utf-8",
+      )
+      d_m2 = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp), "root_dir": str(tp), "register_path": str(tp / "reg.csv")},
+      )
+      self.assertEqual(d_m2["status"], "ok", d_m2)
+      self.assertEqual(d_m2["register_audit"]["active_file_coverage_pct"], 100.0)
+
+      spec = tp / "26 20 00.docx"
+      _write_minimal_docx(
+          spec,
+          "<w:p><w:r><w:t>1.1 REFERENCES</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>UL 67 Panelboards</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>2.1 PRODUCTS</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>Comply with UL 67.</w:t></w:r></w:p>",
+      )
+      d_m3 = _run_embedded_script(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {
+              "allowed_root": str(tp),
+              "root_dir": str(tp),
+              "spec_docx_path": str(spec),
+              "prohibited_patterns": ["(unclosed"],
+          },
+      )
+      self.assertEqual(d_m3["status"], "issues_found")
+      self.assertTrue(d_m3["spec_audit"]["invalid_patterns"])
+
+      # (c) Active-vs-active tie -> AMBIGUOUS_DOC_MATCH
+      tie = audit_tools.audit_register_rows(
+          [{"row_num": 2, "document": "spec.pdf", "clause": "Section 1.0", "requirement": "R", "value": "10"}],
+          {"a/spec.pdf": "section 1.0 value 10.", "b/spec.pdf": "section 1.0 value 10."},
+      )
+      self.assertIn("AMBIGUOUS_DOC_MATCH", tie["precision_counts_by_code"])
+
+      # (d) _build_exec_cmd payload round-trip verification
+      cmd = audit_tools._build_exec_cmd(
+          audit_tools._CORPUS_SCAN_SCRIPT,
+          {"allowed_root": str(tp), "root_dir": str(tp)},
+      )
+      b64_line = cmd.splitlines()[1]
+      decoded = json.loads(base64.b64decode(b64_line).decode("utf-8"))
+      self.assertEqual(decoded["cfg"]["root_dir"], str(tp))
+      self.assertEqual(decoded["script"], audit_tools._CORPUS_SCAN_SCRIPT)
+
+  def test_V12_V13_UV5_10_11_structural_handbook_mri_and_slip_critical(self) -> None:
+    p01 = HARNESS_DIR / "knowledge" / "01_structural_engineering.md"
+    self.assertLessEqual(len(p01.read_bytes()), 19000)
+    txt = knowledge_loader.read_knowledge("01_structural_engineering")
+    self.assertIn("3000", txt)
+    self.assertIn("J3.8", txt)
+    self.assertIn("1.76", txt)
+    self.assertIn("2.14", txt)
+    self.assertIn("0.70", txt)
+
+  def test_V14_UV4_06_geotech_depth_factor_uses_actual_B(self) -> None:
+    p02 = HARNESS_DIR / "knowledge" / "02_civil_geotechnical.md"
+    self.assertLessEqual(len(p02.read_bytes()), 19000)
+    txt = knowledge_loader.read_knowledge("02_civil_geotechnical")
+    self.assertIn("k = Df/B", txt)
+    self.assertNotIn("k = Df/B'", txt)
+    # Numerical sanity check: B=2.0, e=0.3 (B'=1.4), Df=1.0, phi=30 deg -> dq uses B=2.0 -> 1.144
+    phi = math.radians(30.0)
+    k = 1.0 / 2.0
+    dq = 1.0 + 2.0 * math.tan(phi) * ((1.0 - math.sin(phi)) ** 2) * k
+    self.assertAlmostEqual(dq, 1.144337567, places=3)
+
+  def test_V15_UV4_04_UV3_06_xlsx_no_formula_reason_and_static_ok(self) -> None:
+    import openpyxl as _openpyxl
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      wb = _openpyxl.Workbook()
+      ws = wb.active
+      ws.title = "Register"
+      ws.append(["Item", "Description", "Code"])
+      ws.append([1, "Panelboard", "UL 67"])
+      f = tp / "register.xlsx"
+      wb.save(f)
+
+      d_req = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f), "require_live_formulas": True},
+      )
+      self.assertEqual(d_req["status"], "issues_found")
+      self.assertIn("no_formulas_but_live_required", d_req.get("issues", []))
+
+      d_static = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f), "require_live_formulas": False},
+      )
+      self.assertEqual(d_static["status"], "ok")
+      self.assertIsNone(d_static["propagates"])
+
+    self.assertIn("require_live_formulas=false", prompts.AUDITOR_SYSTEM.lower())
+
+  def test_V16_UV3_02_xlsx_empty_string_formula_not_error(self) -> None:
+    import openpyxl as _openpyxl
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      bdir = tp / "bin"
+      bdir.mkdir()
+      _make_fake_lo_shim(bdir, mode="eval", name="libreoffice")
+      env = {"PATH": str(bdir) + os.pathsep + os.environ.get("PATH", "")}
+
+      wb = _openpyxl.Workbook()
+      ws = wb.active
+      ws.title = "Takeoff"
+      ws.append(["Item", "Qty", "Rate", "Ext", "Flag"])
+      ws.append(["Pipe", 10, 5, "=B2*C2", '=IF(B2>100,"CHECK","")'])
+      ws.append(["Valve", 20, 4, "=B3*C3", '=IF(B3>100,"CHECK","")'])
+      raw_f = tp / "c2_raw.xlsx"
+      wb.save(raw_f)
+
+      # Pre-recalculate via shim so disk has cached <v> (including t="str" empty strings)
+      import subprocess as _sub
+      recalc_dir = tp / "pre"
+      lo_bin = shutil.which("libreoffice", path=env["PATH"])
+      _sub.run([lo_bin, "--headless", "--convert-to", "xlsx", "--outdir", str(recalc_dir), str(raw_f)], check=True)
+      cached_f = tp / "c2_cached.xlsx"
+      shutil.copy2(recalc_dir / raw_f.name, cached_f)
+
+      d_ok = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(cached_f), "require_live_formulas": True},
+          env_override=env,
+      )
+      self.assertEqual(d_ok["status"], "ok", d_ok)
+      self.assertEqual(d_ok["excel_error_count"], 0)
+      self.assertEqual(d_ok["disk_uncached_formulas"], 0)
+      self.assertTrue(d_ok["propagates"])
+
+      # Truly uncached file must still count uncached formulas
+      d_unc = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(raw_f), "require_live_formulas": True},
+          env_override={"PATH": str(tp / "empty_path")},
+      )
+      self.assertGreaterEqual(d_unc["disk_uncached_formulas"], 4)
+
+  def test_V17_UV3_03_xlsx_hardcoded_uncached_and_nolo_not_ok(self) -> None:
+    import openpyxl as _openpyxl
+    import subprocess as _sub
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      bdir = tp / "bin"
+      bdir.mkdir()
+      _make_fake_lo_shim(bdir, mode="eval", name="libreoffice")
+      env_lo = {"PATH": str(bdir) + os.pathsep + os.environ.get("PATH", "")}
+      env_nolo = {"PATH": str(tp / "empty_bin")}
+      lo_bin = shutil.which("libreoffice", path=env_lo["PATH"])
+
+      # (a) Hardcoded Total row -> issues_found
+      wb_h = _openpyxl.Workbook()
+      ws_h = wb_h.active
+      ws_h.title = "Takeoff"
+      ws_h.append(["Item", "Qty", "Rate", "Amount"])
+      ws_h.append(["A", 10, 2, "=B2*C2"])
+      ws_h.append(["Total", None, None, 20.0])
+      fh_raw = tp / "hard_raw.xlsx"
+      wb_h.save(fh_raw)
+      _sub.run([lo_bin, "--headless", "--convert-to", "xlsx", "--outdir", str(tp / "out_h"), str(fh_raw)], check=True)
+      fh = tp / "hard_cached.xlsx"
+      shutil.copy2(tp / "out_h" / fh_raw.name, fh)
+      d_h = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(fh), "require_live_formulas": True},
+          env_override=env_lo,
+      )
+      self.assertEqual(d_h["status"], "issues_found", d_h)
+      self.assertGreater(d_h["hardcoded_total_count"], 0)
+
+      # (b) Uncached formulas on disk (with LO available) -> issues_found
+      wb_u = _openpyxl.Workbook()
+      ws_u = wb_u.active
+      ws_u.title = "Takeoff"
+      ws_u.append(["Item", "Qty", "Rate", "Ext"])
+      ws_u.append(["A", 10, 2, "=B2*C2"])
+      fu = tp / "uncached.xlsx"
+      wb_u.save(fu)
+      d_u = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(fu), "require_live_formulas": True},
+          env_override=env_lo,
+      )
+      self.assertEqual(d_u["status"], "issues_found", d_u)
+      self.assertGreater(d_u["disk_uncached_formulas"], 0)
+
+      # (c) Missing LO + require_live_formulas=False + workbook with formulas -> incomplete (NOT ok)
+      wb_e = _openpyxl.Workbook()
+      ws_e = wb_e.active
+      ws_e.title = "Calc"
+      ws_e.append(["A", "B"])
+      ws_e.append([1, "=1/0"])
+      ws_e.append([2, "=BADFUNC(1)"])
+      fe = tp / "c3_err.xlsx"
+      wb_e.save(fe)
+      d_e = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(fe), "require_live_formulas": False},
+          env_override=env_nolo,
+      )
+      self.assertEqual(d_e["status"], "incomplete", d_e)
+
+    self.assertIn("hardcoded_total_count", prompts.AUDITOR_SYSTEM)
+
+  def test_V18_UV3_04_xlsx_indirect_volatile_and_today_guard(self) -> None:
+    import openpyxl as _openpyxl
+    import subprocess as _sub
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      bdir = tp / "bin"
+      bdir.mkdir()
+      _make_fake_lo_shim(bdir, mode="eval", name="libreoffice")
+      env_lo = {"PATH": str(bdir) + os.pathsep + os.environ.get("PATH", "")}
+      lo_bin = shutil.which("libreoffice", path=env_lo["PATH"])
+
+      # (a) c6: indirect RAND() dependents with completely dead Inputs sheet -> propagates MUST be False
+      wb6 = _openpyxl.Workbook()
+      ws_in = wb6.active
+      ws_in.title = "Inputs"
+      ws_in.append(["Param", "Qty"])
+      ws_in.append(["Flow", 100])
+      ws_out = wb6.create_sheet("Summary")
+      ws_out.append(["Row", "RandVal", "Thresh"])
+      for r in range(2, 18):
+        ws_out.append([r, "=RAND()", f"=IF(B{r}>0.5,1,0)"])
+      f6_raw = tp / "c6_raw.xlsx"
+      wb6.save(f6_raw)
+      _sub.run([lo_bin, "--headless", "--convert-to", "xlsx", "--outdir", str(tp / "o6"), str(f6_raw)], check=True)
+      f6 = tp / "c6.xlsx"
+      shutil.copy2(tp / "o6" / f6_raw.name, f6)
+      for _ in range(3):
+        d6 = _run_embedded_script(
+            audit_tools._XLSX_LIVE_SCRIPT,
+            {"allowed_root": str(tp), "path": str(f6), "require_live_formulas": True},
+            env_override=env_lo,
+        )
+        self.assertFalse(d6["propagates"], f"Indirect RAND fooled propagation: {d6}")
+        self.assertIn("Inputs", d6["dead_input_sheets"])
+
+      # (b) c7: TODAY() guard around live formula -> propagates MUST be True
+      wb7 = _openpyxl.Workbook()
+      ws7 = wb7.active
+      ws7.title = "Takeoff"
+      ws7.append(["Item", "Qty", "Rate", "Ext"])
+      ws7.append(["A", 10, 5, "=IF(TODAY()>DATE(2020,1,1),B2*C2,0)"])
+      f7_raw = tp / "c7_raw.xlsx"
+      wb7.save(f7_raw)
+      _sub.run([lo_bin, "--headless", "--convert-to", "xlsx", "--outdir", str(tp / "o7"), str(f7_raw)], check=True)
+      f7 = tp / "c7.xlsx"
+      shutil.copy2(tp / "o7" / f7_raw.name, f7)
+      d7 = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f7), "require_live_formulas": True},
+          env_override=env_lo,
+      )
+      self.assertEqual(d7["status"], "ok", d7)
+      self.assertTrue(d7["propagates"])
+
+  def test_V19_UV3_07_csi_xref_and_for_ufgs5_self_header(self) -> None:
+    paras = [
+        "SECTION 26 24 16",
+        "PANELBOARDS",
+        "PART 1 GENERAL",
+        "1.1 REFERENCES",
+        "UL 67 Panelboards",
+        "PART 2 PRODUCTS",
+        "2.1 GENERAL",
+        "Comply with UL 67.",
+        "See Section 26 05 26 GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS.",
+        "See Section 26 05 19 LOW-VOLTAGE ELECTRICAL POWER CONDUCTORS AND CABLES.",
+        "See Section 26 05 00 COMMON WORK RESULTS FOR ELECTRICAL.",
+        "See Section 26 05 19.00 10 INSULATED WIRE AND CABLE.",
+        "END OF SECTION",
+    ]
+    toc = {
+        "26 05 26": "GROUNDING AND BONDING FOR ELECTRICAL SYSTEMS",
+        "26 05 19": "LOW-VOLTAGE ELECTRICAL POWER CONDUCTORS AND CABLES",
+        "26 05 00": "COMMON WORK RESULTS FOR ELECTRICAL",
+        "26 05 19.00 10": "INSULATED WIRE AND CABLE",
+    }
+    res = audit_tools.audit_csi_spec_paragraphs(paras, filename="26 24 16.docx", project_toc=toc)
+    self.assertEqual(res["xref_issues"], [], res["xref_issues"])
+
+    # Real wrong title must still be caught
+    bad = audit_tools.audit_csi_spec_paragraphs(
+        ["2.1 GENERAL", "See Section 26 05 26 GROUNDING AND WRONG THING."],
+        filename="26 24 16.docx",
+        project_toc=toc,
+    )
+    self.assertEqual(len(bad["xref_issues"]), 1)
+
+  def test_V20_UV3_13_xlsx_live_script_end_to_end_and_drop_sheet(self) -> None:
+    import openpyxl as _openpyxl
+    import subprocess as _sub
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      bdir_ok = tp / "bin_ok"
+      bdir_ok.mkdir()
+      _make_fake_lo_shim(bdir_ok, mode="eval", name="libreoffice")
+      env_ok = {"PATH": str(bdir_ok) + os.pathsep + os.environ.get("PATH", "")}
+      lo_ok = shutil.which("libreoffice", path=env_ok["PATH"])
+
+      # c12: > 6 input sheets -> incomplete, propagates=None
+      wb12 = _openpyxl.Workbook()
+      wb12.remove(wb12.active)
+      for i in range(7):
+        ws = wb12.create_sheet(f"Takeoff_{i}")
+        ws.append(["Item", "Qty", "Rate", "Ext"])
+        ws.append(["X", 10 + i, 2, "=B2*C2"])
+      f12_raw = tp / "c12_raw.xlsx"
+      wb12.save(f12_raw)
+      _sub.run([lo_ok, "--headless", "--convert-to", "xlsx", "--outdir", str(tp / "o12"), str(f12_raw)], check=True)
+      f12 = tp / "c12.xlsx"
+      shutil.copy2(tp / "o12" / f12_raw.name, f12)
+      d12 = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f12), "require_live_formulas": True},
+          env_override=env_ok,
+      )
+      self.assertEqual(d12["status"], "incomplete")
+      self.assertIsNone(d12["propagates"])
+      self.assertEqual(len(d12["untested_sheets"]), 1)
+
+      # Sheet-drop shim -> lost_formulas_after_recalc > 0, issues_found
+      bdir_drop = tp / "bin_drop"
+      bdir_drop.mkdir()
+      _make_fake_lo_shim(bdir_drop, mode="drop_sheet", name="libreoffice")
+      env_drop = {"PATH": str(bdir_drop) + os.pathsep + os.environ.get("PATH", "")}
+      wb_d = _openpyxl.Workbook()
+      ws1 = wb_d.active
+      ws1.title = "Inputs"
+      ws1.append(["Qty", 10])
+      ws2 = wb_d.create_sheet("Takeoff")
+      ws2.append(["Ext", "=Inputs!B1*2"])
+      fd = tp / "drop.xlsx"
+      wb_d.save(fd)
+      dd = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(fd), "require_live_formulas": True},
+          env_override=env_drop,
+      )
+      self.assertEqual(dd["status"], "issues_found")
+      self.assertGreater(dd["lost_formulas_after_recalc_count"], 0)
+
+  @unittest.skipUnless(
+      shutil.which("libreoffice") or shutil.which("soffice"),
+      "Real LibreOffice not installed in local environment",
+  )
+  def test_V20_UV3_13_real_libreoffice_if_installed(self) -> None:
+    import openpyxl as _openpyxl
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      wb = _openpyxl.Workbook()
+      ws = wb.active
+      ws.title = "Takeoff"
+      ws.append(["Item", "Qty", "Rate", "Ext"])
+      ws.append(["A", 10, 5, "=B2*C2"])
+      f = tp / "real_lo.xlsx"
+      wb.save(f)
+      d = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f), "require_live_formulas": True},
+      )
+      self.assertEqual(d["libreoffice_status"], "ok")
+      self.assertTrue(d["propagates"])
+
+  def test_V21_UV3_05_xlsx_lo_crash_timeout_and_soffice_only(self) -> None:
+    import openpyxl as _openpyxl
+    import subprocess as _sub
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      wb = _openpyxl.Workbook()
+      ws = wb.active
+      ws.title = "Takeoff"
+      ws.append(["Item", "Qty", "Rate", "Ext"])
+      ws.append(["A", 10, 5, "=B2*C2"])
+      f_raw = tp / "calc_raw.xlsx"
+      wb.save(f_raw)
+
+      # Pre-cache via soffice-only shim
+      bdir_so = tp / "bin_soffice"
+      bdir_so.mkdir()
+      _make_fake_lo_shim(bdir_so, mode="eval", name="soffice")
+      env_so = {"PATH": str(bdir_so)}
+      so_bin = shutil.which("soffice", path=env_so["PATH"])
+      _sub.run([so_bin, "--headless", "--convert-to", "xlsx", "--outdir", str(tp / "o_so"), str(f_raw)], check=True)
+      f_cached = tp / "calc.xlsx"
+      shutil.copy2(tp / "o_so" / f_raw.name, f_cached)
+
+      # (1) PATH with ONLY soffice -> libreoffice_status == ok, status == ok
+      d_so = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f_cached), "require_live_formulas": True},
+          env_override=env_so,
+      )
+      self.assertEqual(d_so["libreoffice_status"], "ok", d_so)
+      self.assertEqual(d_so["status"], "ok", d_so)
+
+      # (2) Crash shim -> incomplete (NOT issues_found), excel_error_count == 0, tool_errors populated
+      bdir_cr = tp / "bin_crash"
+      bdir_cr.mkdir()
+      _make_fake_lo_shim(bdir_cr, mode="crash", name="libreoffice")
+      d_cr = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f_cached), "require_live_formulas": True},
+          env_override={"PATH": str(bdir_cr)},
+      )
+      self.assertEqual(d_cr["status"], "incomplete", d_cr)
+      self.assertEqual(d_cr["excel_error_count"], 0)
+      self.assertTrue(d_cr.get("tool_errors"))
+
+      # (3) Timeout shim (budget_sec=20 -> recalc timeout ~18s, shim sleeps 25s) -> timed_out, excel_error_count == 0
+      bdir_to = tp / "bin_to"
+      bdir_to.mkdir()
+      _make_fake_lo_shim(bdir_to, mode="timeout", name="libreoffice")
+      d_to = _run_embedded_script(
+          audit_tools._XLSX_LIVE_SCRIPT,
+          {"allowed_root": str(tp), "path": str(f_cached), "require_live_formulas": True, "budget_sec": 20.0},
+          env_override={"PATH": str(bdir_to)},
+      )
+      self.assertEqual(d_to["status"], "timed_out", d_to)
+      self.assertEqual(d_to["excel_error_count"], 0)
+      self.assertTrue(d_to.get("tool_errors"))
+
+  def test_V22_UV3_08_std_ref_nema_ul_tia_edition_and_slash(self) -> None:
+    # 1. NEMA enclosures / receptacles, ASTM INTERNATIONAL, UL LISTED must not trigger false positives
+    r1 = audit_tools.audit_csi_spec_paragraphs([
+        "1.1 REFERENCES",
+        "ASTM INTERNATIONAL",
+        "ASTM A36 Structural Steel",
+        "ISO/IEC 27001:2022 Information Security",
+        "IEC 60364-5-52:2009 Wiring",
+        "NEMA WC 74/ICEA S-93-639 Power Cable",
+        "2.1 UL LISTED EQUIPMENT 600 V",
+        "Provide NEMA 1, NEMA 3R, and NEMA 5-20R receptacles with ASTM A36 supports.",
+        "Comply with ISO/IEC 27001, IEC 60364-5-52, NEMA WC 74, and ICEA S-93-639.",
+    ])
+    self.assertEqual(r1["listed_not_cited"], [], r1)
+    self.assertEqual(r1["cited_not_listed"], [], r1)
+
+    # 2. TIA-568.1 and TIA-607 (hyphenated) must be detected when cited but not listed
+    r2 = audit_tools.audit_csi_spec_paragraphs([
+        "1.1 REFERENCES",
+        "UL 67 Panelboards",
+        "2.1 PRODUCTS",
+        "Comply with UL 67, TIA-568.1, and TIA-607.",
+    ])
+    self.assertTrue(any("568.1" in x for x in r2["cited_not_listed"]), r2)
+    self.assertTrue(any("607" in x for x in r2["cited_not_listed"]), r2)
+
+  def test_V23_UV3_09_ufc_u2011_and_nobreak_hyphen(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      f1 = tp / "ufc_u2011.docx"
+      _write_minimal_docx(f1, "<w:p><w:r><w:t>Comply with UFC 3\u2011501\u201101 electrical criteria.</w:t></w:r></w:p>")
+      p1, st1 = audit_tools.read_docx_body_paras(f1)
+      self.assertEqual(st1, "ok")
+      r1 = audit_tools.audit_csi_spec_paragraphs(p1)
+      self.assertTrue(any("UFC 3-501-01" in v for v in r1["prohibited_hits"].values()), r1)
+
+      f2 = tp / "ufc_nbhyphen.docx"
+      _write_minimal_docx(
+          f2,
+          "<w:p><w:r><w:t>Comply with UFC 3</w:t><w:noBreakHyphen/><w:t>501</w:t><w:noBreakHyphen/><w:t>01 criteria.</w:t></w:r></w:p>",
+      )
+      p2, st2 = audit_tools.read_docx_body_paras(f2)
+      self.assertEqual(st2, "ok")
+      r2 = audit_tools.audit_csi_spec_paragraphs(p2)
+      self.assertTrue(any("UFC 3-501-01" in v for v in r2["prohibited_hits"].values()), r2)
+
+  def test_V24_UV3_10_submittal_prose_semicolon_not_bad_code(self) -> None:
+    paras = [
+        "1.1 REFERENCES",
+        "UL 67 Panelboards",
+        "1.2 SUBMITTALS",
+        'Government approval is required for submittals with a "G" designation; submittals not having a "G" designation are for information only.',
+        "SD-03 Product Data",
+        "Panelboards; G, AE",
+        "2.1 PRODUCTS",
+        "Comply with UL 67.",
+    ]
+    res = audit_tools.audit_csi_spec_paragraphs(paras, expected_submittal_codes={"G, AE", "FIO"})
+    self.assertEqual(res["bad_submittal_codes"], [], res)
+    self.assertEqual(res["submittal_items_checked"], 1)
+    self.assertTrue(res.get("submittal_lines_unparsed"))
+
+    # Real invalid submittal code still caught
+    paras_bad = list(paras)
+    paras_bad[5] = "Panelboards; BADCODE"
+    res_bad = audit_tools.audit_csi_spec_paragraphs(paras_bad, expected_submittal_codes={"G, AE", "FIO"})
+    self.assertEqual(len(res_bad["bad_submittal_codes"]), 1)
+
+  def test_V25_UV3_11_docx_autonum_and_variant_headings(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      f_auto = tp / "26 24 16 autonum.docx"
+      body = (
+          "<w:p><w:r><w:t>PART 1 GENERAL</w:t></w:r></w:p>"
+          "<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>REFERENCES</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>NEMA PB 1 Panelboards</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>NFPA 70 National Electrical Code</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>UL 489 Circuit Breakers</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>UL 67 Panelboards</w:t></w:r></w:p>"
+          "<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>SUBMITTALS</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>SD-03 Product Data</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>Panelboards; G, AE</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>Breakers; FIO</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>PART 2 PRODUCTS</w:t></w:r></w:p>"
+          "<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>PANELBOARDS</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>Comply with NEMA PB 1, NFPA 70, UL 489, and UL 67.</w:t></w:r></w:p>"
+      )
+      _write_minimal_docx(f_auto, body)
+      paras, st = audit_tools.read_docx_body_paras(f_auto)
+      self.assertEqual(st, "ok")
+      res = audit_tools.audit_csi_spec_paragraphs(paras, expected_submittal_codes={"G, AE", "FIO"})
+      self.assertTrue(res["has_references_article"], res)
+      self.assertEqual(res["listed_count"], 4)
+      self.assertEqual(res["cited_count"], 4)
+      self.assertEqual(res["listed_not_cited"], [])
+      self.assertEqual(res["cited_not_listed"], [])
+      self.assertEqual(res["submittal_items_checked"], 2)
+
+    # Variant headings: 1.2 REFERENCE STANDARDS and 1.3 ACTION SUBMITTALS
+    res_var = audit_tools.audit_csi_spec_paragraphs(
+        [
+            "PART 1 GENERAL",
+            "1.2 REFERENCE STANDARDS",
+            "UL 67 Panelboards",
+            "1.3 ACTION SUBMITTALS",
+            "SD-03 Product Data",
+            "Panelboards; G, AE",
+            "PART 2 PRODUCTS",
+            "2.1 PANELBOARDS",
+            "Comply with UL 67.",
+        ],
+        expected_submittal_codes={"G, AE"},
+    )
+    self.assertTrue(res_var["has_references_article"])
+    self.assertEqual(res_var["listed_count"], 1)
+    self.assertEqual(res_var["submittal_items_checked"], 1)
+
+  def test_V26_UV3_12_docx_opc_rels_nonstandard_part_name(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      f = pathlib.Path(tmp) / "document2.docx"
+      _write_minimal_docx(
+          f,
+          "<w:p><w:r><w:t>1.1 REFERENCES</w:t></w:r></w:p>"
+          "<w:p><w:r><w:t>UL 67 Panelboards</w:t></w:r></w:p>",
+          doc_part="word/document2.xml",
+          include_rels=True,
+      )
+      paras, st = audit_tools.read_docx_body_paras(f)
+      self.assertEqual(st, "ok")
+      self.assertEqual(len(paras), 2)
+
+  def test_V27_UV6_01_no_pymupdf_and_pypdfium2_local_render(self) -> None:
+    req_txt = (HARNESS_DIR / "requirements.txt").read_text(encoding="utf-8")
+    self.assertNotRegex(req_txt.lower(), r"pymupdf|fitz")
+    self.assertRegex(req_txt, r"(?m)^pypdfium2==")
+    self.assertIsNotNone(getattr(engine, "_pdfium", None), "engine._pdfium must be imported")
+
+    # Build a 2-page PDF via Pillow (page 2 top-left quadrant green, rest blue)
+    im1 = engine._PILImage.new("RGB", (200, 100), (255, 0, 0))
+    im2 = engine._PILImage.new("RGB", (200, 100), (0, 0, 255))
+    for x in range(100):
+      for y in range(50):
+        im2.putpixel((x, y), (0, 255, 0))
+    buf = io.BytesIO()
+    im1.save(buf, format="PDF", save_all=True, append_images=[im2], resolution=72.0)
+    pdf_bytes = buf.getvalue()
+
+    png_bytes, meta = engine.Agent._render_pdf_bytes_locally(
+        pdf_bytes, page=2, crop=[0.0, 0.0, 0.5, 0.5], max_dim=800, dpi=72
+    )
+    self.assertTrue(meta["ok"])
+    self.assertEqual(meta["pages"], 2)
+    self.assertEqual(meta["page"], 2)
+    self.assertTrue(meta["already_cropped"])
+    with engine._PILImage.open(io.BytesIO(png_bytes)) as rendered:
+      self.assertEqual(rendered.size, (100, 50))
+      r, g, b = rendered.convert("RGB").getpixel((50, 25))
+      self.assertGreater(g, 200)
+      self.assertLess(b, 50)
+
+    # Fallback to _render_in_container when pypdfium2 is unavailable
+    session = _FakeSession(time_left_sec=3600.0)
+    session.files["/app/drawing.pdf"] = pdf_bytes
+    ag = engine.Agent(session)
+    fallback_called = {"n": 0}
+
+    async def _fake_render_in_container(*args, **kwargs):
+      fallback_called["n"] += 1
+      tiny_buf = io.BytesIO()
+      engine._PILImage.new("RGB", (40, 30), (40, 120, 200)).save(tiny_buf, format="PNG")
+      return tiny_buf.getvalue(), {"ok": True, "kind": "pdf", "page": 1, "pages": 2, "already_cropped": False}
+
+    with (
+        mock.patch.object(engine, "_pdfium", None),
+        mock.patch.object(ag, "_render_in_container", new=_fake_render_in_container),
+    ):
+      out = asyncio.run(ag.view_image("drawing.pdf", page=1))
+    self.assertEqual(fallback_called["n"], 1)
+    self.assertNotIn("error:", out)
+
+  def test_V29_UV6_04_snapshot_2500_files_and_skip_auditor_on_fail(self) -> None:
+    import subprocess as _sub
+    # (a) 2,500 files snapshot stays well under 100 KB evaluator stdout limit and restores cleanly
+    with tempfile.TemporaryDirectory() as tmp:
+      tp = pathlib.Path(tmp)
+      for i in range(2500):
+        sub = tp / f"d{i // 250:02d}"
+        sub.mkdir(exist_ok=True)
+        (sub / f"f_{i:04d}_long_engineering_filename.txt").write_text("x", encoding="utf-8")
+
+      # Capture command and run locally via python (adapting /tmp snap_dir to temp dir)
+      snap_root = pathlib.Path(tmp).parent / f"_hl_v29_snap_{os.getpid()}"
+      raw_stdout_len = {"n": 0}
+
+      class _LocalExecSession(_FakeSession):
+        async def exec(self, cmd: str, timeout_sec: int = 120):
+          # Extract python -c body and redirect /tmp/.hl_snap_ into local temp dir
+          m = re.search(r'python3 -c "(.*)"\s*$', cmd, re.S)
+          if m:
+            py_src = m.group(1).replace("/tmp/.hl_snap_", str(snap_root).replace("\\", "/") + "/snap_")
+            py_src = py_src.replace("\\\\n", "\\n")
+            r = _sub.run([sys.executable, "-c", py_src], capture_output=True, text=True, timeout=30)
+            out = r.stdout
+            raw_stdout_len["n"] = len(out.encode("utf-8"))
+            # Simulate evaluator 100 KB stdout truncation
+            if len(out) > 100_000:
+              out = out[:100_000]
+            return {"exit_code": r.returncode, "output": out, "timed_out": False}
+          return {"exit_code": 0, "output": "", "timed_out": False}
+
+      sess = _LocalExecSession(time_left_sec=21600.0)
+      sess.workdir = str(tp)
+      try:
+        snap = asyncio.run(serve._snapshot_workspace_dir(sess, "many"))
+        self.assertIsNotNone(snap, f"Snapshot failed on 2500 files (stdout={raw_stdout_len['n']} B)")
+        self.assertLess(raw_stdout_len["n"], 4096)
+        # Mutate a file and verify restore works via manifest_sha256
+        target_f = tp / "d00" / "f_0000_long_engineering_filename.txt"
+        target_f.write_text("MUTATED", encoding="utf-8")
+        restored = asyncio.run(serve._restore_workspace_dir(sess, snap))
+        self.assertTrue(restored)
+        self.assertEqual(target_f.read_text(encoding="utf-8"), "x")
+      finally:
+        shutil.rmtree(snap_root, ignore_errors=True)
+
+    # (b) Snapshot failure skips AUDITOR completely (0 AUDITOR model calls)
+    session = _FakeSession(time_left_sec=21600.0)
+
+    async def _fail_snap(cmd: str, timeout_sec: int = 120):
+      return {"exit_code": 2, "output": "", "timed_out": False}
+
+    session.exec = _fail_snap  # type: ignore[method-assign]
+    roles_called: list[str] = []
+
+    async def _fake_complete(self_agent: serve.PhaseAgent, **kwargs):
+      roles_called.append(self_agent.role_name)
+      if self_agent.role_name == "RECON":
+        return _make_reply(text="Brief.")
+      if self_agent.role_name == "ENGINEER":
+        return _make_reply(text="Delivered.")
+      return _make_reply(text="VERDICT: FIX\n1. [CRITICAL-SAFETY] Should never run.")
+
+    with (
+        mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
+        mock.patch.object(engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")),
+    ):
+      out = asyncio.run(serve.solve(session))
+    self.assertEqual(out, "Delivered.")
+    self.assertFalse(any(r.startswith("AUDITOR") for r in roles_called), f"AUDITOR wasted calls: {roles_called}")
+    self.assertTrue(any("AUDITOR" in lg and "skip" in lg.lower() for lg in session.logs), session.logs)
+
+  def test_V30_UV6_05_serve_apache_google_attribution_and_readme(self) -> None:
+    serve_head = (HARNESS_DIR / "serve.py").read_text(encoding="utf-8")[:500]
+    self.assertIn("Google LLC", serve_head)
+    self.assertIn("Modified 2026 by Contributors", serve_head)
+    readme = (HARNESS_DIR / "README.md").read_text(encoding="utf-8")
+    self.assertRegex(readme, r"taskbridge\.py.*engine\.py.*serve\.py")
+
+  def test_V31_UV6_06_docstrings_consistent_with_code(self) -> None:
+    serve_src = (HARNESS_DIR / "serve.py").read_text(encoding="utf-8")
+    eng_src = (HARNESS_DIR / "engine.py").read_text(encoding="utf-8")
+    self.assertNotIn("V3.0", serve_src)
+    self.assertNotIn("5-Point", serve_src)
+    self.assertNotIn("four built-in tools", eng_src)
+
+  def test_K1_no_dev_traces_in_archive_regex_or_ifc_defaults(self) -> None:
+    body = audit_tools._CORPUS_SCAN_BODY
+    self.assertNotIn("other_" + "agencies", body.lower())
+    self.assertNotIn("record_" + "fy", body.lower())
+    # inspect_ifc_3d defaults must not hardcode dev-specific 2600 / 300 / 2.0 thresholds
+    ifc_tool = next(t for t in audit_tools.AUDIT_TOOLS if t["function"]["name"] == "inspect_ifc_3d")
+    props = ifc_tool["function"]["parameters"]["properties"]
+    self.assertNotIn("2600", props["clear_height_min_mm"]["description"])
+    self.assertNotIn("300", props["stack_headroom_min_mm"]["description"])
+    self.assertNotIn("2.0", props["clash_tolerance_mm"]["description"])
 
 
 if __name__ == "__main__":

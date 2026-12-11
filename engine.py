@@ -18,15 +18,17 @@
 """Tool-calling harness for any OpenAI-compatible model endpoint.
 
 Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
-works in the task container through four built-in tools (`bash`, `read_file`,
-`write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
-provides a complete answer without calling a tool. That answer becomes the final
-message. Calls go to the Chat Completions API, or to the Responses API for
-OpenAI's GPT-6 models (`RESPONSES_MODELS`).
+works in the task container through five built-in tools (`bash`, `read_file`,
+`write_file`, `edit_file`, `view_image`) plus the task's own MCP tools, and
+finishes when it provides a complete answer without calling a tool. That answer
+becomes the final message. Calls go to the Chat Completions API, or to the
+Responses API for OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 `COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
-for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models; note that
+`serve.py` overrides per-phase effort via `RECON_EFFORT`, `ENGINEER_EFFORT`,
+and `AUDIT_EFFORT`).
 """
 
 from __future__ import annotations
@@ -72,12 +74,9 @@ except ImportError:
   _PILImageOps = None
 
 try:
-  import pymupdf as _fitz  # type: ignore
+  import pypdfium2 as _pdfium  # type: ignore
 except ImportError:
-  try:
-    import fitz as _fitz  # type: ignore
-  except ImportError:
-    _fitz = None
+  _pdfium = None
 
 MODEL_API = os.environ.get("MODEL_API", "")
 MODEL = os.environ.get("MODEL_NAME", "")
@@ -2344,49 +2343,60 @@ class Agent:
       max_dim: int,
       dpi: int,
   ) -> tuple[bytes, dict[str, Any]]:
-    """Renders a PDF page locally in-process via PyMuPDF without task exec."""
-    if _fitz is None:
-      raise RuntimeError("local PyMuPDF unavailable")
-    doc = _fitz.open(stream=pdf_bytes, filetype="pdf")
+    """Renders a PDF page locally in-process via pypdfium2 without task exec."""
+    if _pdfium is None:
+      raise RuntimeError("local pypdfium2 unavailable")
+    doc = _pdfium.PdfDocument(pdf_bytes)
     try:
       pages = len(doc)
       if page < 1 or page > pages:
         raise ValueError(f"page {page} out of range 1..{pages}")
       pg = doc[page - 1]
-      rect = pg.rect
-      zoom = dpi / 72.0
-      full_w = max(1, int(round(rect.width * zoom)))
-      full_h = max(1, int(round(rect.height * zoom)))
-      clip = None
-      already_cropped = False
-      if crop is not None:
-        px0, py0, px1, py1 = Agent._clamp_crop_box(crop, full_w, full_h)
-        clip = _fitz.Rect(
-            rect.x0 + (px0 / full_w) * rect.width,
-            rect.y0 + (py0 / full_h) * rect.height,
-            rect.x0 + (px1 / full_w) * rect.width,
-            rect.y0 + (py1 / full_h) * rect.height,
-        )
-        already_cropped = True
-      target_r = clip if clip is not None else rect
-      max_side = max(target_r.width, target_r.height) * zoom
-      cap_px = max(max_dim * 2, 3200)
-      if max_side > cap_px and max_side > 0:
-        zoom *= cap_px / max_side
-      est_pixels = (target_r.width * zoom) * (target_r.height * zoom)
-      if est_pixels > MAX_IMAGE_PIXELS_CAP and est_pixels > 0:
-        zoom *= math.sqrt(MAX_IMAGE_PIXELS_CAP / est_pixels)
-      pix = pg.get_pixmap(matrix=_fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
-      png_bytes = pix.tobytes("png")
-      return png_bytes, {
-          "ok": True,
-          "kind": "pdf",
-          "page": page,
-          "pages": pages,
-          "orig_w": pix.width,
-          "orig_h": pix.height,
-          "already_cropped": already_cropped,
-      }
+      try:
+        w_pt, h_pt = pg.get_size()
+        zoom = dpi / 72.0
+        full_w = max(1, int(round(w_pt * zoom)))
+        full_h = max(1, int(round(h_pt * zoom)))
+        crop_tuple = (0.0, 0.0, 0.0, 0.0)
+        target_w_pt, target_h_pt = w_pt, h_pt
+        already_cropped = False
+        if crop is not None:
+          px0, py0, px1, py1 = Agent._clamp_crop_box(crop, full_w, full_h)
+          left_pt = (px0 / full_w) * w_pt
+          right_pt = ((full_w - px1) / full_w) * w_pt
+          top_pt = (py0 / full_h) * h_pt
+          bottom_pt = ((full_h - py1) / full_h) * h_pt
+          target_w_pt = max(1e-3, w_pt - left_pt - right_pt)
+          target_h_pt = max(1e-3, h_pt - top_pt - bottom_pt)
+          crop_tuple = (left_pt, bottom_pt, right_pt, top_pt)
+          already_cropped = True
+        max_side = max(target_w_pt, target_h_pt) * zoom
+        cap_px = max(max_dim * 2, 3200)
+        if max_side > cap_px and max_side > 0:
+          zoom *= cap_px / max_side
+        est_pixels = (target_w_pt * zoom) * (target_h_pt * zoom)
+        if est_pixels > MAX_IMAGE_PIXELS_CAP and est_pixels > 0:
+          zoom *= math.sqrt(MAX_IMAGE_PIXELS_CAP / est_pixels)
+        bitmap = pg.render(scale=zoom, crop=crop_tuple)
+        try:
+          pil_img = bitmap.to_pil()
+          out_w, out_h = pil_img.size
+          buf = io.BytesIO()
+          pil_img.save(buf, format="PNG")
+          png_bytes = buf.getvalue()
+        finally:
+          bitmap.close()
+        return png_bytes, {
+            "ok": True,
+            "kind": "pdf",
+            "page": page,
+            "pages": pages,
+            "orig_w": out_w,
+            "orig_h": out_h,
+            "already_cropped": already_cropped,
+        }
+      finally:
+        pg.close()
     finally:
       doc.close()
 
@@ -2512,42 +2522,52 @@ def _clamp(c, ow, oh):
 try:
     if is_pdf:
         try:
-            import fitz
-            doc = fitz.open(src)
+            import pypdfium2
+            doc = pypdfium2.PdfDocument(src)
             try:
                 pages = len(doc)
                 if page < 1 or page > pages:
                     print(json.dumps({"ok": False, "error": f"page {page} out of range 1..{pages}"}))
                     sys.exit(0)
                 pg = doc[page - 1]
-                rect = pg.rect
-                zoom = dpi / 72.0
-                fw, fh = max(1, int(round(rect.width * zoom))), max(1, int(round(rect.height * zoom)))
-                already_cropped = False
-                clip = None
-                if crop:
-                    px0, py0, px1, py1 = _clamp(crop, fw, fh)
-                    clip = fitz.Rect(rect.x0 + (px0/fw)*rect.width, rect.y0 + (py0/fh)*rect.height,
-                                     rect.x0 + (px1/fw)*rect.width, rect.y0 + (py1/fh)*rect.height)
-                    already_cropped = True
-                target_r = clip if clip is not None else rect
-                max_side = max(target_r.width, target_r.height) * zoom
-                cap_px = max(max_dim * 2, 3200)
-                if max_side > cap_px and max_side > 0:
-                    zoom *= cap_px / max_side
-                est_px = (target_r.width * zoom) * (target_r.height * zoom)
-                if est_px > 25_000_000 and est_px > 0:
-                    zoom *= math.sqrt(25_000_000 / est_px)
-                pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
-                pix.save(out_path)
-                if os.path.getsize(out_path) > 8_500_000:
-                    out_jpg = os.path.join(tmp_dir, "render.jpg")
-                    pix.pil_save(out_jpg, format="JPEG", quality=80)
-                    out_path = out_jpg
-                print(json.dumps({"ok": True, "kind": "pdf", "tmp": out_path, "tmp_dir": tmp_dir,
-                                  "page": page, "pages": pages, "orig_w": pix.width, "orig_h": pix.height,
-                                  "already_cropped": already_cropped}))
-                sys.exit(0)
+                try:
+                    w_pt, h_pt = pg.get_size()
+                    zoom = dpi / 72.0
+                    fw, fh = max(1, int(round(w_pt * zoom))), max(1, int(round(h_pt * zoom)))
+                    already_cropped = False
+                    crop_t = (0.0, 0.0, 0.0, 0.0)
+                    tw_pt, th_pt = w_pt, h_pt
+                    if crop:
+                        px0, py0, px1, py1 = _clamp(crop, fw, fh)
+                        lp, rp = (px0 / fw) * w_pt, ((fw - px1) / fw) * w_pt
+                        tp, bp = (py0 / fh) * h_pt, ((fh - py1) / fh) * h_pt
+                        tw_pt, th_pt = max(1e-3, w_pt - lp - rp), max(1e-3, h_pt - tp - bp)
+                        crop_t = (lp, bp, rp, tp)
+                        already_cropped = True
+                    max_side = max(tw_pt, th_pt) * zoom
+                    cap_px = max(max_dim * 2, 3200)
+                    if max_side > cap_px and max_side > 0:
+                        zoom *= cap_px / max_side
+                    est_px = (tw_pt * zoom) * (th_pt * zoom)
+                    if est_px > 25_000_000 and est_px > 0:
+                        zoom *= math.sqrt(25_000_000 / est_px)
+                    bm = pg.render(scale=zoom, crop=crop_t)
+                    try:
+                        im = bm.to_pil()
+                        ow, oh = im.size
+                        im.save(out_path, format="PNG")
+                        if os.path.getsize(out_path) > 8_500_000:
+                            out_jpg = os.path.join(tmp_dir, "render.jpg")
+                            im.convert("RGB").save(out_jpg, format="JPEG", quality=80)
+                            out_path = out_jpg
+                    finally:
+                        bm.close()
+                    print(json.dumps({"ok": True, "kind": "pdf", "tmp": out_path, "tmp_dir": tmp_dir,
+                                      "page": page, "pages": pages, "orig_w": ow, "orig_h": oh,
+                                      "already_cropped": already_cropped}))
+                    sys.exit(0)
+                finally:
+                    pg.close()
             finally:
                 doc.close()
         except ImportError:
@@ -2573,7 +2593,7 @@ try:
                                   "page": page, "pages": pages, "already_cropped": False}))
                 sys.exit(0)
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        print(json.dumps({"ok": False, "error": "neither pymupdf (fitz) nor pdftoppm available to render PDF"}))
+        print(json.dumps({"ok": False, "error": "neither pypdfium2 nor pdftoppm available to render PDF"}))
         sys.exit(0)
     else:
         try:
@@ -2725,7 +2745,7 @@ except Exception as exc:
         candidate = base64.b64decode(read_res.get("content_b64") or "")
         if candidate.startswith(b"%PDF-"):
           is_pdf = True
-          if _fitz is not None:
+          if _pdfium is not None:
             raw_bytes, meta = await asyncio.to_thread(
                 self._render_pdf_bytes_locally,
                 candidate,

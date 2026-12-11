@@ -8,11 +8,11 @@ A domain-general, four-phase engineering agent harness for **Physical-Engineerin
 - **Full engineering tasks (up to 6-hour budget):** Uses phase-clamped monotonic deadlines (reserving a `DONE_RESERVE_SEC` buffer for final completion), phase-level fault containment, isolated delivery summaries, and structured verdict validation:
   1. **Phase 1 — Reconnaissance (`RECON`, read-only, ~10% budget):** Runs `scan_corpus_obligations`, `view_image`, and local knowledge tools to inventory active vs. superseded files, inspect visual drawings, and output a Dual-Mode **Engineering Execution Brief** (releasing phase message memory immediately afterward).
   2. **Phase 2 & 3 — Lead Design Engineer & Optimizer (`ENGINEER`, full tools, ~65% budget):** Computes via Python scripts in `/tmp/work/`, validates finite/converged hard safety and geometric invariants first, verifies deliverables with `inspect_xlsx_live`, `inspect_ifc_3d`, `scan_corpus_obligations`, and `view_image`, writes compliant native deliverables early in the exact formats/encodings required by the brief (binary `.xlsx`/`.docx`/`.pdf` or valid text-encoded IFC-SPF `.ifc`, ASCII `.dxf`, `.json`, `.csv`, `.yaml`), and optimizes requested objectives safely (re-verifying after any late edit).
-  3. **Phase 4 — Independent Safety & Quality Audit (`AUDITOR`, fresh context on Round 1 with independent session reuse on Rounds 2–3, read-only with pre/post workspace integrity digest verification, ~25% budget, up to `MAX_AUDIT_ROUNDS=3`):** Applies Dual-Mode adversarial QA-QC (Lens A Quantitative/Geometry/BIM/Spreadsheet/Spec/Register + Lens B Claim-Triggered Forensic Peer-Review Probes), emits complete evidence attached to final disk files and validated `VERDICT: PASS` / `VERDICT: FIX` outcomes (requiring `FIX` on any failing or `UNVERIFIED` required gate), re-verifies every fix round, and protects final-round emergency critical fixes with workspace snapshot + mandatory recheck (rolling back if recheck does not confirm `PASS`).
+  3. **Phase 4 — Independent Safety & Quality Audit (`AUDITOR`, fresh context on Round 1 with independent session reuse on Rounds 2–3, read-only with pre/post workspace integrity digest verification, ~25% budget, up to `MAX_AUDIT_ROUNDS=3`):** Applies Dual-Mode adversarial QA-QC (Lens A Quantitative/Geometry/BIM/Spreadsheet/Spec/Register + Lens B Claim-Triggered Forensic Peer-Review Probes), emits complete evidence attached to final disk files and validated `VERDICT: PASS` / `VERDICT: FIX` outcomes (requiring `FIX` on any failing deliverable/memo gate or remediable `UNVERIFIED` gap, with direct manual read resolution for tool/source limits and an explicit exception for verified project blockers held `OPEN` in a Mode B `HOLD` memo), re-verifies every fix round, and protects final-round emergency critical fixes with workspace snapshot + mandatory recheck (rolling back if recheck does not confirm `PASS`).
 
 ## Deterministic Verification & Multimodal Tools (`audit_tools.py`, `engine.py`)
 
-- **`view_image`:** Native multimodal visual inspection of raster drawings and PDF pages (rendering PDFs `<= 10 MB` locally via PyMuPDF + Pillow off the event loop, with bounded isolated `/tmp` fallback for oversized files), count/byte budget enforcement at enqueue time, granular `413` single-image eviction, and automatic degradation on text-only endpoints.
+- **`view_image`:** Native multimodal visual inspection of raster drawings and PDF pages (rendering PDFs `<= 10 MB` locally via `pypdfium2` + Pillow off the event loop, with bounded isolated `/tmp` `pdftoppm` fallback for oversized files), count/byte budget enforcement at enqueue time, granular `413` single-image eviction, and automatic degradation on text-only endpoints.
 - **`inspect_xlsx_live`:** Workspace-confined headless LibreOffice recalculation on a private `/tmp` snapshot: inventories original formulas (`ArrayFormula`/`DataTableFormula`) prior to conversion, detects uncached or lost formulas (including disappeared sheets), Excel error cells (`data_type == "e"`), hardcoded totals, runs an unperturbed stability control to exclude volatile formulas, and verifies per-sheet perturbation propagation under a monotonic deadline.
 - **`inspect_ifc_3d`:** Workspace-confined IFC audit on a private `/tmp` snapshot hashed from the exact copied bytes: verifies bundled EXPRESS rules inside `ifcopenshell` before running validation from a private empty directory, checks project length units and full 2D profile curves (`IfcCompositeCurve`/`IfcTrimmedCurve`), tracks finite non-degenerate triangle mesh coverage (`geometry_status`), runs dual BVH clash checks (`clash_intersection_many` + `clash_collision_many(allow_touching=True)` with verified port/opening touching interfaces separated), checks global-and-local stacked-run clearance, resolves per-storey world FFL datums, and checks IFC4/IFC2X3 sprinkler obstructions. (`generator_script` re-execution is restricted to Engineer mode and blocked in read-only Auditor mode.)
 - **`scan_corpus_obligations`:** Workspace-confined corpus inventory with explicit `inventory_complete`, `extraction_complete`, and per-file `extract_status` (including per-page PDF OCR checks and `partial` truncation tracking), bidirectional constraint register verification (path-first matching with ambiguity detection, verified active coverage, and clause-bounded signed-Decimal checking), and CSI MasterFormat `.docx` specification hygiene checks (strict OOXML `w:document/w:body` parsing, normalized `listed == cited` parity incl. `ISO/IEC`, merged prohibited-pattern checks, TOC cross-references, and submittal approval codes).
@@ -41,7 +41,7 @@ knowledge_loader.py  Offline relative-path Markdown loader with section search a
 knowledge/           Bundled domain-general engineering reference handbooks (.md, <19 KB each)
 engine.py            Resilient streaming, Retry-After backoff, multimodal `view_image`, caching, MCP, and compaction
 taskbridge.py        PLE WebSocket protocol client/server plumbing
-requirements.txt     Pinned Python dependencies (`openai`, `websockets`, `pillow`, `pymupdf`)
+requirements.txt     Pinned Python dependencies (`openai`, `websockets`, `pillow`, `pypdfium2`)
 tests/               Standalone offline unit tests (`unittest`)
 LICENSE              Apache License 2.0
 ```
@@ -74,6 +74,12 @@ Run and score the public dev set from `ple-kit` (writes graded outputs to `../hl
 uv run python eval/run.py ../hl-ple-harness
 ```
 
-## License
+## License & Third-Party Licenses
 
-Licensed under the Apache License 2.0. See [`LICENSE`](LICENSE) for details. Upstream protocol and engine components (`taskbridge.py`, `engine.py`) retain their original Apache 2.0 copyright notices.
+Licensed under the Apache License 2.0. See [`LICENSE`](LICENSE) for details. Upstream protocol, engine, and agent-loop components (`taskbridge.py`, `engine.py`, `serve.py`) retain their original Apache 2.0 copyright notices.
+
+Direct Python dependencies pinned in `requirements.txt` (all permissive licenses):
+- `openai==3.26.1` — Apache-2.0
+- `websockets==15.0.1` — BSD-3-Clause
+- `pillow==11.1.0` — MIT-CMU
+- `pypdfium2==4.30.0` — Apache-2.0 / BSD-3-Clause (with bundled PDFium third-party notices)

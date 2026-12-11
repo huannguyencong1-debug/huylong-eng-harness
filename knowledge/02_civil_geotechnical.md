@@ -14,7 +14,7 @@
     - If GWT is above footing base (`z_w < Df`): overburden `q' = gamma_moist * z_w + gamma' * (Df - z_w)` and soil below footing uses `gamma' = gamma_sat - gamma_w`.
     - If GWT is within depth `B_eff` (verify whether governing method uses `B` or `B'`) below base (`0 <= d_w <= B_eff`): interpolate effective unit weight `gamma_eff = gamma' + (d_w / B_eff) * (gamma_moist - gamma')`.
   - **Allowable bearing pressure & source-governed FOS:**
-    - Always obtain required `FOS` (or LRFD resistance factors) **by failure mode and load combination** from the governing geotechnical report, project specification, or applicable code (e.g., FHWA GEC No. 6 / IBC); if acceptance criteria are omitted from project sources, flag the gate `UNVERIFIED` rather than imposing a fixed default.
+    - Precedence for required `FOS` (or LRFD resistance factors) **by failure mode and load combination**: (1) governing geotechnical report / project specification, (2) applicable code (FHWA GEC No. 6 / IBC), (3) standard engineering practice (`3.0` bearing, `1.5` sliding, `2.0` overturning static). When (1) and (2) are silent, apply standard practice, label it explicitly **`ASSUMED`** with source and sensitivity (do NOT block release); reserve `UNVERIFIED` only when no defensible basis exists or an assumption is unstated.
     - Net ultimate `q_ult,net = q_ult - q'`; net allowable `q_all,net = q_ult,net / FOS_bearing` (illustrative static values in typical specs: `3.0` for dead+live, reduced only where the governing spec authorizes lower transient-load factors). Gross allowable `q_all,gross = q_all,net + q'`.
     - Sliding: `FOS_slide = (P_v * tan(delta) + c_a * A_base) / P_h >= FOS_slide,req` (typical spec value `>= 1.5`; `delta ≈ 2/3 * phi'` where specified; neglect passive resistance in front of shallow footing unless permanently confined and mobilized deflection is tolerable). Overturning: `FOS_OT >= FOS_OT,req` (typical spec values `2.0` static / `1.5` transient when specified).
 
@@ -30,7 +30,7 @@
 
 - **Vesic shape & depth factors (`B' <= L'`):**
   - `sc = 1 + (B'/L')*(Nq/Nc)`; `sq = 1 + (B'/L')*tan(phi')`; `sgamma = 1 - 0.4*(B'/L')` (`>= 0.6`).
-  - Depth (`k = Df/B'` if `Df/B' <= 1`, else `atan(Df/B')` in rad): `dq = 1 + 2*tan(phi')*(1 - sin(phi'))^2*k`; `dgamma = 1.0`; **`dc = 1 + 0.4*k`** applies for `phi' = 0` (or simplified Hansen/Das form), while the strict Vesic form for `phi' > 0` is **`dc = dq - (1 - dq) / (Nc * tan(phi'))`** (verify which textbook equation the governing project specification adopts!).
+  - Depth (`k = Df/B` if `Df/B <= 1`, else `atan(Df/B)` in rad; use actual footing width `B`, do NOT replace `B` with `B'` for depth factors): `dq = 1 + 2*tan(phi')*(1 - sin(phi'))^2*k`; `dgamma = 1.0`; **`dc = 1 + 0.4*k`** applies for `phi' = 0` (or simplified Hansen/Das form), while the strict Vesic form for `phi' > 0` is **`dc = dq - (1 - dq) / (Nc * tan(phi'))`** (verify which textbook equation the governing project specification adopts!).
 
 ### Ground Improvement: Rammed Aggregate Piers (RAP) / Stone Columns
 - **Composite mechanics:** Area replacement ratio `R_a = A_p / A_footing` (typically 20–40%); obtain stress concentration ratio `n_s` (note: field `n_s` depends on strain compatibility and load level, not simply `E_p / E_m`), bulging parameters, and settlement limits from the governing geotechnical basis.

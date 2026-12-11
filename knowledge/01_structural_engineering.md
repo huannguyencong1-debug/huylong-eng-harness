@@ -31,7 +31,7 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
   - **ASCE 7-16:** `qz = 0.00256 * Kz * Kzt * Kd * Ke * V^2` (psf, `V` in mph) | SI: `qz = 0.613 * Kz * Kzt * Kd * Ke * V^2` (Pa, `V` in m/s).
   - **ASCE 7-22:** `qz = 0.00256 * Kz * Kzt * Ke * V^2` (psf; `0.613` in SI), then apply `Kd` in wind pressure equations (`p = q * G * Cp * Kd - qi * (GCpi) * Kd` for MWFRS).
   - Internal pressure `GCpi = +/-0.18` (enclosed) or `+/-0.55` (partially enclosed). Check BOTH `+GCpi` and `-GCpi` for net roof uplift and wall suction.
-  - **Pitfall:** ASCE 7-10/16/22 wind speeds `V` are strength-level (MRI 300–1700 yr) so LRFD uses `1.0 W` and ASD uses `0.6 W`. Never apply legacy ASCE 7-05 `1.6 W` to strength-level wind pressures.
+  - **Pitfall:** ASCE 7-10/16/22 wind speeds `V` are strength-level (MRI 300/700/1700 yr for RC I/II/III–IV in 7-10; 300/700/1700/3000 yr for RC I/II/III/IV in 7-16/7-22) so LRFD uses `1.0 W` and ASD `0.6 W`. Never apply ASCE 7-05 `1.6 W` to strength-level wind.
 - **Seismic ELF (ASCE 7 Ch. 12):**
   - Base shear `V = Cs * W`, vertical distribution `Cvx = (wx * hx^k) / sum(wi * hi^k)` (`k = 1` for `T <= 0.5 s`, `2` for `T >= 2.5 s`, linear between).
   - Diaphragm design force (ASCE 7-22 Sec. 12.10.1.1): compute equation branch `F_px = (sum_i=x..n F_i / sum_i=x..n w_i) * W_px` (bounded **for this branch** by `0.2*SDS*Ie*W_px <= F_px <= 0.4*SDS*Ie*W_px`), ALSO perform the mandatory structural-analysis check, and **add applicable transfer forces** (from vertical SFRS discontinuities OR relative lateral stiffness changes above/below the diaphragm, amplified by `Omega_0` for Type 4 out-of-plane offsets) into Eq. `(12.10-1)`–`(12.10-3)` even when `F_px` governs. Distinguish `W_px`, `F_px`, and `q(s)` (`integral q ds == F_px`).
@@ -81,8 +81,9 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 | Compression flexural buckling (E3) | `Fcr * Ag` (`KL/r <= 200` recommended) | `0.90` | `1.67` |
 | Flexure compact I-shape (F2) | `Mp = Fy * Zx` or LTB `Mn(Lb, Lp, Lr, Cb)` *(check FLB F3/F4 if noncompact/slender)* | `0.90` | `1.67` |
 | Shear rolled I-shape (G2) | `0.6 * Fy * Aw * Cv1` | `1.00` (`h/tw <= 2.24*sqrt(E/Fy)`), else `0.90` | `1.50` / `1.67` |
-| Bolt shear / tension / slip (J3) | `Fnv * Ab` / `Fnt * Ab` *(check combined J3.7 & slip J3.8)* | `0.75` | `2.00` |
-| Bolt bearing & tearout (J3.10/J3.11) | Separate bearing `2.4*d*t*Fu` & tearout `1.2*lc*t*Fu` *(std/oversize/short-slotted; adjust for long-slotted perp to load)* | `0.75` | `2.00` |
+| Bolt shear / tension (J3.6) | `Fnv * Ab` / `Fnt * Ab` *(check combined J3.7)* | `0.75` | `2.00` |
+| Slip-critical (J3.8) | `mu*Du*hf*Tb*ns` | `1.00` std/SSL-perp, `0.85` OVS/SSL-par, `0.70` LSL | `1.50` / `1.76` / `2.14` |
+| Bolt bearing & tearout (J3.10/J3.11) | Separate `2.4*d*t*Fu` & `1.2*lc*t*Fu` *(adjust for LSL perp)* | `0.75` | `2.00` |
 | Fillet weld (J2.4) | `0.60 * FEXX * (0.707 * w * L_eff)` (+ base-metal J4 check!) | `0.75` | `2.00` |
 | Block shear (J4.3) | `min(0.6*Fu*Anv + Ubs*Fu*Ant, 0.6*Fy*Agv + Ubs*Fu*Ant)` | `0.75` | `2.00` |
 
@@ -90,7 +91,7 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 - **Combined axial + flexure (AISC H1):**
   - If `Pr / Pc >= 0.2`: `Pr/Pc + (8/9) * (Mrx/Mcx + Mry/Mcy) <= 1.0`
   - If `Pr / Pc < 0.2`: `Pr/(2*Pc) + (Mrx/Mcx + Mry/Mcy) <= 1.0`
-- **Pitfalls:** Using `A325-X` (threads excluded) without verifying grip length; forgetting `Cb = 1.0` conservatively vs. unbraced bottom flange under wind uplift; omitting prying action (`Q`) on tension flange bolts/hangers; skipping base-metal shear rupture next to thick fillet welds.
+- **Pitfalls:** Using `A325-X` without verifying grip length; forgetting `Cb = 1.0` conservatively vs. unbraced bottom flange under uplift; omitting prying (`Q`) on tension bolts; skipping base-metal rupture next to fillet welds.
 
 ---
 
@@ -148,10 +149,10 @@ Always confirm whether the governing code edition is **ASCE 7-16** or **ASCE 7-2
 
 ## 9. Review-Comment Disposition & Drawing Revision Discipline
 
-- **Disposition workflow:** Log each review comment (`ID`, `Sheet/Calc Ref`, `Summary`, `Verification`, `Disposition`, `Action / Cloud Rev`); recompute with code citations before dispositioning.
+- **Disposition workflow:** Log each comment (`ID`, `Sheet/Ref`, `Summary`, `Verification`, `Disposition`, `Action/Rev`); recompute with code citations before dispositioning.
 - **Cross-sheet & equilibrium audit:** Reconcile gravity reactions, base shear, and member/fastener/rebar callouts across memo, schedules, plans, and details.
-- **Net seismic mass, `q(s)` & erection-stage load path:** Account consistently for permanent openings and remaining components in tributary seismic weight per governing criteria. Distinguish `W_px`, `F_px` (equation branch + analysis/transfer forces per §12.10.1.1), and line load `q(s)` (`integral q ds = F_px`) when `L_x != L_y`. During partial erection, verify active bracing/connections/foundations across required distributions (`flexible`/`rigid`/`semi-rigid`). Combine multi-zone semi-rigid shear panels in **series** (`1/G'_eff = sum(alpha_i / G'_i)`) and check mesh convergence near governing limits.
-- **Drawing numbering, index & non-directive comments:** Follow the governing CAD/issue standard for added sheets (pre-bid sequential vs. post-advertisement supplemental designators), keep one single-source sheet index, and classify out-of-authority or closed comments per their governing basis.
+- **Net seismic mass, `q(s)` & erection-stage load path:** Account consistently for permanent openings in tributary seismic weight. Distinguish `W_px`, `F_px` (Eq. + analysis/transfer per §12.10.1.1), and line load `q(s)` (`integral q ds = F_px`) when `L_x != L_y`. Verify partial-erection bracing/connections across required distributions (`flexible`/`rigid`/`semi-rigid`). Combine multi-zone semi-rigid panels in **series** (`1/G'_eff = sum(alpha_i / G'_i)`) and check mesh convergence.
+- **Drawing numbering, index & non-directive comments:** Follow governing CAD/issue rules for added sheets (pre-bid sequential vs. post-ad supplemental), keep one single-source sheet index, and classify out-of-authority/closed comments per basis.
 
 ### Common Structural Pitfalls
 | Structural Pitfall | Consequence | Prevention |
