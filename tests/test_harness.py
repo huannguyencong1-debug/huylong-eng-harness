@@ -5571,6 +5571,7 @@ def _build_ifc_box_model(
     elements: list[dict] | None = None,
     port_links: list[tuple[int, int]] | None = None,
     open_profile_extrusion: bool = False,
+    rotation_deg: float = 0.0,
 ) -> None:
   """Builds a genuine IFC4 or IFC2X3 model with extruded solids using ifcopenshell."""
   import ifcopenshell
@@ -5605,7 +5606,12 @@ def _build_ifc_box_model(
       RepresentationContexts=[ctx],
       UnitsInContext=u_assign,
   )
-  site_pl = m.create_entity("IfcLocalPlacement", RelativePlacement=wcs)
+  site_axes = wcs
+  if rotation_deg:
+    angle = math.radians(rotation_deg)
+    site_x = m.create_entity("IfcDirection", DirectionRatios=(math.cos(angle), math.sin(angle), 0.0))
+    site_axes = m.create_entity("IfcAxis2Placement3D", Location=origin3, Axis=axis_z, RefDirection=site_x)
+  site_pl = m.create_entity("IfcLocalPlacement", RelativePlacement=site_axes)
   site = m.create_entity("IfcSite", GlobalId=_guid(), Name="Site", ObjectPlacement=site_pl)
   m.create_entity("IfcRelAggregates", GlobalId=_guid(), RelatingObject=proj, RelatedObjects=[site])
 
@@ -5737,6 +5743,88 @@ class TestIfcLive(unittest.TestCase):
           self.assertEqual(result["bvh_penetration_clash_count"] +
                            result["bvh_touching_collision_count"], clashes, result)
           self.assertEqual(result["status"], "issues_found" if clashes else "ok", result)
+
+      with self.subTest(name="equipment_is_not_a_wall"):
+        path = pathlib.Path(tmp) / "side_contacts.ifc"
+        _build_ifc_box_model(path, storeys=[("L1", 0.0)], elements=[
+            dict(wall, storey_idx=0),
+            {"cls": "IfcElectricDistributionBoard", "name": "Board",
+             "lo_mm": (1000, 150, 1200), "hi_mm": (1600, 350, 2000), "storey_idx": 0},
+            {"cls": "IfcPipeSegment", "name": "Pipe",
+             "lo_mm": (1200, 350, 1000), "hi_mm": (1300, 450, 2500), "storey_idx": 0},
+            {"cls": "IfcDuctSegment", "name": "Duct",
+             "lo_mm": (1600, 250, 1400), "hi_mm": (3000, 450, 1700), "storey_idx": 0},
+            {"cls": "IfcUnitaryEquipment", "name": "AC",
+             "lo_mm": (400, 149.5, 1500), "hi_mm": (1000, 370, 1800), "storey_idx": 0},
+        ])
+        result = _run_embedded_script(
+            audit_tools._IFC_3D_SCRIPT,
+            {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 1.5},
+        )
+        touching = {frozenset(pair[k].split(":")[-1] for k in ("a", "b"))
+                    for pair in result["bvh_touching_examples"]}
+        self.assertEqual(touching, {frozenset(("Board", name)) for name in ("Pipe", "Duct", "AC")}, result)
+        self.assertEqual(result["bvh_touching_collision_count"], 3, result)
+        self.assertEqual(result["bvh_penetration_clash_count"], 0, result)
+        self.assertEqual(result["supported_contacts_count"], 2, result)
+        self.assertEqual(result["status"], "issues_found", result)
+
+  def test_A05_wall_mount_superclasses_and_ifc2x3(self) -> None:
+    wall = {"cls": "IfcWall", "name": "Wall", "lo_mm": (0, 0, 0), "hi_mm": (12000, 125, 2700)}
+    cases = (
+        ("IFC4", (
+            ("IfcSpaceHeater", None), ("IfcAlarm", None), ("IfcFireSuppressionTerminal", "HOSEREEL"),
+            ("IfcElectricAppliance", None), ("IfcSwitchingDevice", None),
+            ("IfcCommunicationsAppliance", None), ("IfcFlowTerminal", None), ("IfcTank", None),
+        )),
+        ("IFC2X3", (
+            ("IfcFlowController", None), ("IfcFlowTerminal", None), ("IfcEnergyConversionDevice", None),
+            ("IfcFlowStorageDevice", None), ("IfcDistributionControlElement", None),
+        )),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      for schema, devices in cases:
+        with self.subTest(schema=schema):
+          elements = [dict(wall, storey_idx=0)]
+          for index, (cls, predefined) in enumerate(devices):
+            x = 200 + index * 850
+            elements.append({"cls": cls, "name": cls, "lo_mm": (x, 125, 900),
+                             "hi_mm": (x + 400, 625, 1350), "storey_idx": 0,
+                             "predefined_type": predefined})
+          segment = "IfcPipeSegment" if schema == "IFC4" else "IfcFlowSegment"
+          elements.append({"cls": segment, "name": "Unconnected", "lo_mm": (9000, 125, 900),
+                           "hi_mm": (9500, 625, 1300), "storey_idx": 0})
+          path = pathlib.Path(tmp) / f"{schema}.ifc"
+          _build_ifc_box_model(path, schema=schema, storeys=[("L1", 0.0)], elements=elements)
+          result = _run_embedded_script(
+              audit_tools._IFC_3D_SCRIPT,
+              {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 1.5},
+          )
+          self.assertEqual(result["supported_contacts_count"], len(devices), result)
+          self.assertEqual(result["bvh_touching_collision_count"], 1, result)
+          self.assertEqual(result["bvh_penetration_clash_count"], 0, result)
+
+  def test_A05_rotated_wall_face_distinguishes_mount_from_penetration(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      path = pathlib.Path(tmp) / "rotated.ifc"
+      _build_ifc_box_model(path, rotation_deg=30.0, storeys=[("L1", 0.0)], elements=[
+          {"cls": "IfcWall", "name": "Wall", "lo_mm": (0, 0, 0),
+           "hi_mm": (4000, 150, 2700), "storey_idx": 0},
+          {"cls": "IfcUnitaryEquipment", "name": "ShallowMount", "lo_mm": (300, 149, 900),
+           "hi_mm": (700, 650, 1300), "storey_idx": 0},
+          {"cls": "IfcUnitaryEquipment", "name": "DeepClash", "lo_mm": (1700, 140, 900),
+           "hi_mm": (2100, 650, 1300), "storey_idx": 0},
+      ])
+      result = _run_embedded_script(
+          audit_tools._IFC_3D_SCRIPT,
+          {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 1.5},
+      )
+      self.assertEqual(result["supported_contacts_count"], 1, result)
+      self.assertEqual(result["bvh_penetration_clash_count"], 1, result)
+      supported = result["supported_contacts"][0]
+      clash = result["bvh_penetration_clashes"][0]
+      self.assertEqual({supported[k].split(":")[-1] for k in ("a", "b")}, {"Wall", "ShallowMount"})
+      self.assertEqual({clash[k].split(":")[-1] for k in ("a", "b")}, {"Wall", "DeepClash"})
 
   """Live ifcopenshell 0.8.x behavioral tests for W-13..W-19, W-22, W-23."""
 
@@ -5937,7 +6025,7 @@ class TestIfcLive(unittest.TestCase):
   def test_W17_UV2_05_shallow_1mm_overlap_filtered_and_5mm_reported_with_depth(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       tp = pathlib.Path(tmp)
-      # 1 mm overlap with tol=2 mm -> must NOT be in bvh_penetration_clashes
+      # The shallow overlap is below the configured tolerance.
       ifc_1mm = tp / "ov_1mm.ifc"
       _build_ifc_box_model(
           ifc_1mm,
@@ -5951,10 +6039,10 @@ class TestIfcLive(unittest.TestCase):
           audit_tools._IFC_3D_SCRIPT,
           {"allowed_root": str(tp), "ifc_path": str(ifc_1mm), "clash_tolerance_mm": 3.5},
       )
-      self.assertEqual(rep_1["bvh_penetration_clash_count"], 0, f"1 mm overlap not filtered at tol=2: {rep_1}")
+      self.assertEqual(rep_1["bvh_penetration_clash_count"], 0, f"Sub-tolerance overlap was reported: {rep_1}")
       self.assertEqual(rep_1["bvh_touching_collision_count"], 0)
 
-      # 5 mm overlap with tol=2 mm -> MUST be in bvh_penetration_clashes with overlap_depth_mm ~= 5.0
+      # The deeper overlap must be reported with its measured depth.
       ifc_5mm = tp / "ov_5mm.ifc"
       _build_ifc_box_model(
           ifc_5mm,
@@ -6577,6 +6665,15 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
         ("3.1 In General\nProvide a 25 year warranty.", "3.1", "25 year", None),
         ("6.1 W, M, S and HP Shapes\nSteel Fy 50 ksi.", "6.1", "50 ksi", None),
         ("2.2 MIN. CONCRETE COVER\nProvide 40 mm.", "2.2", "40 mm", None),
+        ("3.2 M-Series Valves\nValves rated 150 psi.", "3.2", "150 psi", None),
+        ("2.1 MM Fasteners\nUse 8 bolts per plate.", "2.1", "8 bolts", None),
+        ("2.6 PA SYSTEM SPEAKERS\nPROVIDE 8 SPEAKERS PER ZONE.", "2.6", "8 speakers", None),
+        ("3.4 IN-LINE PUMPS\nPUMPS RATED 40 GPM.", "3.4", "40 gpm", None),
+        ("2.4 M&E COORDINATION\nHOLD 2 MEETINGS PER WEEK.", "2.4", "2 meetings", None),
+        ("2.4 M and E Services\nHold 2 meetings per week.", "2.4", "2 meetings", None),
+        ("4.3 In situ concrete\nCure for 7 days.", "4.3", "7 days", None),
+        ("1.4 Min. and Max. Temperatures\nSet 72 F.", "1.4", "72 F", None),
+        ("3.3 MIN. 2 HR FIRE RATED ASSEMBLIES\nPROVIDE 2 LAYERS.", "3.3", "2 layers", None),
         ("1.5 m clearance for forklifts; 3 racks per bay.", "1.5", "3 racks", "WEAK_CLAUSE_MATCH"),
         ("1.2 m spacing, 4 anchors per plate.", "1.2", "4 anchors", "WEAK_CLAUSE_MATCH"),
         ("2.1 m headroom along 12 risers.", "2.1", "12 risers", "WEAK_CLAUSE_MATCH"),
@@ -6592,6 +6689,14 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
         ("Anchor embedment\n2.5 in. minimum, 4 anchors.", "2.5", "4 anchors", "WEAK_CLAUSE_MATCH"),
         ("Clear distance\n3.2 m\nMeasured in the field.", "3.2", "3.2 m", "WEAK_CLAUSE_MATCH"),
         ("Air speed\n3.2 m/s minimum.", "3.2", "3.2 m/s", "WEAK_CLAUSE_MATCH"),
+        ("1.5 M CLEARANCE FOR FORKLIFTS; 3 RACKS PER BAY.", "1.5", "3 racks", "WEAK_CLAUSE_MATCH"),
+        ("2.5 MPA Early Strength, 3 cubes.", "2.5", "3 cubes", "WEAK_CLAUSE_MATCH"),
+        ("1.5 M Clearance for forklifts; 3 racks per bay.", "1.5", "3 racks", "WEAK_CLAUSE_MATCH"),
+        ("1.5 m, A, B and C gridlines.", "1.5", "1.5 m", "WEAK_CLAUSE_MATCH"),
+        ("1.5 M, A, B AND C GRIDLINES, 3 BAYS.", "1.5", "3 bays", "WEAK_CLAUSE_MATCH"),
+        ("1,5 m clearance for forklifts; 3 racks per bay.", "1,5", "3 racks", "WEAK_CLAUSE_MATCH"),
+        *((f"1.5 {unit} applies to 4 fixtures.", "1.5", "4 fixtures", "WEAK_CLAUSE_MATCH")
+          for unit in ("kPa", "L/s", "gal", "m\u00b2", "m2", "kgf/cm2", "\u00baC")),
         ("[p.7] 3.2 Concrete Cover\nProvide 40 mm.", "3.2", "7 bolts", "CROSS_CLAUSE_VALUE_MISMATCH"),
     )
     for doc, clause, value, error in cases:

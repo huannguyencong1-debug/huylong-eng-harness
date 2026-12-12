@@ -267,13 +267,34 @@ def _mcp_words(text: str) -> list[str]:
   return _MCP_WORD_RE.findall(text.lower())
 
 
-_FENCE_LINE_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
+_QUOTE_PREFIX_RE = re.compile(r"^[ \t]*(?:>[ \t]*)+")
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(?P<quote>(?:>[ \t]*)*)(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
 _AUDIT_BLOCK_LANGUAGES = {"hl-verdict", "json"}
-_VERDICT_FIELDS_RE = re.compile(r'"(?:verdict|items)"\s*:', re.I)
+_VERDICT_FIELDS_RE = re.compile(r'"(verdict|items)"\s*:', re.I)
+_BARE_JSON_START_RE = re.compile(r"^[ \t]*\{", re.M)
 _TRAILING_JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*")|(?<=[\w"}\]])\s*,(?=\s*[]}])')
 _AUDIT_ITEM_FIELDS_RE = re.compile(r'"(tag|status)"\s*:\s*"([^"\r\n]*)"', re.I)
+_CLOSED_AUDIT_STATUSES = {"RESOLVED", "CLOSED", "PASS", "FIXED"}
+_AUDIT_TAG_ALIASES = {
+    "CRITICAL": "CRITICAL-SAFETY",
+    "SAFETY": "CRITICAL-SAFETY",
+    "BLOCKER": "HIGH",
+    "HIGH-SEVERITY": "HIGH",
+    "MAJOR": "HIGH",
+}
 _NUMBERED_FINDING_RE = re.compile(r"^\s*\d+[.)]\s+\S")
-_LEGACY_FIX_RE = re.compile(r"\s*(?:#{1,6}\s*)?[*_`]*VERDICT[*_`]*\s*[:\-–—]", re.I)
+_LEGACY_FIX_RE = re.compile(r"\s*(?:#{1,6}\s*)?[*_]*(?:(?:final|audit)\s+)?VERDICT[*_]*\s*[:\-–—]", re.I)
+_VERDICT_ROUND_RE = re.compile(r"\(\s*round[ -]+(\d+)\b", re.I)
+_MARKDOWN_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$")
+_HISTORY_HEADING_RE = re.compile(
+    r"(?:audit history|history|historical (?:findings|verdicts)|recap|"
+    r"(?:prior|previous|earlier)[ -](?:rounds?|audits?)(?:[ -]+(?:recap|history|findings))?|"
+    r"round[ -]+\d+[ -]+(?:recap|history))\s*:?[ \t]*", re.I,
+)
+_CURRENT_HEADING_RE = re.compile(r"current (?:round|audit|review|findings)\s*:", re.I)
+_QUOTED_PROSE_RE = re.compile(r"^\s*(?:#{1,6}\s+)?[*_]*[`'\"\u2018\u2019\u201c\u201d>]")
+_ROUND_RECHECK_RE = re.compile(r"\(\s*round[ -]+\d+\s*\)[.!]?\s+rechecked on disk\s*:\s*(\S.*)", re.I)
+_RECHECK_FAILURE_RE = re.compile(r"\b(?:fail(?:ed|ing|s)?|open|unresolved|unverified|unsafe)\b", re.I)
 _CLOSED_COUNTS_RE = re.compile(
     r"^\s*(?:[:|\-]*\s*(?:0\s+open\b|probes?\s*:\s*all\s+PASS\b)|items?\s*:\s*(?:none|0)\b)",
     re.I,
@@ -282,48 +303,62 @@ _LEGACY_FINDINGS_PREFIX_RE = re.compile(r"^\s*(?:findings?|severity)\s*:\s*$", r
 _LEGACY_FAILED_GATE_RE = re.compile(r"\bgate\s+fail(?:s|ed)\b", re.I)
 
 
-def _audit_response_parts(text: str) -> tuple[list[str], list[tuple[str, bool]]]:
-  """Collect candidate blocks in report order and keep unrelated fences opaque."""
+def _audit_response_parts(text: str) -> tuple[list[str], list[tuple[str, bool]], list[str]]:
+  """Collect verdict fences and JSON candidates that cannot establish PASS."""
   visible = []
   blocks = []
+  weak = []
   payload = []
   opening = ""
   language = ""
+  quoted = False
 
   def collect(closed: bool) -> None:
     body = "\n".join(payload)
-    if language == "hl-verdict" or (language == "json" and _VERDICT_FIELDS_RE.search(body)):
+    if not quoted and language == "hl-verdict":
       blocks.append((body, closed))
+    elif not quoted and language == "json" and {
+        field.lower() for field in _VERDICT_FIELDS_RE.findall(body)
+    } == {"verdict", "items"}:
+      decoded = _read_audit_json(body)
+      if decoded is None or (isinstance(decoded, dict) and decoded.get("verdict") in ("PASS", "FIX")):
+        blocks.append((body, closed))
+      else:
+        weak.append(body)
+    elif body.lstrip().startswith("{"):
+      weak.append(body)
 
   for line in text.splitlines():
     fence = _FENCE_LINE_RE.fullmatch(line)
     info = fence["rest"].strip() if fence else ""
-    next_language = info.lower() if fence and not line.lstrip().startswith(">") else ""
+    next_language = info.lower() if fence else ""
+    next_quoted = bool(fence and fence["quote"])
     if opening:
-      if language in _AUDIT_BLOCK_LANGUAGES and next_language in _AUDIT_BLOCK_LANGUAGES:
+      recognized = not quoted and language in _AUDIT_BLOCK_LANGUAGES
+      if recognized and not next_quoted and next_language in _AUDIT_BLOCK_LANGUAGES:
         collect(False)
         payload.clear()
         opening, language = fence["marker"], next_language
         continue
-      if fence and fence["marker"].startswith(opening) and (
-          not info or language in _AUDIT_BLOCK_LANGUAGES
-      ):
+      if fence and fence["marker"].startswith(opening) and quoted == next_quoted and (not info or recognized):
         collect(True)
-        if language in _AUDIT_BLOCK_LANGUAGES and info:
+        if recognized and info:
           visible.append(info)
         opening = ""
         payload.clear()
-      elif language in _AUDIT_BLOCK_LANGUAGES:
-        payload.append(line)
+      else:
+        payload.append(_QUOTE_PREFIX_RE.sub("", line) if quoted else line)
       continue
     if fence:
       opening = fence["marker"]
       language = next_language
+      quoted = next_quoted
+      visible.append("")
     elif line.strip():
       visible.append(line)
   if opening:
     collect(False)
-  return visible, blocks
+  return visible, blocks, weak
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -335,16 +370,20 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
   return result
 
 
-def _structured_audit_findings(
-    payload: str,
-) -> tuple[str, list[tuple[str, str, str]]] | None:
-  if not payload:
-    return None
+_AUDIT_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_unique_json_object)
+
+
+def _read_audit_json(payload: str) -> Any:
   try:
     normalized = _TRAILING_JSON_COMMA_RE.sub(lambda match: match[1] or "", payload)
-    result = json.loads(normalized, object_pairs_hook=_unique_json_object)
+    return _AUDIT_JSON_DECODER.decode(normalized)
   except (ValueError, RecursionError):
     return None
+
+
+def _structured_audit_findings(
+    result: Any,
+) -> tuple[str, list[tuple[str, str, str]]] | None:
   if (
       not isinstance(result, dict)
       or result.get("verdict") not in ("PASS", "FIX") or not isinstance(result.get("items"), list)
@@ -355,20 +394,56 @@ def _structured_audit_findings(
     if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("tag", "status", "summary")):
       return None
     tag = _normalize_audit_tag(item["tag"])
-    status = item["status"].strip().upper()
-    if status not in ("OPEN", "RESOLVED") or not item["summary"].strip():
+    if not item["summary"].strip():
       return None
-    if status == "OPEN" and (tag in prompts.ALL_SEVERITY_TAGS or _is_blocking_tag(tag)):
+    if _is_open_audit_status(item["status"]) and (tag in prompts.ALL_SEVERITY_TAGS or _is_blocking_tag(tag)):
       findings.append((tag, f"[{tag}]", item["summary"]))
   return result["verdict"], findings
 
 
 def _normalize_audit_tag(tag: str) -> str:
-  return tag.strip().strip("[]()").strip().upper()
+  normalized = re.sub(r"[\s_]+", "-", tag.strip().strip("[]()").strip().upper())
+  return _AUDIT_TAG_ALIASES.get(normalized, normalized)
+
+
+def _is_open_audit_status(status: str) -> bool:
+  return status.strip().upper() not in _CLOSED_AUDIT_STATUSES
 
 
 def _is_blocking_tag(tag: str) -> bool:
   return tag in prompts.BLOCKING_SEVERITY_TAGS or tag.startswith("CRITICAL-") or tag == "REGRESSION"
+
+
+def _weak_audit_findings(lines: list[str], fenced: list[str]) -> list[tuple[str, str, str]]:
+  """Recover findings only from JSON objects with the verdict report shape."""
+  findings = []
+
+  def collect(result: Any) -> None:
+    if not isinstance(result, dict) or "verdict" not in result or not isinstance(result.get("items"), list):
+      return
+    for item in result["items"]:
+      if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("tag", "status")):
+        continue
+      tag = _normalize_audit_tag(item["tag"])
+      if _is_open_audit_status(item["status"]) and (tag in prompts.ALL_SEVERITY_TAGS or _is_blocking_tag(tag)):
+        summary = item.get("summary", "")
+        findings.append((tag, f"[{tag}]", summary if isinstance(summary, str) else ""))
+
+  for payload in fenced:
+    collect(_read_audit_json(payload))
+  prose = "\n".join(lines)
+  end = 0
+  for start in _BARE_JSON_START_RE.finditer(prose):
+    if start.start() < end:
+      continue
+    try:
+      result, end = _AUDIT_JSON_DECODER.raw_decode(prose, start.end() - 1)
+    except (ValueError, RecursionError):
+      continue
+    line_end = prose.find("\n", end)
+    if not prose[end:line_end if line_end >= 0 else len(prose)].strip():
+      collect(result)
+  return findings
 
 
 def _recover_audit_findings(payload: str) -> list[tuple[str, str, str]]:
@@ -381,7 +456,7 @@ def _recover_audit_findings(payload: str) -> list[tuple[str, str, str]]:
     fields = {}
     for field in _AUDIT_ITEM_FIELDS_RE.finditer(fragment):
       fields.setdefault(field[1].lower(), set()).add(field[2].strip().upper())
-    if "OPEN" not in fields.get("status", ()):
+    if not any(_is_open_audit_status(status) for status in fields.get("status", ())):
       continue
     for raw_tag in sorted(fields.get("tag", ())):
       tag = _normalize_audit_tag(raw_tag)
@@ -442,6 +517,31 @@ def _legacy_audit_findings(line: str, *, explicit_fix: bool) -> list[tuple[str, 
   return findings
 
 
+def _current_audit_prose(lines: list[str], round_num: int) -> list[str]:
+  """Exclude quoted prose, retired round markers, and history sections."""
+  current = []
+  history_level = 0
+  for line in lines:
+    if _QUOTED_PROSE_RE.match(line):
+      continue
+    heading = _MARKDOWN_HEADING_RE.fullmatch(line)
+    title = (heading[2] if heading else line).strip().strip("*_").strip()
+    level = len(heading[1]) if heading else 6
+    if _HISTORY_HEADING_RE.fullmatch(title):
+      history_level = level
+      continue
+    if history_level:
+      if (not heading or level > history_level) and not _CURRENT_HEADING_RE.fullmatch(title):
+        continue
+      history_level = 0
+    marker = _VERDICT_LINE_RE.fullmatch(line)
+    if marker and (round_ref := _VERDICT_ROUND_RE.search(line)):
+      if str(round_num) != (round_ref[1].lstrip("0") or "0") or re.search(r"\bsuperseded\b", line, re.I):
+        continue
+    current.append(line)
+  return current
+
+
 def _is_pass_verdict(text: str) -> bool:
   """Recognizes a valid structured PASS."""
   return _parse_audit_verdict(text, completed=True, round_num=0).status == "PASS"
@@ -481,12 +581,13 @@ def _parse_audit_verdict(
         round_num=round_num,
         raw_text=text or "",
     )
-  lines, blocks = _audit_response_parts(text)
+  lines, blocks, weak = _audit_response_parts(text)
+  prose = _current_audit_prose(lines, round_num)
   verdict = ""
-  findings = []
+  findings = _weak_audit_findings(lines, weak)
   malformed_lines = []
   for index, (payload, closed) in enumerate(blocks):
-    structured = _structured_audit_findings(payload)
+    structured = _structured_audit_findings(_read_audit_json(payload))
     last = index == len(blocks) - 1
     if structured is None or not closed:
       malformed_lines.extend(payload.splitlines())
@@ -502,23 +603,27 @@ def _parse_audit_verdict(
   legacy_fix = any(
       (marker := _VERDICT_LINE_RE.fullmatch(line)) and marker["verdict"].upper() == "FIX"
       and _LEGACY_FIX_RE.match(line)
-      for line in lines
+      for line in prose
   )
   legacy_pass = any(
       (marker := _VERDICT_LINE_RE.fullmatch(line)) and marker["verdict"].upper() == "PASS"
-      for line in lines
+      for line in prose
   )
   for line in malformed_lines:
     findings.extend(finding for finding in _legacy_audit_findings(line, explicit_fix=False)
                     if _is_blocking_tag(finding[0]))
-  for line in lines:
+  for line in prose:
     numbered = bool(_NUMBERED_FINDING_RE.match(line))
     line_findings = _legacy_audit_findings(line, explicit_fix=legacy_fix)
     if verdict == "PASS":
       if legacy_fix and numbered:
+        recheck = _ROUND_RECHECK_RE.search(line)
+        if recheck and not _RECHECK_FAILURE_RE.search(recheck[1]):
+          continue
         findings.extend(
             finding for finding in line_findings
-            if finding[0] == "HIGH" or finding[0].startswith("CRITICAL-")
+            if finding[0] == "HIGH" or finding[0] in prompts.CRITICAL_SEVERITY_TAGS
+            or finding[0].startswith("CRITICAL-")
         )
     elif not verdict:
       findings.extend(finding for finding in line_findings if legacy_fix or not legacy_pass

@@ -555,9 +555,13 @@ def audit_register_rows(
   )
   unit_symbol = (
       r"(?:m|mm|cm|km|ft|in|yd|psi|psf|ksi|kip|kips|kn|mpa|gpa|pa|mph|"
-      r"v|kv|a|ma|w|kw|mw|kva|hz|gpm|cfm|lb|lbs|kg|ton|tons|s|sec|min|hr|deg)\b"
+      r"v|kv|a|ma|w|kw|mw|kva|hz|gpm|cfm|lb|lbs|kg|ton|tons|s|sec|min|hr|deg|"
+      r"kpa|kgf|gal|gph|l|m2|m3|cm2|m\u00b2|m\u00b3|cm\u00b2|ft2|sf|\u00bac|\u00baf)\b"
   )
   unit_after_re = re.compile(rf"^[ \t]*(?:[%°]|{unit_symbol}(?:/{unit_symbol})?\.?)", re.I)
+  comma_decimal_re = re.compile(r"\d+,\d+")
+  letter_heading_re = re.compile(r"[ \t]+(?:and|or)[ \t]+[A-Z]\b", re.I)
+  minimum_heading_re = re.compile(rf"[ \t]+(?:and[ \t]+max\.|\d+(?:\.\d+)?[ \t]+{unit_symbol})", re.I)
   # The suffix distinguishes a unit in a measurement from a word in a heading.
   measurement_suffix_re = re.compile(
       r"^[ \t]*(?:$|[\d.,;:()\]!?+\u00b1\u2212]|[-/][ \t]*\d|"
@@ -730,6 +734,8 @@ def audit_register_rows(
             clause_s,
             re.I,
         )
+        if not c_tokens and comma_decimal_re.fullmatch(clause_s):
+          c_tokens = [clause_s]
         all_found_positions: list[tuple[int, int]] = []
         missing_toks: list[str] = []
         weak_toks: list[str] = []
@@ -744,7 +750,7 @@ def audit_register_rows(
           if not matches:
             missing_toks.append(tok)
             continue
-          if bare_num_re.fullmatch(clean_tok):
+          if bare_num_re.fullmatch(clean_tok) or comma_decimal_re.fullmatch(clean_tok):
             strong_pos: list[tuple[int, int]] = []
             for m_pos in matches:
               st_i, en_i = m_pos.start(), m_pos.end()
@@ -755,13 +761,24 @@ def audit_register_rows(
               has_kw = bool(clause_kw_before_re.search(before_snip))
               unit = unit_after_re.match(after_snip)
               rest = after_snip[unit.end():] if unit else ""
-              shape_list = re.match(r",[ \t]*[A-Z](?=[ \t]*,)", rest)
-              is_measurement = unit is not None and not shape_list and (
-                  unit.group().strip() in ("%", "°")
-                  or unit.group().strip()[0].islower()
-                  or bool(measurement_suffix_re.match(rest))
-                  or bool(re.match(r"[ \t]+[a-z]", rest))
-                  or (after_snip.isupper() and bool(measurement_suffix_re.match(rest.lower())))
+              unit_text = unit.group().strip() if unit else ""
+              has_quantity = bool(re.search(r"\d|;", rest))
+              letter_heading = len(unit_text) == 1 and unit_text.isupper() and (
+                  re.match(r",[ \t]*[A-Z](?=[ \t]*,)", rest) or letter_heading_re.match(rest)
+              )
+              word_heading = (
+                  (unit_text in ("In", "IN") and re.match(r"[ \t]+situ\b", rest, re.I))
+                  or (unit_text in ("Min.", "MIN.") and minimum_heading_re.match(rest))
+              )
+              is_measurement = bool(unit_text) and not word_heading and (
+                  has_quantity or (not letter_heading and (
+                      unit_text in ("%", "°")
+                      or unit_text[0].islower()
+                      or bool(measurement_suffix_re.match(rest))
+                      or bool(re.match(r"[ \t]+[a-z]", rest))
+                      or bool(re.match(r"[ \t]+(?:clearance|headroom|spacing)\b", rest, re.I))
+                      or (after_snip.isupper() and bool(measurement_suffix_re.match(rest.lower())))
+                  ))
               )
               if (line_start or has_kw) and not is_measurement:
                 strong_pos.append((0 if line_start else 1, st_i))
@@ -1389,11 +1406,16 @@ except Exception:
 
 EXCEL_ERRORS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"}
 CALC_COL_RE = re.compile(
-    r"\b(?:total|subtotal|grand|amount|extended|direct_cost|contract_cost|"
-    r"project_cost|labor_usd|equip(?:ment)?_usd|material_usd|subcontract_usd|"
-    r"cost_per_)\b",
+    r"\b(?:total|sub[\s-]*total|grand|amount|extended|cost|"
+    r"(?:labor|equip(?:ment)?|material|subcontract)\s+usd)\b",
     re.I,
 )
+QTY_COL_RE = re.compile(r"\b(?:qty|quantit(?:y|ies)|quant)\b", re.I)
+RATE_COL_RE = re.compile(r"\b(?:rate|unit\s+(?:price|cost)|(?:price|cost)\s+per)\b", re.I)
+INPUT_MEASURE_RE = re.compile(
+    r"\b(?:area|length|width|height|volume|weight|count|param(?:eter)?s?)\b", re.I,
+)
+PARAMETER_LABEL_COL_RE = re.compile(r"(?:param(?:eter)?s?|inputs?)", re.I)
 SKIP_INPUT_RE = re.compile(
     r"\b(?:id|no|num|row|year|code|zip|clause|req|step|seg|set|phase|voltage)\b",
     re.I,
@@ -1404,14 +1426,23 @@ RATE_QTY_RE = re.compile(
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
 TOTAL_LABEL_RE = re.compile(
-    r"(?:grand\s+total|sub\s*total|total)(?:\s+(?:cost|amount|price|value))?\s*[:=-]?", re.I,
+    r"(?:grand\s+total|sub[\s-]*total|total)(?:\s+(?:cost|amount|price|value))?"
+    r"(?:\s*\([A-Z]{3}\))?\s*[:=-]?", re.I,
 )
+_TOTAL_SHEET = r"'(?:[^']|'')+'|[\w.]+"
+_TOTAL_COORD = r"\$?[A-Z]{1,3}\$?[1-9]\d*"
+_TOTAL_CELL = rf"(?:(?:{_TOTAL_SHEET})!)?{_TOTAL_COORD}"
+_TOTAL_RANGE = rf"{_TOTAL_CELL}(?:\s*:\s*{_TOTAL_COORD})?"
 TOTAL_SUM_RE = re.compile(
     r"=\s*(?:(?P<round>ROUND)\s*\(\s*)?(?:SUM\s*\(|SUBTOTAL\s*\(\s*(?:9|109)\s*,)\s*"
-    r"(?:(?P<sheet>'(?:[^']|'')+'|[\w.]+)!)?"
-    r"\$?(?P<column>[A-Z]{1,3})\$?(?P<first>[1-9]\d*)\s*:\s*"
-    r"\$?(?P=column)\$?(?P<last>[1-9]\d*)\s*\)"
+    rf"(?P<refs>{_TOTAL_RANGE}(?:\s*,\s*{_TOTAL_RANGE})*)\s*\)"
     r"(?(round)\s*,\s*[+-]?\d+\s*\))", re.I,
+)
+TOTAL_ADD_RE = re.compile(rf"=\s*(?P<refs>{_TOTAL_CELL}(?:\s*\+\s*{_TOTAL_CELL})+)", re.I)
+TOTAL_REF_RE = re.compile(
+    rf"(?:(?P<sheet>{_TOTAL_SHEET})!)?"
+    r"\$?(?P<column>[A-Z]{1,3})\$?(?P<first>[1-9]\d*)"
+    r"(?:\s*:\s*\$?(?P<last_column>[A-Z]{1,3})\$?(?P<last>[1-9]\d*))?", re.I,
 )
 # TODAY() is deterministic within a run and is handled by the unperturbed control pass.
 NONDET_VOLATILE_RE = re.compile(r"\b(?:RAND|RANDBETWEEN|NOW)\s*\(", re.I)
@@ -1617,12 +1648,39 @@ def compute_transitive_volatile(orig_formulas, seed_coords, sheet_names, stop_at
 def is_number(value):
   return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
-def is_static_total(above, left, total_hint, total_label):
+def is_static_total(above, left, total_hint, total_label, total_context):
   adjacent = tuple(c for c in (above, left) if c is not None)
   has_formula = any(is_formula_cell(c) for c in adjacent)
-  if total_label:
+  if total_label and (total_context or has_formula):
     return has_formula or any(is_number(c.value) for c in adjacent)
   return has_formula and total_hint
+
+def aggregate_spans(refs, source_sheet, source_column, source_row, sheet_names):
+  for ref in TOTAL_REF_RE.finditer(refs):
+    sheet = ref["sheet"]
+    if sheet and sheet.startswith("'"):
+      sheet = sheet[1:-1].replace("''", "'")
+    target = sheet_names.get(sheet.casefold()) if sheet else source_sheet
+    col_name = ref["column"].upper()
+    if target is None or (ref["last_column"] and ref["last_column"].upper() != col_name):
+      continue
+    column = _col_idx(col_name)
+    first, last = sorted((int(ref["first"]), int(ref["last"] or ref["first"])))
+    if target != source_sheet or (column == source_column and not first <= source_row <= last):
+      yield target, column, first, last
+
+def covers_total_range(ranges, row):
+  index = bisect_right(ranges, row, key=lambda span: span[0]) - 1
+  return index >= 0 and row <= ranges[index][1]
+
+def same_row_amount(value, row, ws_values, qty_cols, rate_cols):
+  quantities = [ws_values.cell(row, col).value for col in qty_cols]
+  rates = [ws_values.cell(row, col).value for col in rate_cols]
+  return any(
+      math.isclose(qty * rate, value, rel_tol=1e-9, abs_tol=1e-6)
+      for qty in quantities if is_number(qty)
+      for rate in rates if is_number(rate)
+  )
 
 def recalc_lo(lo_bin: str | None, file_path: Path, out_dir: Path) -> tuple[Path | None, str]:
     global active_lo_process
@@ -1702,6 +1760,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
     orig_formulas = {}
     total_ranges = defaultdict(lambda: defaultdict(list))
     formula_rows = defaultdict(list)
+    last_value_rows = {}
     sheet_names = {name.casefold(): name for name in wb_of.sheetnames}
     nondet_volatile_coords = set()
     disk_uncached = 0
@@ -1712,26 +1771,32 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
             chartsheets.append(s)
             continue
         for row_f, row_v in zip(ws_f.iter_rows(), ws_v.iter_rows()):
+            row_has_total_label = None
             for cf, cv in zip(row_f, row_v):
                 if is_formula_cell(cf):
                     ftxt = formula_text(cf)
                     orig_formulas[(s, cf.coordinate)] = ftxt
                     formula_rows[s, cf.column].append(cf.row)
-                    match = TOTAL_SUM_RE.fullmatch(ftxt)
-                    if match and any(isinstance(cell.value, str) and TOTAL_LABEL_RE.fullmatch(cell.value.strip())
-                                     for cell in row_f if cell is not cf):
-                        sheet = match["sheet"]
-                        if sheet and sheet.startswith("'"):
-                            sheet = sheet[1:-1].replace("''", "'")
-                        target = sheet_names.get(sheet.casefold()) if sheet else s
-                        column = _col_idx(match["column"].upper())
-                        first, last = sorted((int(match["first"]), int(match["last"])))
-                        if target is not None and (target != s or (column == cf.column and last < cf.row)):
-                            total_ranges[target][column].append((first, last))
+                    last_value_rows[s, cf.column] = cf.row
+                    aggregate = TOTAL_SUM_RE.fullmatch(ftxt.strip()) or TOTAL_ADD_RE.fullmatch(ftxt.strip())
+                    if aggregate:
+                        if row_has_total_label is None:
+                            row_has_total_label = any(
+                                not is_formula_cell(cell) and isinstance(cell.value, str)
+                                and TOTAL_LABEL_RE.fullmatch(cell.value.strip())
+                                for cell in row_f
+                            )
+                        if row_has_total_label:
+                            for target, column, first, last in aggregate_spans(
+                                aggregate["refs"], s, cf.column, cf.row, sheet_names,
+                            ):
+                                total_ranges[target][column].append((first, last))
                     if NONDET_VOLATILE_RE.search(ftxt):
                         nondet_volatile_coords.add((s, cf.coordinate))
                     if is_formula_uncached(cv, s, cf.coordinate, orig_empty_str_cached):
                         disk_uncached += 1
+                elif is_number(cf.value):
+                    last_value_rows[s, cf.column] = cf.row
     formula_total_ranges = defaultdict(dict)
     for s, columns in total_ranges.items():
         for column, ranges in columns.items():
@@ -1833,18 +1898,31 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
             truncated_col_sheets.append(s)
         ws_v = wb_v[s] if s in wb_v.sheetnames else wb_ov[s]
         hdrs = {}
+        parameter_label_cols = set()
         for hr in range(1, min(4, ws_of.max_row + 1)):
-            for c in range(1, min(ws_of.max_column + 1, 200)):
+            for c in range(1, min(ws_of.max_column, 200) + 1):
                 val = ws_of.cell(hr, c).value
                 if isinstance(val, str) and val.strip() and not is_formula_cell(ws_of.cell(hr, c)):
-                    hdrs[c] = (hdrs.get(c, "") + " " + val.strip()).strip()
+                    label = val.strip()
+                    hdrs[c] = (hdrs.get(c, "") + " " + label).strip()
+                    if PARAMETER_LABEL_COL_RE.fullmatch(label.replace("_", " ")):
+                        parameter_label_cols.add(c)
+        normalized_hdrs = {col: hdr.replace("_", " ") for col, hdr in hdrs.items()}
+        qty_cols = {col for col, hdr in normalized_hdrs.items() if QTY_COL_RE.search(hdr)}
+        rate_cols = {col for col, hdr in normalized_hdrs.items() if RATE_COL_RE.search(hdr)}
+        input_cols = qty_cols | rate_cols | {col for col, hdr in normalized_hdrs.items() if INPUT_MEASURE_RE.search(hdr)}
+        calculated_cols = {col for col, hdr in normalized_hdrs.items() if CALC_COL_RE.search(hdr)} - input_cols
         s_inputs = []
         sheet_total_ranges = total_ranges.get(s, {})
         sheet_formula_ranges = formula_total_ranges.get(s, {})
         for row_f in ws_of.iter_rows(max_col=min(ws_of.max_column or 1, 200)):
-            labels = [c.value.strip() for c in row_f[:3] if isinstance(c.value, str) and not is_formula_cell(c)]
+            label_cells = [c for c in row_f[:3] if isinstance(c.value, str) and not is_formula_cell(c)]
+            labels = [c.value.strip().replace("_", " ") for c in label_cells]
+            parameter_row = any(c.column in parameter_label_cols for c in label_cells)
             total_label = any(TOTAL_LABEL_RE.fullmatch(label) for label in labels)
-            total_hint = any(CALC_COL_RE.search(label) for label in labels)
+            formula_in_total_row = total_label and any(is_formula_cell(cell) for cell in row_f)
+            total_hint = any(CALC_COL_RE.search(label) and not (INPUT_MEASURE_RE.search(label)
+                             or QTY_COL_RE.search(label) or RATE_COL_RE.search(label)) for label in labels)
             for cf in row_f:
                 coord = cf.coordinate
                 cv = ws_v[coord]
@@ -1857,13 +1935,20 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                     hdr = hdrs.get(cf.column, "")
                     above = ws_of.cell(cf.row - 1, cf.column) if cf.row > 1 else None
                     left = row_f[cf.column - 2] if cf.column > 1 else None
-                    calculated = bool(CALC_COL_RE.search(hdr))
-                    intervals = (sheet_total_ranges if calculated else sheet_formula_ranges).get(cf.column, ())
-                    index = bisect_right(intervals, cf.row, key=lambda span: span[0]) - 1
-                    in_total_range = index >= 0 and cf.row <= intervals[index][1]
+                    calculated = cf.column in calculated_cols
+                    input_like = cf.column in input_cols or parameter_row
+                    in_total_range = not input_like and (
+                        covers_total_range(sheet_formula_ranges.get(cf.column, ()), cf.row)
+                        or (covers_total_range(sheet_total_ranges.get(cf.column, ()), cf.row)
+                            and (calculated or same_row_amount(fv, cf.row, ws_v, qty_cols, rate_cols)))
+                    )
                     if in_total_range or (
                         cf.row > 1
-                        and is_static_total(above, left, total_hint or calculated, total_label)
+                        and not parameter_row
+                        and is_static_total(
+                            above, left, (total_hint or calculated) and not input_like, total_label,
+                            total_context=formula_in_total_row or cf.row == last_value_rows[s, cf.column],
+                        )
                     ):
                         hardcoded.append(f"{s}!{coord} (hdr={hdr[:30]!r}, val={fv})")
                     elif SKIP_INPUT_RE.search(hdr):
@@ -2488,6 +2573,13 @@ if __name__ == "__main__":
         digest.update(triangles.tobytes())
         return digest.digest()
 
+    def _vertical_face_normals(cross, area2):
+        vertical = (area2 > 1e-12) & (np.abs(cross[:, 2]) <= area2 * 1e-8)
+        normals = cross[vertical, :2] / area2[vertical, None]
+        # Opposite faces share a projection axis.
+        leading = normals[np.arange(len(normals)), np.argmax(np.abs(normals), axis=1)]
+        return np.unique(np.round(normals * np.sign(leading[:, None]), 10), axis=0)
+
     meta, prods = {}, []
     failed_shapes = 0
     degenerate_meshes = 0
@@ -2525,6 +2617,11 @@ if __name__ == "__main__":
                         etype = _effective_type_obj(e)
                         is_dist, is_amb_dist = _distribution_kind(e, etype)
                         is_sp, is_amb_ft, defl_assumed = _classify_sprinkler(e, etype)
+                        can_mount = any(e.is_a(cls) for cls in (
+                            "IfcFlowTerminal", "IfcFlowController", "IfcEnergyConversionDevice",
+                            "IfcFlowStorageDevice", "IfcDistributionControlElement",
+                        ))
+                        can_host_mount = any(e.is_a(cls) for cls in ("IfcWall", "IfcColumn", "IfcCurtainWall"))
                         if check_mep and is_amb_dist:
                             ambiguous_dist_elements.append(f"#{e.id()}:{e.is_a()}:{e.Name or ''}")
                         if is_amb_ft:
@@ -2555,10 +2652,10 @@ if __name__ == "__main__":
                             ),
                             "can_rest": e.is_a("IfcFurnishingElement")
                             or (e.is_a("IfcDistributionElement") and not e.is_a("IfcFlowSegment")),
-                            "can_mount": any(e.is_a(cls) for cls in (
-                                "IfcElectricDistributionBoard", "IfcSanitaryTerminal", "IfcUnitaryEquipment",
-                            )),
-                            "can_host_mount": any(e.is_a(cls) for cls in ("IfcWall", "IfcColumn", "IfcCurtainWall")),
+                            "can_mount": can_mount,
+                            "can_host_mount": can_host_mount,
+                            "mount_vertices": verts_mm if can_mount or can_host_mount else None,
+                            "mount_normals": _vertical_face_normals(cross, area2) if can_host_mount else None,
                             "is_segment": e.is_a("IfcFlowSegment") and not is_amb_dist,
                             "is_sprinkler": is_sp,
                             "defl_assumed": defl_assumed,
@@ -2684,12 +2781,52 @@ if __name__ == "__main__":
             col_status = f"error:{type(exc).__name__}"
             bvh_note += f"collision_err:{exc}; "
 
+    def _mounts_on(a, b):
+        if not a["can_mount"] or not b["can_host_mount"]:
+            return False
+        eps = 1e-6
+        a_xyz = a["mount_vertices"] - b["lo"]
+        b_xyz = b["mount_vertices"] - b["lo"]
+        if min(a["hi"][2], b["hi"][2]) - max(a["lo"][2], b["lo"][2]) <= eps:
+            return False
+        for normal in b["mount_normals"]:
+            tangent = np.array([-normal[1], normal[0]])
+            a_depth = a_xyz[:, :2] @ normal
+            b_depth = b_xyz[:, :2] @ normal
+            for side in (-1, 1):
+                a_signed = side * a_depth
+                b_signed = side * b_depth
+                a_near = a_signed.min()
+                b_plane = b_signed.max()
+                if not (
+                    -tol_mm <= a_near - b_plane <= eps
+                    and b_signed.min() < a_near - eps
+                    and b_plane < a_signed.max() - eps
+                ):
+                    continue
+                # Check face overlap along the wall and vertically. Edge-only
+                # contact is not sufficient, even when world bounds overlap.
+                a_face = a_xyz[np.abs(a_signed - a_near) <= eps]
+                b_face = b_xyz[np.abs(b_signed - b_plane) <= eps]
+                if len(a_face) < 3 or len(b_face) < 3:
+                    continue
+                a_span = np.column_stack((a_face[:, :2] @ tangent, a_face[:, 2]))
+                b_span = np.column_stack((b_face[:, :2] @ tangent, b_face[:, 2]))
+                overlap = np.minimum(a_span.max(0), b_span.max(0)) - np.maximum(a_span.min(0), b_span.min(0))
+                if min(overlap) > eps:
+                    return True
+        return False
+
+    supported_contacts = {}
     # IfcOpenShell's pierce metric is the pierced line length. The smallest
     # bounding-box overlap is a separate depth estimate for the tolerance gate.
     # For a thin pierced element this depth is its thickness, even if the
     # crossing element spans far beyond both faces.
     for key, info in list(pen_pairs.items()):
         a, b = (meta[i] for i in key)
+        if key not in interface_touch_pairs and (_mounts_on(a, b) or _mounts_on(b, a)):
+            supported_contacts[key] = pen_pairs.pop(key)
+            continue
         overlap = _bbox_overlap(a, b)
         axis = int(np.argmin(overlap))
         depth = float(overlap[axis])
@@ -2712,40 +2849,22 @@ if __name__ == "__main__":
             and lower["hi"][2] < upper["hi"][2]
         )
 
-    def _mounts_on(a, b, axis, overlap):
-        if axis == 2 or not a["can_mount"] or not b["can_host_mount"]:
-            return False
-        if min(overlap[1 - axis], overlap[2]) <= 1e-6:
-            return False
-        # Contact can occur on either face. The equipment must extend beyond
-        # that face, and the wall must extend beyond the contacting equipment.
-        return (
-            -tol_mm <= a["lo"][axis] - b["hi"][axis] <= 1e-6
-            and b["lo"][axis] < a["lo"][axis] < a["hi"][axis]
-            and b["hi"][axis] < a["hi"][axis]
-        ) or (
-            -tol_mm <= b["lo"][axis] - a["hi"][axis] <= 1e-6
-            and a["lo"][axis] < b["lo"][axis]
-            and a["hi"][axis] < b["hi"][axis]
-        )
-
-    touch_design, structural_contacts, supported_contacts = {}, {}, {}
+    touch_design, structural_contacts = {}, {}
     iface_touch_excluded = 0
     for key, info in col_pairs.items():
-        if key in pen_pairs:
+        if key in pen_pairs or key in supported_contacts:
             continue
         a, b = (meta[i] for i in key)
         overlap = _bbox_overlap(a, b)
         axis = int(np.argmin(overlap))
         depth = float(overlap[axis])
-        if 1e-6 < depth <= tol_mm and _crosses_thin_element(a, b, axis):
+        if key not in interface_touch_pairs and (_mounts_on(a, b) or _mounts_on(b, a)):
+            supported_contacts[key] = info
+        elif 1e-6 < depth <= tol_mm and _crosses_thin_element(a, b, axis):
             pen_pairs[key] = {"clash_type": "pierce", "overlap_depth_mm": round(depth, 2)}
-            continue
-        if depth <= tol_mm and key in interface_touch_pairs:
+        elif depth <= tol_mm and key in interface_touch_pairs:
             iface_touch_excluded += 1
         elif axis == 2 and min(overlap[:2]) > 1e-6 and (_rests_on(a, b) or _rests_on(b, a)):
-            supported_contacts[key] = info
-        elif depth <= tol_mm and (_mounts_on(a, b, axis, overlap) or _mounts_on(b, a, axis, overlap)):
             supported_contacts[key] = info
         elif 1e-6 < depth <= tol_mm:
             continue
@@ -3035,7 +3154,7 @@ if __name__ == "__main__":
         "vertical_runs_count": len(vertical_ids),
         "vertical_runs": [f"#{m['id']}:{m['name']}" for m in dist_elems if m["id"] in vertical_ids][:25],
         "ambiguous_dist_elements_count": len(ambiguous_dist_elements),
-        "ambiguous_dist_elements": ambiguous_dist_elements[:15],
+        "ambiguous_dist_elements": sorted(ambiguous_dist_elements)[:15],
         "stacked_headroom_violation_count": len(stack_viols),
         "stacked_headroom_violations": stack_viols[:25],
         "clear_height_band_count": len(low_elems),
