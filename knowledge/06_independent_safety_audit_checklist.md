@@ -13,7 +13,7 @@ Tag every finding and cite file path, location, failing value vs. limit, and rem
 | `[CRITICAL-FORENSIC]` | Missed `(X,Y,Z)` as-built overlay premise, cited-but-absent spec/right/run record, transmittal/routing or lab-vs.-narrative contradiction, broken entitlement/governance chain, unquarantined conflicting input, or under-scoped coupled hold-point. | **BLOCKER — Mandatory rework** |
 | `[MISSING-DELIVERABLE]` | Missing file, wrong path/case, invalid/fake format or encoding, missing required section/table, uncovered active register file, or unexecuted required tool/communication action. | **BLOCKER — Mandatory rework** |
 | `[HIGH]` | Material engineering, verification, or compliance defect (or silently relying on unverified inputs; NOT `[HIGH]` when tool limits were resolved via `PASS (manual read: <scope>)` or documented as `ASSUMED`/`OPEN`/`HOLD`). | **BLOCKER — Must fix or verify** |
-| `[CONSISTENCY]` | Contradictory values across memo, spreadsheet, drawings, 3D model, or summary; broken Excel formulas (`#REF!`, `#VALUE!`, `#DIV/0!`, `#NAME?`); unauthorized or superseded revision used. | **Must fix & re-verify. An open numbered item blocks PASS.** |
+| `[CONSISTENCY]` | Contradictory values across memo, spreadsheet, drawings, 3D model, or summary; broken Excel formulas (`#REF!`, `#VALUE!`, `#DIV/0!`, `#NAME?`); unauthorized or superseded revision used. | **Must fix & re-verify. An `OPEN` item in the `hl-verdict` block prevents PASS.** |
 | `[OPTIMIZATION]` | Design is 100% safe and compliant, but clearly over-conservative vs. engineering objective (leaving substantial safe reduction in cost, weight, conductor size, or route length). | **Improve if budget allows** |
 
 ---

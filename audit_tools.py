@@ -754,9 +754,14 @@ def audit_register_rows(
               after_snip = doc_txt[en_i : en_i + 64].partition("\n")[0].rstrip("\r")
               has_kw = bool(clause_kw_before_re.search(before_snip))
               unit = unit_after_re.match(after_snip)
-              is_measurement = unit is not None and (
+              rest = after_snip[unit.end():] if unit else ""
+              shape_list = re.match(r",[ \t]*[A-Z](?=[ \t]*,)", rest)
+              is_measurement = unit is not None and not shape_list and (
                   unit.group().strip() in ("%", "°")
-                  or bool(measurement_suffix_re.match(after_snip[unit.end():]))
+                  or unit.group().strip()[0].islower()
+                  or bool(measurement_suffix_re.match(rest))
+                  or bool(re.match(r"[ \t]+[a-z]", rest))
+                  or (after_snip.isupper() and bool(measurement_suffix_re.match(rest.lower())))
               )
               if (line_start or has_kw) and not is_measurement:
                 strong_pos.append((0 if line_start else 1, st_i))
@@ -1334,23 +1339,35 @@ req_live = bool(cfg.get("require_live_formulas", True))
 budget_sec = min(150.0, max(20.0, float(cfg.get("budget_sec", 145.0))))
 deadline = time.monotonic() + budget_sec
 has_alarm = hasattr(signal, "setitimer")
+xlsx_result_emitted = False
+active_lo_process = None
 
 
 def finish_xlsx(result):
+  global xlsx_result_emitted
   if has_alarm:
     signal.setitimer(signal.ITIMER_REAL, 0)
-  emit(result)
-  sys.stdout.flush()
+  if not xlsx_result_emitted:
+    xlsx_result_emitted = True
+    emit(result)
+    sys.stdout.flush()
 
 
 def xlsx_time_expired(_signum, _frame):
-  finish_xlsx({
-      "status": "timed_out",
-      "issues": [],
-      "propagates": None,
-      "tool_errors": ["Workbook inspection exceeded its time budget"],
-  })
-  sys.exit(0)
+  try:
+    finish_xlsx({
+        "status": "timed_out",
+        "issues": [],
+        "propagates": None,
+        "tool_errors": ["Workbook inspection exceeded its time budget"],
+    })
+  finally:
+    try:
+      if active_lo_process is not None:
+        active_lo_process.kill()
+    finally:
+      # SystemExit can be swallowed by a workbook finalizer.
+      os._exit(0)
 
 # Bound workbook loading, saving and scanning as well as LibreOffice calls in the container.
 if has_alarm:
@@ -1386,9 +1403,15 @@ RATE_QTY_RE = re.compile(
     re.I,
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
-TOTAL_LABEL_RE = re.compile(r"(?:grand\s+total|sub\s*total|total)\s*[:=-]?", re.I)
+TOTAL_LABEL_RE = re.compile(
+    r"(?:grand\s+total|sub\s*total|total)(?:\s+(?:cost|amount|price|value))?\s*[:=-]?", re.I,
+)
 TOTAL_SUM_RE = re.compile(
-    r"=\s*SUM\(\s*\$?([A-Z]{1,3})\$?([1-9]\d*)\s*:\s*\$?\1\$?([1-9]\d*)\s*\)", re.I,
+    r"=\s*(?:(?P<round>ROUND)\s*\(\s*)?(?:SUM\s*\(|SUBTOTAL\s*\(\s*(?:9|109)\s*,)\s*"
+    r"(?:(?P<sheet>'(?:[^']|'')+'|[\w.]+)!)?"
+    r"\$?(?P<column>[A-Z]{1,3})\$?(?P<first>[1-9]\d*)\s*:\s*"
+    r"\$?(?P=column)\$?(?P<last>[1-9]\d*)\s*\)"
+    r"(?(round)\s*,\s*[+-]?\d+\s*\))", re.I,
 )
 # TODAY() is deterministic within a run and is handled by the unperturbed control pass.
 NONDET_VOLATILE_RE = re.compile(r"\b(?:RAND|RANDBETWEEN|NOW)\s*\(", re.I)
@@ -1602,6 +1625,7 @@ def is_static_total(above, left, total_hint, total_label):
   return has_formula and total_hint
 
 def recalc_lo(lo_bin: str | None, file_path: Path, out_dir: Path) -> tuple[Path | None, str]:
+    global active_lo_process
     if not lo_bin:
         return None, "missing"
     rem = deadline - time.monotonic()
@@ -1611,21 +1635,28 @@ def recalc_lo(lo_bin: str | None, file_path: Path, out_dir: Path) -> tuple[Path 
     out_dir.mkdir(parents=True, exist_ok=True)
     to_s = int(min(60.0, max(8.0, rem - 2.0)))
     try:
-        r = subprocess.run(
+        active_lo_process = subprocess.Popen(
             [
                 lo_bin, "--headless", "--norestore", "--nolockcheck",
                 f"-env:UserInstallation={prof.as_uri()}",
                 "--convert-to", "xlsx", "--outdir", str(out_dir), str(file_path),
             ],
-            capture_output=True, text=True, timeout=to_s,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-    except subprocess.TimeoutExpired:
-        return None, "timed_out"
+        with active_lo_process as process:
+            try:
+                process.communicate(timeout=to_s)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                return None, "timed_out"
     except FileNotFoundError:
         return None, "missing"
+    finally:
+        active_lo_process = None
     out_file = out_dir / file_path.name
-    if r.returncode != 0 or not out_file.exists() or out_file.stat().st_size == 0:
-        return None, f"crashed(rc={r.returncode})"
+    if process.returncode != 0 or not out_file.exists() or out_file.stat().st_size == 0:
+        return None, f"crashed(rc={process.returncode})"
     return out_file, "ok"
 
 def snap_workbook(wb_f, wb_v):
@@ -1670,6 +1701,8 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
     orig_empty_str_cached = cached_empty_str_coords(snap_xlsx)
     orig_formulas = {}
     total_ranges = defaultdict(lambda: defaultdict(list))
+    formula_rows = defaultdict(list)
+    sheet_names = {name.casefold(): name for name in wb_of.sheetnames}
     nondet_volatile_coords = set()
     disk_uncached = 0
     chartsheets = []
@@ -1683,22 +1716,38 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                 if is_formula_cell(cf):
                     ftxt = formula_text(cf)
                     orig_formulas[(s, cf.coordinate)] = ftxt
+                    formula_rows[s, cf.column].append(cf.row)
                     match = TOTAL_SUM_RE.fullmatch(ftxt)
-                    if match and match[1].upper() == cf.column_letter:
-                        first, last = sorted((int(match[2]), int(match[3])))
-                        if last == cf.row - 1 and any(
-                            isinstance(cell.value, str) and TOTAL_LABEL_RE.fullmatch(cell.value.strip())
-                            for cell in row_f if cell is not cf
-                        ):
-                            # Merge overlapping or adjacent result ranges in row order.
-                            intervals = total_ranges[s][cf.column]
-                            while intervals and first <= intervals[-1][1] + 1:
-                                first = min(first, intervals.pop()[0])
-                            intervals.append((first, last))
+                    if match and any(isinstance(cell.value, str) and TOTAL_LABEL_RE.fullmatch(cell.value.strip())
+                                     for cell in row_f if cell is not cf):
+                        sheet = match["sheet"]
+                        if sheet and sheet.startswith("'"):
+                            sheet = sheet[1:-1].replace("''", "'")
+                        target = sheet_names.get(sheet.casefold()) if sheet else s
+                        column = _col_idx(match["column"].upper())
+                        first, last = sorted((int(match["first"]), int(match["last"])))
+                        if target is not None and (target != s or (column == cf.column and last < cf.row)):
+                            total_ranges[target][column].append((first, last))
                     if NONDET_VOLATILE_RE.search(ftxt):
                         nondet_volatile_coords.add((s, cf.coordinate))
                     if is_formula_uncached(cv, s, cf.coordinate, orig_empty_str_cached):
                         disk_uncached += 1
+    formula_total_ranges = defaultdict(dict)
+    for s, columns in total_ranges.items():
+        for column, ranges in columns.items():
+            rows = formula_rows[s, column]
+            formula_ranges = []
+            for first, last in ranges:
+                index = bisect_right(rows, first - 1)
+                if index < len(rows) and rows[index] <= last:
+                    formula_ranges.append((first, last))
+            for spans, target in ((ranges, columns), (formula_ranges, formula_total_ranges[s])):
+                merged = []
+                for first, last in sorted(spans):
+                    if merged and first <= merged[-1][1] + 1:
+                        first, last = merged[-1][0], max(last, merged.pop()[1])
+                    merged.append((first, last))
+                target[column] = merged
 
     lo_bin = shutil.which("libreoffice") or shutil.which("soffice")
     lo_avail = lo_bin is not None
@@ -1791,6 +1840,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                     hdrs[c] = (hdrs.get(c, "") + " " + val.strip()).strip()
         s_inputs = []
         sheet_total_ranges = total_ranges.get(s, {})
+        sheet_formula_ranges = formula_total_ranges.get(s, {})
         for row_f in ws_of.iter_rows(max_col=min(ws_of.max_column or 1, 200)):
             labels = [c.value.strip() for c in row_f[:3] if isinstance(c.value, str) and not is_formula_cell(c)]
             total_label = any(TOTAL_LABEL_RE.fullmatch(label) for label in labels)
@@ -1807,12 +1857,13 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                     hdr = hdrs.get(cf.column, "")
                     above = ws_of.cell(cf.row - 1, cf.column) if cf.row > 1 else None
                     left = row_f[cf.column - 2] if cf.column > 1 else None
-                    intervals = sheet_total_ranges.get(cf.column, ())
-                    index = bisect_right(intervals, cf.row, key=lambda span: span[0]) - 1 if intervals else -1
+                    calculated = bool(CALC_COL_RE.search(hdr))
+                    intervals = (sheet_total_ranges if calculated else sheet_formula_ranges).get(cf.column, ())
+                    index = bisect_right(intervals, cf.row, key=lambda span: span[0]) - 1
                     in_total_range = index >= 0 and cf.row <= intervals[index][1]
                     if in_total_range or (
                         cf.row > 1
-                        and is_static_total(above, left, total_hint or bool(CALC_COL_RE.search(hdr)), total_label)
+                        and is_static_total(above, left, total_hint or calculated, total_label)
                     ):
                         hardcoded.append(f"{s}!{coord} (hdr={hdr[:30]!r}, val={fv})")
                     elif SKIP_INPUT_RE.search(hdr):
@@ -2504,6 +2555,10 @@ if __name__ == "__main__":
                             ),
                             "can_rest": e.is_a("IfcFurnishingElement")
                             or (e.is_a("IfcDistributionElement") and not e.is_a("IfcFlowSegment")),
+                            "can_mount": any(e.is_a(cls) for cls in (
+                                "IfcElectricDistributionBoard", "IfcSanitaryTerminal", "IfcUnitaryEquipment",
+                            )),
+                            "can_host_mount": any(e.is_a(cls) for cls in ("IfcWall", "IfcColumn", "IfcCurtainWall")),
                             "is_segment": e.is_a("IfcFlowSegment") and not is_amb_dist,
                             "is_sprinkler": is_sp,
                             "defl_assumed": defl_assumed,
@@ -2657,6 +2712,23 @@ if __name__ == "__main__":
             and lower["hi"][2] < upper["hi"][2]
         )
 
+    def _mounts_on(a, b, axis, overlap):
+        if axis == 2 or not a["can_mount"] or not b["can_host_mount"]:
+            return False
+        if min(overlap[1 - axis], overlap[2]) <= 1e-6:
+            return False
+        # Contact can occur on either face. The equipment must extend beyond
+        # that face, and the wall must extend beyond the contacting equipment.
+        return (
+            -tol_mm <= a["lo"][axis] - b["hi"][axis] <= 1e-6
+            and b["lo"][axis] < a["lo"][axis] < a["hi"][axis]
+            and b["hi"][axis] < a["hi"][axis]
+        ) or (
+            -tol_mm <= b["lo"][axis] - a["hi"][axis] <= 1e-6
+            and a["lo"][axis] < b["lo"][axis]
+            and a["hi"][axis] < b["hi"][axis]
+        )
+
     touch_design, structural_contacts, supported_contacts = {}, {}, {}
     iface_touch_excluded = 0
     for key, info in col_pairs.items():
@@ -2672,6 +2744,8 @@ if __name__ == "__main__":
         if depth <= tol_mm and key in interface_touch_pairs:
             iface_touch_excluded += 1
         elif axis == 2 and min(overlap[:2]) > 1e-6 and (_rests_on(a, b) or _rests_on(b, a)):
+            supported_contacts[key] = info
+        elif depth <= tol_mm and (_mounts_on(a, b, axis, overlap) or _mounts_on(b, a, axis, overlap)):
             supported_contacts[key] = info
         elif 1e-6 < depth <= tol_mm:
             continue

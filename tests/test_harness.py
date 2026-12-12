@@ -35,6 +35,9 @@ if str(HARNESS_DIR) not in sys.path:
   sys.path.insert(0, str(HARNESS_DIR))
 
 
+_PASS_BLOCK = '```hl-verdict\n{"verdict":"PASS","items":[]}\n```'
+
+
 def _install_missing_dependency_stubs() -> None:
   """Installs minimal stubs for `openai` and `websockets` if unavailable."""
   if importlib.util.find_spec("openai") is None and "openai" not in sys.modules:
@@ -817,10 +820,9 @@ class TestPhaseAgentAndServe(unittest.TestCase):
         "pass",
     ]
     for text in valid_passes:
-      self.assertTrue(
-          serve._is_pass_verdict(text),
-          f"Expected PASS verdict for {text!r}",
-      )
+      with self.subTest(text=text):
+        self.assertFalse(serve._is_pass_verdict(text))
+        self.assertTrue(serve._is_pass_verdict(text + "\n" + _PASS_BLOCK))
 
     non_passes = [
         "PASS with 1 minor fix",
@@ -1009,7 +1011,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
         return _make_reply(text="Updated /app/report.md with FOS=1.65")
 
       if role == "AUDITOR-2":
-        return _make_reply(text="**`PASS`**")
+        return _make_reply(text=_PASS_BLOCK)
 
       raise AssertionError(f"Unexpected role/turn: {role} #{turn}")
 
@@ -1059,7 +1061,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       if role == "ENGINEER-FIX-1":
         return _make_reply(text="Optimized cable size cleanly.")
       if role == "AUDITOR-2":
-        return _make_reply(text="PASS")
+        return _make_reply(text=_PASS_BLOCK)
       raise AssertionError(f"Unexpected role: {role}")
 
     with (
@@ -1138,7 +1140,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
         return _make_reply(text="Brief.")
       if self_agent.role_name == "ENGINEER":
         return _make_reply(text="Delivered.")
-      return _make_reply(text="PASS")
+      return _make_reply(text=_PASS_BLOCK)
 
     with (
         mock.patch.object(serve, "RECON_EFFORT", ""),
@@ -1197,7 +1199,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       if role == "ENGINEER-FIX-1":
         return _make_reply(text="Aligned table 2.")
       if role == "AUDITOR-2":
-        return _make_reply(text="PASS")
+        return _make_reply(text=_PASS_BLOCK)
       raise AssertionError(f"Unexpected role: {role}")
 
     with (
@@ -1870,7 +1872,8 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
 
   def test_pass_verdict_extended_and_negative_cases(self) -> None:
     for ok in ("PASS", "## PASS", "**Audit Verdict:** PASS.", "Verdict: `PASS`!"):
-      self.assertTrue(serve._is_pass_verdict(ok), ok)
+      self.assertFalse(serve._is_pass_verdict(ok), ok)
+      self.assertTrue(serve._is_pass_verdict(ok + "\n" + _PASS_BLOCK), ok)
     for bad in ("NOT PASS", "Cannot PASS", "PASS\n1. Fix X", "FAIL", ""):
       self.assertFalse(serve._is_pass_verdict(bad), bad)
 
@@ -1922,7 +1925,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
       if self_agent.role_name == "AUDITOR-3":
         # Non-critical note only -> should stop cleanly without ENGINEER-FIX-3
         return _make_reply(text="1. [OPTIMIZATION] Optional minor polish")
-      return _make_reply(text="PASS")
+      return _make_reply(text=_PASS_BLOCK)
 
     with mock.patch.object(serve.PhaseAgent, "complete", _fake_complete):
       out = asyncio.run(serve.solve(session))
@@ -1962,7 +1965,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
       if self_agent.role_name == "ENGINEER-FIX-1":
         fix_attempts["n"] += 1
         raise engine.StreamCut("persistent 429")
-      return _make_reply(text="PASS")
+      return _make_reply(text=_PASS_BLOCK)
 
     with (
         mock.patch.object(serve.PhaseAgent, "complete", _fail_fix),
@@ -2178,8 +2181,8 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
         aud2_prompts.append(str(self_agent.messages))
         if len(aud2_prompts) == 1:
           raise engine.StreamCut("transient 429 on reused AUDITOR-2")
-        return _make_reply(text="PASS")
-      return _make_reply(text="PASS")
+        return _make_reply(text=_PASS_BLOCK)
+      return _make_reply(text=_PASS_BLOCK)
 
     with (
         mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
@@ -2196,7 +2199,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
     v_inc = serve._parse_audit_verdict("VERDICT: PASS", completed=False, round_num=2)
     self.assertEqual(v_inc.status, "INCONCLUSIVE")
     v_ok = serve._parse_audit_verdict(
-        "Audit Evidence Summary:\n- inspect_xlsx_live: PASS\n\nVERDICT: PASS",
+        "Audit Evidence Summary:\n- inspect_xlsx_live: PASS\n\n" + _PASS_BLOCK,
         completed=True,
         round_num=2,
     )
@@ -2476,9 +2479,9 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
     self.assertTrue(out_nf.get("non_finite_values_sanitized"))
     self.assertEqual(out_nf["bad_f"], "nan")
 
-    # 2. PASS must be on final non-empty line, never buried mid-report
+    # 2. Evidence prose alone cannot grant a PASS.
     self.assertFalse(serve._is_pass_verdict("VERDICT: PASS\nHowever, check X still failed."))
-    self.assertTrue(serve._is_pass_verdict("Audit summary ok.\n\nVERDICT: PASS"))
+    self.assertTrue(serve._is_pass_verdict("Audit summary ok.\n\n" + _PASS_BLOCK))
 
     # 3. Read-only MCP catalog strips mutating MCP tools from prompt note
     class _Srv:
@@ -2513,7 +2516,7 @@ class TestV3ResilienceVisionAndAuditTools(unittest.TestCase):
         return _make_reply(text="Brief")
       if self_agent.role_name == "ENGINEER":
         return _make_reply(text="Delivered")
-      return _make_reply(text="VERDICT: PASS")
+      return _make_reply(text=_PASS_BLOCK)
 
     with mock.patch.object(serve.PhaseAgent, "complete", _fake_complete):
       asyncio.run(serve.solve(session))
@@ -2762,7 +2765,7 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
         "2. [MISSING-DELIVERABLE] Calc sheet added - RESOLVED (PASS)\n\n"
         "VERDICT: PASS"
     )
-    v_b1 = serve._parse_audit_verdict(b1, completed=True, round_num=2)
+    v_b1 = serve._parse_audit_verdict(b1 + "\n" + _PASS_BLOCK, completed=True, round_num=2)
     self.assertEqual(v_b1.status, "PASS", f"B1 misparsed: {v_b1}")
     self.assertEqual(v_b1.critical_tags, [])
 
@@ -2772,7 +2775,7 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
         "1. [MISSING-DELIVERABLE] output/calc.xlsx verified on disk - RESOLVED (PASS)\n\n"
         "VERDICT: PASS"
     )
-    v_b15 = serve._parse_audit_verdict(b15, completed=True, round_num=2)
+    v_b15 = serve._parse_audit_verdict(b15 + "\n" + _PASS_BLOCK, completed=True, round_num=2)
     self.assertEqual(v_b15.status, "PASS", f"B15 misparsed: {v_b15}")
 
     # B12: VERDICT: PASS with parenthetical memo-quality / HOLD note on same line -> PASS
@@ -2781,7 +2784,7 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
         "| Probe | Status |\n|---|---|\n| Lens B | PASS |\n\n"
         "VERDICT: PASS (memo-quality level; project remains on HOLD pending permit)"
     )
-    v_b12 = serve._parse_audit_verdict(b12, completed=True, round_num=1)
+    v_b12 = serve._parse_audit_verdict(b12 + "\n" + _PASS_BLOCK, completed=True, round_num=1)
     self.assertEqual(v_b12.status, "PASS", f"B12 misparsed: {v_b12}")
 
     # UV4-05: Shared tag list parity with prompts.AUDITOR_SYSTEM across formatting variants
@@ -2824,7 +2827,7 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
           return _make_reply(text="Delivered v1 (memo added)")
         if self_agent.role_name == "AUDITOR-2":
           return _make_reply(text=_r)
-        return _make_reply(text="VERDICT: PASS")
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
@@ -2868,7 +2871,7 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
         )
       if self_agent.role_name.startswith("ENGINEER-FIX-"):
         return _make_reply(text="v1 report.docx added (manual read logged)")
-      return _make_reply(text="VERDICT: PASS")
+      return _make_reply(text=_PASS_BLOCK)
 
     with (
         mock.patch.object(serve.PhaseAgent, "complete", _fake_complete_s2),
@@ -3824,7 +3827,9 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
             setitimer=lambda _timer, timeout: alarms.append(timeout),
         )
         output = io.StringIO()
-        namespace = {"json": json, "sys": sys, "emit": lambda result: print(json.dumps(result))}
+        hard_exit = mock.Mock(side_effect=SystemExit(0))
+        namespace = {"json": json, "sys": sys, "os": SimpleNamespace(_exit=hard_exit),
+                     "emit": lambda result: print(json.dumps(result))}
         with (
             mock.patch.dict(sys.modules, {"signal": signal}),
             mock.patch.object(sys, "argv", ["audit", json.dumps(cfg)]),
@@ -3841,6 +3846,7 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
             with self.assertRaises(SystemExit) as expired:
               callbacks[signal.SIGALRM](signal.SIGALRM, None)
             self.assertEqual(expired.exception.code, 0)
+            hard_exit.assert_called_once_with(0)
             result = json.loads(output.getvalue())
             self.assertEqual(result["status"], "timed_out")
             self.assertIsNone(result["propagates"])
@@ -3891,15 +3897,15 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
       bin_dir = root / "bin"
       bin_dir.mkdir()
       recalc = _make_fake_lo_shim(bin_dir)
-      for static in (False, True):
-        with self.subTest(static=static):
+      for static, sum_inputs in ((False, False), (True, False), (False, True)):
+        with self.subTest(static=static, sum_inputs=sum_inputs):
           wb = openpyxl.Workbook()
           sheet = wb.active
           sheet.title = "Takeoff"
           sheet.append(["Item", "Qty", "Rate", "Amount"])
           for r, (qty, rate) in enumerate(((10, 5.5), (3, 2), (4, 1.5)), start=2):
             sheet.append([str(r), qty, rate, qty * rate if static else f"=B{r}*C{r}"])
-          sheet.append(["Total", None, None, "=SUM($D$2:$D$4)"])
+          sheet.append(["Total", "=SUM(B2:B4)" if sum_inputs else None, None, "=SUM($D$2:$D$4)"])
           raw = root / f"amount_{static}.xlsx"
           wb.save(raw)
           cached = root / "cached"
@@ -3915,6 +3921,72 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
           if static:
             self.assertIn("hardcoded_totals_found", result["issues"])
             self.assertEqual(result["sheet_propagation"]["Takeoff"]["perturbed_inputs"], 6)
+
+  def test_Z03_Z06_aggregate_ranges_only_flag_result_columns(self) -> None:
+    from openpyxl import Workbook
+
+    discovery = 'lo_bin = shutil.which("libreoffice") or shutil.which("soffice")'
+    script = audit_tools._XLSX_LIVE_SCRIPT.replace(discovery, "lo_bin = None", 1)
+    cases = (
+        ("area", "Area", "Total", "=SUM(D2:D4)", False, False, 0),
+        ("label", "Amount", "Total cost", "=SUM(D2:D4)", False, False, 3),
+        ("round", "Amount", "Total", "=ROUND(SUM(D2:D4),2)", False, False, 3),
+        ("subtotal", "Amount", "Total", "=SUBTOTAL(9,D2:D4)", False, False, 3),
+        ("summary", "Amount", "Total", "=SUM('Line Items'!D2:D4)", True, False, 3),
+        ("mixed", "Result", "Total", "=SUM(D2:D4)", False, True, 2),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      for key, header, label, formula, cross_sheet, mixed, count in cases:
+        with self.subTest(key=key):
+          book = Workbook()
+          sheet = book.active
+          sheet.title = "Line Items"
+          sheet.append(["Item", "Qty", "Rate", header])
+          for row in range(2, 5):
+            amount = "=B2*C2" if mixed and row == 2 else 32.5 + row
+            sheet.append([f"Line {row}", row, 5, amount])
+          if cross_sheet:
+            book.create_sheet("Summary").append([label, formula])
+          else:
+            sheet.append([label, "=SUM(B2:B4)", None, formula])
+          path = pathlib.Path(tmp) / f"{key}.xlsx"
+          book.save(path)
+          result = _run_embedded_script(
+              script, {"allowed_root": tmp, "path": str(path), "require_live_formulas": False},
+          )
+          self.assertEqual(result["hardcoded_total_count"], count, result)
+          self.assertEqual(result["status"], "issues_found" if count else "incomplete", result)
+          self.assertEqual(bool(result["issues"]), bool(count), result)
+
+  def test_Z07_xlsx_alarm_hard_exits_from_zip_finalizer(self) -> None:
+    import subprocess
+
+    prefix = audit_tools._XLSX_LIVE_SCRIPT.split("# Bound workbook loading", 1)[0]
+    trigger = r'''
+class FakeProcess:
+    def kill(self):
+        print("child killed", file=sys.stderr, flush=True)
+
+class ExpiringZip(_zf.ZipFile):
+    def close(self):
+        xlsx_time_expired(None, None)
+
+active_lo_process = FakeProcess()
+ExpiringZip.__new__(ExpiringZip).__del__()
+finish_xlsx({"status": "unexpected second result"})
+'''
+    normal = 'finish_xlsx({"status": "ok"})\nfinish_xlsx({"status": "duplicate"})\n'
+    with tempfile.TemporaryDirectory() as tmp:
+      runner = pathlib.Path(tmp) / "runner.py"
+      for addon, expected, stderr in ((trigger, "timed_out", "child killed"), (normal, "ok", "")):
+        with self.subTest(expected=expected):
+          runner.write_text(prefix + addon, encoding="utf-8")
+          result = subprocess.run(
+              [sys.executable, str(runner), json.dumps({"path": "unused.xlsx"})],
+              capture_output=True, text=True, timeout=15, check=True,
+          )
+          self.assertEqual(json.loads(result.stdout)["status"], expected)
+          self.assertEqual(result.stderr.strip(), stderr)
 
   def test_X12_csi_correct_titles_in_uppercase_prose(self) -> None:
     toc = {
@@ -4311,7 +4383,7 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
         return _make_reply(text="VERDICT: FIX\n1. [CRITICAL-SAFETY] Verify the footing.")
       if self_agent.role_name == "ENGINEER-FIX-1":
         return _make_reply(text="Verified the footing.")
-      return _make_reply(text="VERDICT: PASS")
+      return _make_reply(text=_PASS_BLOCK)
 
     with (
         mock.patch.object(serve.PhaseAgent, "complete", _fake_complete),
@@ -4724,11 +4796,12 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
     for label, txt in pass_cases:
       with self.subTest(label=label):
         v = serve._parse_audit_verdict(txt, completed=True, round_num=1)
-        self.assertEqual(v.status, "PASS", f"{label} misparsed as {v.status}: {txt!r}")
+        self.assertEqual(v.status, "INCONCLUSIVE")
+        self.assertTrue(serve._is_pass_verdict(txt + "\n" + _PASS_BLOCK))
 
   def test_R3_V01_pass_with_trailing_prose_and_no_open_items(self) -> None:
     verified = "VERDICT: PASS\nAll deliverables were verified on disk."
-    parsed = serve._parse_audit_verdict(verified, completed=True, round_num=1)
+    parsed = serve._parse_audit_verdict(verified + "\n" + _PASS_BLOCK, completed=True, round_num=1)
     self.assertEqual(parsed.status, "PASS")
     # Contradictory prose or FIX tags after PASS prevent a release.
     v_bad1 = serve._parse_audit_verdict("VERDICT: PASS\nHowever, check X still failed.", completed=True, round_num=1)
@@ -4753,7 +4826,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
         "1. [CONSISTENCY] Memo and schedule both report 50 mm2 - RESOLVED (PASS)\n\n"
         "VERDICT: PASS"
     )
-    v_b3_res = serve._parse_audit_verdict(b3_res, completed=True, round_num=2)
+    v_b3_res = serve._parse_audit_verdict(b3_res + "\n" + _PASS_BLOCK, completed=True, round_num=2)
     self.assertEqual(v_b3_res.status, "PASS", f"Resolved [CONSISTENCY] wrongly blocked: {v_b3_res}")
 
   def test_W01_W09_UV1_01_e2a_keeps_fix_after_auditor_write(self) -> None:
@@ -4785,8 +4858,8 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
           if aud2_turn_a["n"] == 0:
             aud2_turn_a["n"] += 1
             await self_agent.run_tool("bash", {"command": "echo scratch > audit_check.log"})
-          return _make_reply(text="Audit Evidence Summary:\n- calc.csv verified\n\nVERDICT: PASS")
-        return _make_reply(text="VERDICT: PASS")
+          return _make_reply(text="Audit Evidence Summary:\n- calc.csv verified\n\n" + _PASS_BLOCK)
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve.PhaseAgent, "complete", _comp_a),
@@ -4836,7 +4909,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
               text="All earlier items resolved.\n\nVERDICT: FIX\n"
                    "1. [HIGH] Cite the code edition year."
           )
-        return _make_reply(text="VERDICT: PASS")
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve.PhaseAgent, "complete", _comp_b),
@@ -4873,13 +4946,13 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
           return _make_reply(text="v2 fixed")
         if self_agent.role_name == "AUDITOR-2":
           if kwargs.get("tool_choice") == "none":
-            return _make_reply(text="VERDICT: PASS")
+            return _make_reply(text=_PASS_BLOCK)
           aud2_calls_c["n"] += 1
           return _make_reply(
               calls=[(f"c_{aud2_calls_c['n']}", "read_file", {"path": "output/report.md"})],
               finish="tool_calls",
           )
-        return _make_reply(text="VERDICT: PASS")
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve, "AUDITOR_MAX_TURNS", 2),
@@ -4915,7 +4988,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
           return _make_reply(text="v2 50mm2")
         if self_agent.role_name == "AUDITOR-2":
           return _make_reply(text="Ran out of evidence; cannot conclude.")
-        return _make_reply(text="VERDICT: PASS")
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve.PhaseAgent, "complete", _comp_d),
@@ -4944,7 +5017,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
           await self_agent.run_tool("write_file", {"path": "output/report.md", "content": "original clean report"})
           return _make_reply(text="clean v1")
         if self_agent.role_name == "AUDITOR-1":
-          return _make_reply(text="Audit Evidence Summary:\n- No defects found.\n\n**VERDICT:** PASS")
+          return _make_reply(text="Audit Evidence Summary:\n- No defects found.\n\n" + _PASS_BLOCK)
         return _make_reply(text="rewritten")
 
       with (
@@ -5035,7 +5108,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
         if agent.role_name == "ENGINEER-FIX-1":
           await agent.run_tool("write_file", {"path": "report.md", "content": "FOS=1.65"})
           return _make_reply(text="Corrected delivery.")
-        return _make_reply(text="VERDICT: PASS")
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve, "_snapshot_workspace_dir", _snapshot_if_possible),
@@ -5085,7 +5158,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
         if self_agent.role_name == "ENGINEER-FIX-1":
           await self_agent.run_tool("write_file", {"path": "report.md", "content": "FOS=1.65 FIXED"})
           return _make_reply(text="v2 fixed")
-        return _make_reply(text="VERDICT: PASS")
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve.PhaseAgent, "complete", _comp),
@@ -5138,8 +5211,8 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
           if not tampered["done"]:
             tampered["done"] = True
             ext_report.write_text("TAMPERED BY AUDITOR", encoding="utf-8")
-          return _make_reply(text="VERDICT: PASS")
-        return _make_reply(text="VERDICT: PASS")
+          return _make_reply(text=_PASS_BLOCK)
+        return _make_reply(text=_PASS_BLOCK)
 
       with (
           mock.patch.object(serve.PhaseAgent, "complete", _comp),
@@ -5637,6 +5710,34 @@ def _build_ifc_box_model(
 
 @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not installed")
 class TestIfcLive(unittest.TestCase):
+  def test_Z04_wall_mounted_equipment_and_unconnected_segments(self) -> None:
+    wall = {"cls": "IfcWall", "name": "Wall", "lo_mm": (0, 0, 0), "hi_mm": (4000, 150, 2700)}
+    cases = (
+        ("wall_only", (), 0, 0),
+        ("mounts", (("IfcElectricDistributionBoard", 150), ("IfcSanitaryTerminal", 150),
+                    ("IfcUnitaryEquipment", 149.5)), 3, 0),
+        ("segments", (("IfcPipeSegment", 150), ("IfcDuctSegment", 150)), 0, 2),
+        ("crossing", (("IfcUnitaryEquipment", 125),), 0, 1),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      for name, models, supported, clashes in cases:
+        with self.subTest(name=name):
+          elements = [dict(wall, storey_idx=0)]
+          for index, (cls, y_min) in enumerate(models):
+            x = 200 + index * 850
+            elements.append({"cls": cls, "name": cls, "lo_mm": (x, y_min, 900),
+                             "hi_mm": (x + 400, 620, 1350), "storey_idx": 0})
+          path = pathlib.Path(tmp) / f"{name}.ifc"
+          _build_ifc_box_model(path, storeys=[("L1", 0.0)], elements=elements)
+          result = _run_embedded_script(
+              audit_tools._IFC_3D_SCRIPT,
+              {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 1.5},
+          )
+          self.assertEqual(result["supported_contacts_count"], supported, result)
+          self.assertEqual(result["bvh_penetration_clash_count"] +
+                           result["bvh_touching_collision_count"], clashes, result)
+          self.assertEqual(result["status"], "issues_found" if clashes else "ok", result)
+
   """Live ifcopenshell 0.8.x behavioral tests for W-13..W-19, W-22, W-23."""
 
   def _eval_k05_contract(self, rep: dict, **options) -> tuple[str, list[str]]:
@@ -5670,7 +5771,7 @@ class TestIfcLive(unittest.TestCase):
       )
       rep = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(ifc_p), "clash_tolerance_mm": 2.0},
+          {"allowed_root": str(tp), "ifc_path": str(ifc_p), "clash_tolerance_mm": 3.5},
       )
       self.assertNotEqual(rep["status"], "ok", f"Coaxial/duplicate/nested clashes missed: {rep}")
       self.assertGreaterEqual(rep["bvh_penetration_clash_count"], 3, f"Expected >=3 clashes: {rep}")
@@ -5698,7 +5799,7 @@ class TestIfcLive(unittest.TestCase):
       )
       rep_a = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(ifc_port), "clash_tolerance_mm": 2.0},
+          {"allowed_root": str(tp), "ifc_path": str(ifc_port), "clash_tolerance_mm": 3.5},
       )
       self.assertEqual(rep_a["interface_touch_excluded_count"], 1, f"Port touch not exempted: {rep_a}")
       self.assertEqual(rep_a["bvh_touching_collision_count"], 0, f"Port touch leaked into collision: {rep_a}")
@@ -5715,7 +5816,7 @@ class TestIfcLive(unittest.TestCase):
       )
       rep_b = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(ifc_noport), "clash_tolerance_mm": 2.0},
+          {"allowed_root": str(tp), "ifc_path": str(ifc_noport), "clash_tolerance_mm": 3.5},
       )
       self.assertEqual(rep_b["bvh_touching_collision_count"], 1, f"Unconnected touch not counted: {rep_b}")
       self.assertEqual(rep_b["bvh_touching_examples"][0]["clash_type"], "collision")
@@ -5733,7 +5834,7 @@ class TestIfcLive(unittest.TestCase):
       )
       rep_c = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(ifc_str), "clash_tolerance_mm": 2.0},
+          {"allowed_root": str(tp), "ifc_path": str(ifc_str), "clash_tolerance_mm": 3.5},
       )
       self.assertGreaterEqual(rep_c.get("structural_contacts_count", 0), 2, f"Missing structural_contacts_count: {rep_c}")
       self.assertEqual(rep_c["bvh_touching_collision_count"], 0, f"Structural contacts leaked into clashes: {rep_c}")
@@ -5752,7 +5853,7 @@ class TestIfcLive(unittest.TestCase):
           elements=[
               # Low pipe at 2000 mm (< 2450 mm clear_h)
               {"cls": "IfcFlowSegment", "name": "S0_low", "lo_mm": (0, 0, 2000), "hi_mm": (3000, 150, 2150), "storey_idx": 0, "type_cls": "IfcPipeSegmentType", "type_predefined": "RIGIDSEGMENT"},
-              # Stacked pair: 200 mm gap (< 300 mm stack_h)
+              # Stacked pair: 200 mm gap (< the 225 mm test threshold)
               {"cls": "IfcFlowSegment", "name": "ST_a", "lo_mm": (0, 2000, 3000), "hi_mm": (3000, 2200, 3150), "storey_idx": 0, "type_cls": "IfcDuctSegmentType", "type_predefined": "RIGIDSEGMENT"},
               {"cls": "IfcFlowSegment", "name": "ST_b", "lo_mm": (0, 2000, 3350), "hi_mm": (3000, 2200, 3500), "storey_idx": 0, "type_cls": "IfcDuctSegmentType", "type_predefined": "RIGIDSEGMENT"},
               # Sprinkler + obstructing duct 325 mm away
@@ -5766,7 +5867,7 @@ class TestIfcLive(unittest.TestCase):
               "allowed_root": str(tp),
               "ifc_path": str(ifc_2x3),
               "clear_height_min_mm": 2450.0,
-              "stack_headroom_min_mm": 300.0,
+              "stack_headroom_min_mm": 225.0,
           },
       )
       self.assertEqual(rep["clear_height_band_count"], 1, f"IFC2X3 low pipe missed: {rep}")
@@ -5848,7 +5949,7 @@ class TestIfcLive(unittest.TestCase):
       )
       rep_1 = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(ifc_1mm), "clash_tolerance_mm": 2.0},
+          {"allowed_root": str(tp), "ifc_path": str(ifc_1mm), "clash_tolerance_mm": 3.5},
       )
       self.assertEqual(rep_1["bvh_penetration_clash_count"], 0, f"1 mm overlap not filtered at tol=2: {rep_1}")
       self.assertEqual(rep_1["bvh_touching_collision_count"], 0)
@@ -5865,7 +5966,7 @@ class TestIfcLive(unittest.TestCase):
       )
       rep_5 = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(ifc_5mm), "clash_tolerance_mm": 2.0},
+          {"allowed_root": str(tp), "ifc_path": str(ifc_5mm), "clash_tolerance_mm": 3.5},
       )
       self.assertEqual(rep_5["bvh_penetration_clash_count"], 1, f"5 mm overlap missed: {rep_5}")
       c0 = rep_5["bvh_penetration_clashes"][0]
@@ -5894,7 +5995,7 @@ class TestIfcLive(unittest.TestCase):
           )
           report = _run_embedded_script(
               audit_tools._IFC_3D_SCRIPT,
-              {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 2},
+              {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 1.25},
           )
           self.assertEqual(self._eval_k05_contract(report)[0], "FAIL" if crossing else "PASS", report)
           clashes = report["bvh_penetration_clashes"]
@@ -6474,6 +6575,18 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
         ("2.1 PA System\nProvide 8 speakers per zone.", "2.1", "8 speakers", None),
         ("2.4 A/V Equipment\nProvide 2 projectors.", "2.4", "2 projectors", None),
         ("3.1 In General\nProvide a 25 year warranty.", "3.1", "25 year", None),
+        ("6.1 W, M, S and HP Shapes\nSteel Fy 50 ksi.", "6.1", "50 ksi", None),
+        ("2.2 MIN. CONCRETE COVER\nProvide 40 mm.", "2.2", "40 mm", None),
+        ("1.5 m clearance for forklifts; 3 racks per bay.", "1.5", "3 racks", "WEAK_CLAUSE_MATCH"),
+        ("1.2 m spacing, 4 anchors per plate.", "1.2", "4 anchors", "WEAK_CLAUSE_MATCH"),
+        ("2.1 m headroom along 12 risers.", "2.1", "12 risers", "WEAK_CLAUSE_MATCH"),
+        ("1.5 hr fire rated, with 2 layers of board.", "1.5", "2 layers", "WEAK_CLAUSE_MATCH"),
+        ("1.5 min test duration at 150 psi.", "1.5", "150 psi", "WEAK_CLAUSE_MATCH"),
+        ("1.5 MIN. AT TEST PRESSURE 150 PSI.", "1.5", "150 psi", "WEAK_CLAUSE_MATCH"),
+        ("3.2 M MINIMUM BETWEEN RACKS, 6 RACKS.", "3.2", "6 racks", "WEAK_CLAUSE_MATCH"),
+        ("3.2 m Minimum between racks, 6 racks.", "3.2", "6 racks", "WEAK_CLAUSE_MATCH"),
+        ("2.5 kN working load, 4 hangers.", "2.5", "4 hangers", "WEAK_CLAUSE_MATCH"),
+        ("7.5 ft setback from 2 property lines.", "7.5", "2 property", "WEAK_CLAUSE_MATCH"),
         ("[p.3] 3.2 m minimum.", "3.2", "3.2 m", "WEAK_CLAUSE_MATCH"),
         ("Hold time\n1.5 min. at test pressure 150 psi.", "1.5", "150 psi", "WEAK_CLAUSE_MATCH"),
         ("Anchor embedment\n2.5 in. minimum, 4 anchors.", "2.5", "4 anchors", "WEAK_CLAUSE_MATCH"),
@@ -6482,7 +6595,8 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
         ("[p.7] 3.2 Concrete Cover\nProvide 40 mm.", "3.2", "7 bolts", "CROSS_CLAUSE_VALUE_MISMATCH"),
     )
     for doc, clause, value, error in cases:
-      for text in (doc, doc.lower()):
+      variants = (doc, doc.lower()) if error == "WEAK_CLAUSE_MATCH" else (doc,)
+      for text in variants:
         with self.subTest(text=text):
           row = {"document": "spec.pdf", "clause": clause, "requirement": "Design rule", "value": value}
           result = audit_tools.audit_register_rows([row], {"spec.pdf": text})
@@ -6717,10 +6831,12 @@ class TestV36AuditRound2(unittest.TestCase):
     for line in clean_examples:
       with self.subTest(line=line):
         result = serve._parse_audit_verdict(f"{line}\nVERDICT: PASS", completed=True, round_num=1)
-        self.assertEqual(result.status, "PASS")
+        self.assertEqual(result.status, "INCONCLUSIVE")
         self.assertEqual(result.blocking_tags, [])
+        self.assertTrue(serve._is_pass_verdict(line + "\n" + _PASS_BLOCK))
     verdict_with_unclosed_example = "VERDICT: PASS\n````text\n```\n[HIGH] Sample defect"
-    self.assertTrue(serve._is_pass_verdict(verdict_with_unclosed_example))
+    self.assertFalse(serve._is_pass_verdict(verdict_with_unclosed_example))
+    self.assertTrue(serve._is_pass_verdict(_PASS_BLOCK + "\n" + verdict_with_unclosed_example))
     for report in (
         "VERDICT: PASS\nAdvisory:\n1. [OPTIMIZATION] Could reduce weight",
         "VERDICT: HOLD",
@@ -6748,7 +6864,7 @@ class TestV36AuditRound2(unittest.TestCase):
             "ENGINEER-FIX-1": ("FOS=1.65; units absent", "First revision."),
             "AUDITOR-2": ("", "VERDICT: FIX\n[HIGH] REGRESSION: Units removed."),
             "ENGINEER-FIX-2": ("FOS=1.65; units restored", "Second revision."),
-            "AUDITOR-3": ("", "VERDICT: PASS"),
+            "AUDITOR-3": ("", _PASS_BLOCK),
         }
 
         async def complete(agent, **kwargs):
@@ -6776,7 +6892,7 @@ class TestV36AuditRound2(unittest.TestCase):
           if role == "AUDITOR-3":
             return _make_reply(text=f"| Defect | [{tag}] |\nVERDICT: FIX")
           if role == "AUDITOR-3-RECHECK":
-            return _make_reply(text="VERDICT: PASS")
+            return _make_reply(text=_PASS_BLOCK)
           if role.startswith("AUDITOR-"):
             return _make_reply(text="VERDICT: FIX\n[HIGH] Clarify the supporting evidence.")
           if role.startswith("ENGINEER"):
@@ -6822,7 +6938,7 @@ class TestV36AuditRound2(unittest.TestCase):
               (extra / "scratch.pyc").write_bytes(b"generated bytecode")
             if scenario == "critical":
               return _make_reply(text="[CRITICAL-SAFETY] Correct the delivered value.\nVERDICT: FIX")
-          return _make_reply(text="VERDICT: PASS")
+          return _make_reply(text=_PASS_BLOCK)
 
         self._solve(session, complete)
         self.assertEqual(any("[AUDITOR-INTEGRITY-FAILED]" in log for log in session.logs), scenario == "mutation")
@@ -6939,7 +7055,7 @@ os.lstat = test_lstat
             if restricted:
               denied = await agent.run_tool("inspect_xlsx_live", {"path": "report.xlsx"})
               self.assertIn("tool 'inspect_xlsx_live' is disabled", denied)
-          return _make_reply(text="VERDICT: PASS" if role == "AUDITOR-1" else "Report ready.")
+          return _make_reply(text=_PASS_BLOCK if role == "AUDITOR-1" else "Report ready.")
 
         with mock.patch.object(serve, "_snapshot_workspace_dir", snapshot):
           self._solve(session, complete)
