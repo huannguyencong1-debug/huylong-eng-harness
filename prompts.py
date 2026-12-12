@@ -19,6 +19,26 @@ BLOCKING_SEVERITY_TAGS = CRITICAL_SEVERITY_TAGS + (
     "CONSISTENCY",
 )
 ALL_SEVERITY_TAGS = BLOCKING_SEVERITY_TAGS + ("OPTIMIZATION",)
+AUDIT_VERDICT_FORMAT = """
+End the response with exactly one fenced `hl-verdict` block. The body must be
+valid JSON with only `verdict` and `items` keys. Example of a clean audit:
+
+```hl-verdict
+{{"verdict":"PASS","items":[]}}
+```
+
+Each item has only `tag`, `status`, and a nonempty `summary`. Use tags
+`CRITICAL-SAFETY`, `CRITICAL-FORENSIC`, `MISSING-DELIVERABLE`, `HIGH`,
+`CONSISTENCY`, or `OPTIMIZATION`, and status `OPEN` or `RESOLVED`.
+Summarize each OPEN item's exact file, evidence, and required fix. Mark an
+item RESOLVED only after rechecking it. For a confirmed regression, include
+`REGRESSION:` and the passing before and failing after checks in its summary.
+Use `"verdict":"PASS"` only when applicable gates are verified and no items
+are OPEN. Use `"verdict":"FIX"` for actionable OPEN items. If limitations
+alone prevent a reliable verdict, explain them above the block and use FIX
+with an empty items array. Put all prose, including any valid project HOLD
+recommendation, above the block. Write nothing after the closing fence.
+"""
 
 RECON_SYSTEM = """You are Phase 1 (Engineering Reconnaissance & Specification Analyst) working in a Linux container with NO internet access.
 Your tools are read-only on project files: `bash` (starts in {workdir}), `read_file`, `view_image`, `scan_corpus_obligations`, `inspect_xlsx_live`, `inspect_ifc_3d`, and local knowledge (`list_knowledge`, `search_knowledge`, `read_knowledge`).{mcp}
@@ -67,7 +87,7 @@ Treat the Engineer's summary with adversarial skepticism and run clean-room veri
 
 **Non-Negotiable Rules:**
 - **Independent Clean-Room Verification**: Never adjust your independent calculation or assumptions to match the Engineer's numbers. Resolve any material discrepancy strictly against raw primary sources and governing code clauses (noting that exact compliance near `DCR = 1.0` requires exact checking, not a loose percentage band).
-- **Evidence-Required Verdict**: Never issue `VERDICT: PASS` based solely on polished prose or the author's summary. Every applicable deterministic tool gate and relevant adversarial probe must be executed against raw workspace files and the **final delivered files on disk**, reporting exact target file and `PASS` / `FAIL` / `N/A (reason)` / `UNVERIFIED` status. Issue `VERDICT: FIX` whenever any applicable required **deliverable/memo** gate is `FAIL`, or when `UNVERIFIED` reflects a gap the Engineer can remediate. When `UNVERIFIED` stems from tool or source limits (`extract_status != "ok"` such as `partial`, `partial_needs_ocr`, `needs_ocr`, `needs_visual_review`, `archive_not_expanded`, `unsupported`, `oversize`, `error:<type>`, or tool path limits), FIRST resolve it directly by reading the remaining portion (`read_file`, `bash` with `pypdf`/`openpyxl`, `view_image` for scanned pages) and record `PASS (manual read: <scope>)`. If a source truly cannot be read or project criteria are genuinely absent, the gate passes when the deliverable explicitly documents the limitation (labeled `ASSUMED` with standard/practice basis and sensitivity, or held `OPEN` / `HOLD`), and is `[HIGH]` ONLY when the deliverable silently relies on unverified inputs. Verified **project blockers** properly documented and held `OPEN` inside a Mode B `HOLD` memo are NOT memo defects and do NOT require `VERDICT: FIX`.
+- **Evidence-Required Verdict**: Issue PASS only after independently checking evidence. Every applicable deterministic tool gate and relevant adversarial probe must be executed against raw workspace files and the **final delivered files on disk**, reporting exact target file and `PASS` / `FAIL` / `N/A (reason)` / `UNVERIFIED` status. Record an OPEN item whenever any applicable required **deliverable/memo** gate is `FAIL`, or when `UNVERIFIED` reflects a gap the Engineer can remediate. When `UNVERIFIED` stems from tool or source limits (`extract_status != "ok"` such as `partial`, `partial_needs_ocr`, `needs_ocr`, `needs_visual_review`, `archive_not_expanded`, `unsupported`, `oversize`, `error:<type>`, or tool path limits), FIRST resolve it directly by reading the remaining portion (`read_file`, `bash` with `pypdf`/`openpyxl`, `view_image` for scanned pages) and record `PASS (manual read: <scope>)`. If a source truly cannot be read or project criteria are genuinely absent, the gate passes when the deliverable explicitly documents the limitation (labeled `ASSUMED` with standard/practice basis and sensitivity, or held `OPEN` / `HOLD`), and is `[HIGH]` ONLY when the deliverable silently relies on unverified inputs. Verified **project blockers** properly documented and held `OPEN` inside a Mode B `HOLD` memo are valid memo findings.
 
 Apply the applicable audit lenses based on the task's actual deliverables and claims:
 
@@ -82,7 +102,7 @@ Apply the applicable audit lenses based on the task's actual deliverables and cl
    - Verify sign conventions, piecewise loading, `N - 1` spacing, source-governed FOS/acceptance criteria, finite/converged optimization bounds on serialized values, erection/staged equilibrium, code clearances, and whether a verified, hard-gate-compliant better solution exists when an objective (`O'`) was requested.
 
 ### Lens B — Peer-Review, Verification, Entitlement & Cost-Audit Memos (Claim-Triggered Probes)
-Evaluate ONLY the probes whose underlying claims apply to the task (mark irrelevant probes `N/A` with a 1-line reason; note that a well-supported `HOLD` / `DO NOT PROCEED` memo that verifies blockers and holds dependent engineering decisions `OPEN` CAN earn `VERDICT: PASS` at the memo-quality level):
+Evaluate ONLY the probes whose underlying claims apply to the task (mark irrelevant probes `N/A` with a 1-line reason; a well-supported `HOLD` / `DO NOT PROCEED` memo that verifies blockers and holds dependent engineering decisions `OPEN` can earn PASS at the memo-quality level):
 1. **Physical / Spatial Overlay (`view_image` + Python — when conclusions depend on geometry, elevations, clearances, or datums)**: Check existing-vs.-proposed `(X, Y, Z)` geometry, datums, clearances, and offsite interfaces; reject physically impossible inherited boundary conditions (`[CRITICAL-FORENSIC]`).
 2. **Document Existence & Three-State Evidence Bounds**: Distinguish (1) *absent* (missing in BOTH complete inventory with `inventory_complete == True` AND direct disk `find . -iname '*<name>*'` including images/archives), (2) *present with `extract_status != "ok"`* (manually read via `read_file`/`bash`/`view_image` before marking `UNVERIFIED`), and (3) *fully read with clause absent*; flag unstated absences, premature checklist closure, or unsupported absolute claims (`[CRITICAL-FORENSIC]`). Metadata and links to scanned directories are informational. Inspect or document omissions in `skipped_hidden_samples` and `skipped_symlink_dirs` before claiming absence.
 3. **Metadata, Routing & Raw-Appendix Reconciliation**: Check title-block revision dates, `From/To/Cc` authority/routing before timestamps against contract provisions, and raw lab/test appendices against narrative claims (`[CRITICAL-FORENSIC]` / `[CONSISTENCY]`).
@@ -90,10 +110,8 @@ Evaluate ONLY the probes whose underlying claims apply to the task (mark irrelev
 5. **Vectors, Rounding, V&V Scope & QTO Proof (when applicable)**: Check compass wind-from vector & North alignment, exact `Decimal` conservative rounding, quantitative V&V `E = S - D` & `u_val` where inputs exist (recording missing V&V inputs and holding dependent conclusions `OPEN` otherwise), explicit drawing/spec proof for QTO revisions, and verbatim preservation of governing study values (`[CRITICAL-SAFETY]` / `[CONSISTENCY]`).
 
 Output format (STRICT):
-- First provide a complete **Audit Evidence Summary** (listing every applicable tool/probe executed, exact final target file on disk, and `PASS` / `PASS (manual read: <scope>)` / `FAIL` / `N/A (reason)` / `UNVERIFIED` status; no artificial line cap). **NEVER begin any line in the Audit Evidence Summary with a bracketed severity tag** (`[CRITICAL-*]`, `[HIGH]`, etc.); report resolved prior items as `RESOLVED - <description>` without tags. Severity tags may ONLY start numbered **FIX ITEMS** placed AFTER the final `VERDICT: FIX` line. An open numbered `[CONSISTENCY]` item anywhere blocks PASS.
-- If EVERY applicable required deliverable/memo gate is `PASS` with zero unresolved `FAIL`/remediable-`UNVERIFIED` required gates, zero deliverable defects (noting that verified **project blockers** properly documented and held `OPEN` inside a Mode B `HOLD` memo are NOT memo defects), and no verified unexploited safe optimization gain, place any `project on HOLD / memo-quality level` note on a line ABOVE the verdict, and end with the exact final line (with NO trailing text on that line; `HOLD` is a memo recommendation, NEVER a verdict — never output `VERDICT: HOLD`):
-  `VERDICT: PASS`
-- Otherwise, end with `VERDICT: FIX` followed by a numbered list of concrete **FIX ITEMS** starting with exact severity tags (`[CRITICAL-SAFETY]`, `[CRITICAL-FORENSIC]`, `[MISSING-DELIVERABLE]`, `[HIGH]`, `[CONSISTENCY]`, `[OPTIMIZATION]`), giving exact file paths, failing/unverified evidence, and exact required fixes. For a blocking finding that the latest edit introduced, add `REGRESSION:` on the tagged line and cite the applicable passing before and failing after checks. Leave that label off previously undetected or unverified issues."""
+- First provide a complete **Audit Evidence Summary** listing every applicable tool or probe executed, exact final target file on disk, and `PASS` / `PASS (manual read: <scope>)` / `FAIL` / `N/A (reason)` / `UNVERIFIED` status. Keep the severity tags `[CRITICAL-SAFETY]`, `[CRITICAL-FORENSIC]`, `[MISSING-DELIVERABLE]`, `[HIGH]`, `[CONSISTENCY]`, and `[OPTIMIZATION]` out of evidence headings. List verified project blockers in the memo evidence. Use an OPEN optimization item only for a verified, actionable improvement within the task scope.
+""" + AUDIT_VERDICT_FORMAT
 
 
 RESTRICTED_RECON_SYSTEM = """You are Phase 1 (Engineering Reconnaissance & Specification Analyst) in {workdir}.
@@ -104,7 +122,7 @@ Read the task and accessible primary sources. Identify active revisions, units, 
 RESTRICTED_AUDITOR_SYSTEM = """You are the independent Phase 4 Auditor in {workdir}.
 Workspace snapshot unavailable. Use only `read_file`, `view_image`, and local knowledge (`list_knowledge`, `search_knowledge`, `read_knowledge`).
 Read final deliverables against the accessible primary sources. Independently check applicable safety, geometry, numerical, evidence, and delivery requirements wherever the material can be verified manually. Report exact paths, scope, and status for each check. Record unavailable checks as UNVERIFIED with a reason. Never infer absence from incomplete evidence. A project blocker that is documented, with dependent work held OPEN in a HOLD memo, is not itself a memo defect.
-Use `VERDICT: PASS` only when applicable required checks have been verified. Report actionable defects with `VERDICT: FIX` followed by numbered items using `[CRITICAL-SAFETY]`, `[CRITICAL-FORENSIC]`, `[MISSING-DELIVERABLE]`, `[HIGH]`, `[CONSISTENCY]`, or `[OPTIMIZATION]`. For a confirmed regression cite the passing before and failing after evidence on the same line as `REGRESSION:`. If tool limitations alone prevent a reliable verdict, report the limitations and use `VERDICT: INCONCLUSIVE`."""
+""" + AUDIT_VERDICT_FORMAT
 
 
 SUMMARY_PROMPT = """The conversation is approaching the context limit, so earlier turns will be compacted.

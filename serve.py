@@ -103,8 +103,28 @@ _FINDING_STATUS_RE = re.compile(
     re.I,
 )
 _CLOSED_FINDING_STATUSES = frozenset({"RESOLVED", "VERIFIED", "ADVISORY", "PASS", "PASSED", "N/A"})
-_NEGATED_FINDING_RE = re.compile(r"\b(?:no|zero|without)\s+(?:open\s+)?[*_`(]*$", re.I)
 _FINDING_MARKUP_RE = re.compile(r"[*_`]+")
+_FINDING_START_RE = re.compile(r"\s*(?:(?:#{1,6}|[-+>])\s+|\d+[.)]\s*)*")
+_GROUPED_TAG_RE = re.compile(r"\]\s*/\s*\[")
+_NO_FINDINGS_RE = re.compile(
+    r"(?:^|:\s*)\s*(?:no|zero|0|without)\s+(?:open\s+)?[\[(]"
+    r"|^\s*(?:[-+]\s+)?no\b[^;.!?]*\b(?:remain|remaining)\b",
+    re.I,
+)
+_EVIDENCE_ONLY_RE = re.compile(
+    r"^\s*severity\s+legend\s*:"
+    r"|\bproject blocker\b[^;\n]*\bnot a (?:deliverable|memo) defect\b",
+    re.I,
+)
+_CLOSED_DESCRIPTION_RE = re.compile(
+    r"^\s*[:|\-\u2013\u2014]*\s*(?:none\b|not applicable\b|N/A\b)"
+    r"|\b(?:is|are|was|were)\s+(?:(?:now|already)\s+)?(?:resolved|fixed)\b"
+    r"|\bfixed and re[- ]verified\b",
+    re.I,
+)
+_CLOSED_ITEM_PREFIX_RE = re.compile(r"\b(?:RESOLVED|ADVISORY)\s*[:\-\u2013\u2014]\s*$", re.I)
+_EXPLICIT_ITEM_RE = re.compile(r"(?:\bopen|;\s*new)\s*$", re.I)
+_ADVERSE_ITEM_RE = re.compile(r"\b(?:is|are)\s+(?:inadequate|missing|unsafe|unresolved)\s*$", re.I)
 _REGRESSION_RE = re.compile(r"\bREGRESSION:\s*\S", re.I)
 _TRAILING_FAILURE_RE = re.compile(
     r"\b(?:still\s+(?:failed|fails|failing|unverified|unresolved)"
@@ -248,21 +268,74 @@ def _mcp_words(text: str) -> list[str]:
 
 
 _FENCE_LINE_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
+_AUDIT_BLOCK_START = "```hl-verdict"
 
 
-def _strip_code_fences(text: str) -> str:
+def _audit_response_parts(text: str) -> tuple[list[str], str]:
+  """Separate visible legacy text from a single terminal verdict block."""
   visible = []
+  payload = []
   opening = ""
-  for line in text.splitlines():
+  verdict_blocks = 0
+  in_verdict = False
+  terminal = False
+  for line in text.rstrip().splitlines():
     fence = _FENCE_LINE_RE.fullmatch(line)
     if opening:
       if fence and fence["marker"].startswith(opening) and not fence["rest"].strip():
+        terminal = in_verdict and line == "```"
+        in_verdict = False
         opening = ""
-    elif fence:
+      elif in_verdict:
+        payload.append(line)
+      continue
+    terminal = False
+    if fence:
       opening = fence["marker"]
-    else:
+      in_verdict = line == _AUDIT_BLOCK_START
+      if in_verdict:
+        verdict_blocks += 1
+    elif line.strip():
       visible.append(line)
-  return "\n".join(visible)
+  return visible, "\n".join(payload) if terminal and verdict_blocks == 1 else ""
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+  result: dict[str, Any] = {}
+  for key, value in pairs:
+    if key in result:
+      raise ValueError("Duplicate verdict key")
+    result[key] = value
+  return result
+
+
+def _structured_audit_findings(
+    payload: str,
+) -> tuple[str, list[tuple[str, str, str]]] | None:
+  if not payload:
+    return None
+  try:
+    result = json.loads(payload, object_pairs_hook=_unique_json_object)
+  except (ValueError, RecursionError):
+    return None
+  if (
+      not isinstance(result, dict) or result.keys() != {"verdict", "items"}
+      or result["verdict"] not in ("PASS", "FIX") or not isinstance(result["items"], list)
+  ):
+    return None
+  findings = []
+  for item in result["items"]:
+    if (
+        not isinstance(item, dict) or item.keys() != {"tag", "status", "summary"}
+        or item["tag"] not in prompts.ALL_SEVERITY_TAGS
+        or item["status"] not in ("OPEN", "RESOLVED")
+        or not isinstance(item["summary"], str) or not item["summary"].strip()
+    ):
+      return None
+    if item["status"] == "OPEN":
+      tag = item["tag"]
+      findings.append((tag, f"[{tag}]", item["summary"]))
+  return result["verdict"], findings
 
 
 def _audit_verdict_line(lines: list[str]) -> tuple[int, str]:
@@ -273,28 +346,52 @@ def _audit_verdict_line(lines: list[str]) -> tuple[int, str]:
   return -1, ""
 
 
-def _open_audit_findings(line: str) -> list[tuple[str, str]]:
-  items = list(ANY_FIX_ITEM_RE.finditer(line))
+def _legacy_audit_findings(line: str) -> tuple[list[tuple[str, str, str]], bool]:
+  if _EVIDENCE_ONLY_RE.search(line):
+    return [], False
+  clean = _FINDING_MARKUP_RE.sub("", line)
+  if ";" not in clean and _NO_FINDINGS_RE.search(clean):
+    return [], False
+  clean = _GROUPED_TAG_RE.sub(" / ", clean)
+  items = list(ANY_FIX_ITEM_RE.finditer(clean))
   findings = []
+  uncertain = False
+  table = clean.lstrip().startswith("|")
+  cells = [cell.strip() for cell in clean.strip().strip("|").split("|")] if table else []
+  if len(cells) == 2 and cells[1] == "0":
+    return [], False
   for index, item in enumerate(items):
     start = items[index - 1].end() if index else 0
-    end = items[index + 1].start() if index + 1 < len(items) else len(line)
-    prefix = line[start:item.start()]
-    if _NEGATED_FINDING_RE.search(prefix):
+    end = items[index + 1].start() if index + 1 < len(items) else len(clean)
+    prefix = clean[start:item.start()]
+    suffix = clean[item.end():end]
+    if _NO_FINDINGS_RE.search(prefix.rsplit(";", 1)[-1] + item.group() + suffix.split(";", 1)[0]):
       continue
-    suffix = _FINDING_MARKUP_RE.sub("", line[item.end():end])
-    status = _FINDING_STATUS_RE.match(_FINDING_MARKUP_RE.sub("", prefix).lstrip(" >-+"))
+    status = _FINDING_STATUS_RE.match(prefix.lstrip(" >-+"))
     remaining = suffix
     for match in _FINDING_STATUS_RE.finditer(suffix):
       status = match
       remaining = suffix[match.end():]
-    if status and status["status"].upper().split()[0] in _CLOSED_FINDING_STATUSES:
-      if not _TRAILING_FAILURE_RE.search(remaining):
-        continue
+    closed = (
+        (status and status["status"].upper().split()[0] in _CLOSED_FINDING_STATUSES)
+        or _CLOSED_ITEM_PREFIX_RE.search(prefix)
+        or _CLOSED_DESCRIPTION_RE.search(suffix)
+    )
+    if closed and not _TRAILING_FAILURE_RE.search(remaining):
+      continue
+    item_start = (
+        (index == 0 and _FINDING_START_RE.fullmatch(prefix))
+        or (table and not prefix.rsplit("|", 1)[-1].strip())
+        or (_EXPLICIT_ITEM_RE.search(prefix) and re.match(r"\s+(?:issue|defect|finding)\b", suffix, re.I))
+        or (item.group().startswith("(") and not suffix.strip() and _ADVERSE_ITEM_RE.search(prefix))
+    )
+    if not item_start:
+      uncertain = True
+      continue
     label = item.group().strip()
     severity = CRITICAL_FIX_RE.match(label) or item
-    findings.append((severity["tag"].upper(), label))
-  return findings
+    findings.append((severity["tag"].upper(), label, line))
+  return findings, uncertain
 
 
 def _is_pass_verdict(text: str) -> bool:
@@ -336,29 +433,37 @@ def _parse_audit_verdict(
         round_num=round_num,
         raw_text=text or "",
     )
-  lines = [line for line in _strip_code_fences(text).splitlines() if line.strip()]
-  index, verdict = _audit_verdict_line(lines)
-  findings = [
-      (tag, label, line, position)
-      for position, line in enumerate(lines)
-      for tag, label in _open_audit_findings(line)
-  ]
+  lines, payload = _audit_response_parts(text)
+  structured = _structured_audit_findings(payload)
+  if structured is not None:
+    verdict, findings = structured
+    status = "FIX" if findings else "PASS" if verdict == "PASS" else "INCONCLUSIVE"
+  else:
+    index, verdict = _audit_verdict_line(lines)
+    findings = []
+    uncertain = False
+    trailing = False
+    for position, line in enumerate(lines):
+      line_findings, ambiguous = _legacy_audit_findings(line)
+      findings.extend(line_findings)
+      uncertain |= ambiguous
+      trailing |= position > index and bool(line_findings or _TRAILING_FAILURE_RE.search(line))
+    status = "INCONCLUSIVE"
+    if (
+        any(tag in prompts.BLOCKING_SEVERITY_TAGS or tag.startswith("CRITICAL-") for tag, _, _ in findings)
+        or (findings and verdict != "PASS")
+    ):
+      status = "FIX"
+    elif verdict == "PASS" and not (uncertain or trailing):
+      status = "PASS"
   critical = [
-      label for tag, label, _, _ in findings
+      label for tag, label, _ in findings
       if tag in prompts.CRITICAL_SEVERITY_TAGS or tag.startswith("CRITICAL-")
   ]
   blocking = [
-      (tag, label, line) for tag, label, line, _ in findings
+      (tag, label, line) for tag, label, line in findings
       if tag in prompts.BLOCKING_SEVERITY_TAGS or tag.startswith("CRITICAL-")
   ]
-  status = "INCONCLUSIVE"
-  if verdict == "FIX" or blocking or (not verdict and findings):
-    status = "FIX"
-  elif verdict == "PASS" and not (
-      any(position > index for _, _, _, position in findings)
-      or any(_TRAILING_FAILURE_RE.search(line) for line in lines[index + 1:])
-  ):
-    status = "PASS"
   return AuditVerdict(
       status=status,
       completed=True,
@@ -776,8 +881,7 @@ class PhaseAgent(engine.Agent):
     elif self.role_name.startswith("AUDITOR"):
       wrap_prompt = (
           f"{why} Stop calling tools now and output your structured audit"
-          " report ending with `VERDICT: PASS` (only if all checked deliverables"
-          " hold) or `VERDICT: FIX` followed by numbered concrete FIX ITEMS."
+          " report ending with one `hl-verdict` JSON block in the required format."
       )
     else:
       wrap_prompt = (
@@ -1123,7 +1227,7 @@ def scan(scopes, backup=None, require_primary=True):
       link_dir = bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY)
       entries.append([path, "link", mode, [os.readlink(path), link_dir]])
     elif stat.S_ISDIR(st.st_mode):
-      if os.path.basename(path) == "__pycache__":
+      if os.path.basename(path) in ("__pycache__", ".pytest_cache"):
         return
       entries.append([path, "dir", mode, None])
       with os.scandir(path) as children:

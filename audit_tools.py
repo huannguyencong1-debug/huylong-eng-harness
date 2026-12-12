@@ -66,8 +66,8 @@ AUDIT_TOOLS = [
         " profile curves (including IfcCompositeCurve and IfcTrimmedCurve),"
         " complete finite triangle mesh coverage, dual BVH mesh clashes"
         " (deep penetrations > tol plus surface/touching contacts via"
-        " allow_touching=True with verified port/opening touching interfaces"
-        " separated) with bounding-box checks for missed coincident runs,"
+        " allow_touching=True with verified interfaces and gravity-supported"
+        " contacts separated) with bounding-box checks for missed coincident runs,"
         " global-and-local stacked-run vertical clearance,"
         " per-storey world FFL clear-height & plenum checks, and IFC4/IFC2X3"
         " sprinkler obstruction clearance. Note: generator_script re-execution"
@@ -553,12 +553,18 @@ def audit_register_rows(
       r"(?:section|clause|article|table|note|part|para(?:graph)?|item|§)\s+$",
       re.I,
   )
-  unit_after_re = re.compile(
-      r"^[ \t]*(?:(?:m|mm|cm|km|ft|in|yd|psi|psf|ksi|kip|kips|kn|mpa|gpa|pa|mph|"
-      r"v|kv|a|ma|w|kw|mw|kva|hz|gpm|cfm|lb|lbs|kg|ton|tons|s|sec|min|hr|deg)\b|[%°])",
-      re.I,
+  unit_symbol = (
+      r"(?:m|mm|cm|km|ft|in|yd|psi|psf|ksi|kip|kips|kn|mpa|gpa|pa|mph|"
+      r"v|kv|a|ma|w|kw|mw|kva|hz|gpm|cfm|lb|lbs|kg|ton|tons|s|sec|min|hr|deg)\b"
   )
-  unit_like_title_re = re.compile(r"^[ \t]+(?:in-place\b|[ws]-shapes?\b|a/e\b|min\.[ \t]+[a-z])", re.I)
+  unit_after_re = re.compile(rf"^[ \t]*(?:[%°]|{unit_symbol}(?:/{unit_symbol})?\.?)", re.I)
+  # The suffix distinguishes a unit in a measurement from a word in a heading.
+  measurement_suffix_re = re.compile(
+      r"^[ \t]*(?:$|[\d.,;:()\]!?+\u00b1\u2212]|[-/][ \t]*\d|"
+      r"-?(?:min(?:imum)?|max(?:imum)?|clear|thick|wide|high|deep|long|nominal|typical|"
+      r"width|height|length|depth|diameter|thickness|o\.c|shall|must|at|of|and|or|to|"
+      r"per|from|with|without|between|above|below|under|over|before|after)\b)"
+  )
   page_marker_re = re.compile(r"\[p\.\d+\]", re.I)
 
   for idx, row in enumerate(rows, 1):
@@ -745,11 +751,14 @@ def audit_register_rows(
               line_prefix = doc_txt[doc_txt.rfind("\n", 0, st_i) + 1 : st_i].strip()
               line_start = not line_prefix or bool(page_marker_re.fullmatch(line_prefix))
               before_snip = doc_txt[max(0, st_i - 24) : st_i]
-              after_snip = doc_txt[en_i : en_i + 32]
+              after_snip = doc_txt[en_i : en_i + 64].partition("\n")[0].rstrip("\r")
               has_kw = bool(clause_kw_before_re.search(before_snip))
-              has_unit = bool(unit_after_re.match(after_snip))
-              title = line_start and bool(unit_like_title_re.match(after_snip))
-              if (line_start or has_kw) and (not has_unit or title):
+              unit = unit_after_re.match(after_snip)
+              is_measurement = unit is not None and (
+                  unit.group().strip() in ("%", "°")
+                  or bool(measurement_suffix_re.match(after_snip[unit.end():]))
+              )
+              if (line_start or has_kw) and not is_measurement:
                 strong_pos.append((0 if line_start else 1, st_i))
             if strong_pos:
               all_found_positions.extend(strong_pos)
@@ -1314,22 +1323,46 @@ def snapshot_confined_file(raw_path: str, allowed_root_raw, dst_path: Path, *, h
 # ---------------------------------------------------------------------------
 
 _XLSX_LIVE_SCRIPT = _COMMON_PAYLOAD_HELPERS + r"""
-import math, shutil, subprocess, tempfile, time, xml.etree.ElementTree as _ET, zipfile as _zf
+import math, shutil, signal, subprocess, tempfile, time, xml.etree.ElementTree as _ET, zipfile as _zf
+from bisect import bisect_right
 from collections import defaultdict
 
 cfg = json.loads(sys.argv[1])
 allowed_root_raw = cfg.get("allowed_root")
 src_raw = cfg["path"]
 req_live = bool(cfg.get("require_live_formulas", True))
-budget_sec = float(cfg.get("budget_sec", 150.0))
-deadline = time.monotonic() + max(20.0, budget_sec)
+budget_sec = min(150.0, max(20.0, float(cfg.get("budget_sec", 145.0))))
+deadline = time.monotonic() + budget_sec
+has_alarm = hasattr(signal, "setitimer")
+
+
+def finish_xlsx(result):
+  if has_alarm:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+  emit(result)
+  sys.stdout.flush()
+
+
+def xlsx_time_expired(_signum, _frame):
+  finish_xlsx({
+      "status": "timed_out",
+      "issues": [],
+      "propagates": None,
+      "tool_errors": ["Workbook inspection exceeded its time budget"],
+  })
+  sys.exit(0)
+
+# Bound workbook loading, saving and scanning as well as LibreOffice calls in the container.
+if has_alarm:
+  signal.signal(signal.SIGALRM, xlsx_time_expired)
+  signal.setitimer(signal.ITIMER_REAL, budget_sec)
 
 try:
     import openpyxl
     from openpyxl.utils import column_index_from_string as _col_idx
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 except ImportError as exc:
-    emit({"status": "error", "error": f"openpyxl unavailable: {exc}"})
+    finish_xlsx({"status": "error", "error": f"openpyxl unavailable: {exc}"})
     sys.exit(0)
 
 try:
@@ -1354,6 +1387,9 @@ RATE_QTY_RE = re.compile(
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
 TOTAL_LABEL_RE = re.compile(r"(?:grand\s+total|sub\s*total|total)\s*[:=-]?", re.I)
+TOTAL_SUM_RE = re.compile(
+    r"=\s*SUM\(\s*\$?([A-Z]{1,3})\$?([1-9]\d*)\s*:\s*\$?\1\$?([1-9]\d*)\s*\)", re.I,
+)
 # TODAY() is deterministic within a run and is handled by the unperturbed control pass.
 NONDET_VOLATILE_RE = re.compile(r"\b(?:RAND|RANDBETWEEN|NOW)\s*\(", re.I)
 _CELL_COORD_RE = re.compile(r"^\$?([A-Z]{1,3})\$?(\d+)$", re.I)
@@ -1436,23 +1472,26 @@ def _parse_coord_rc(coord: str):
     if not m:
         return None
     try:
-        return (_col_idx(m.group(1).upper()), int(m.group(2)))
+        col, row = _col_idx(m.group(1).upper()), int(m.group(2))
+        return (col, row) if 1 <= col <= 16384 and 1 <= row <= 1048576 else None
     except Exception:
         return None
 
 def _formula_dependencies(text, cur_sheet, sheet_keys):
   refs = []
   unknown = False
+  conditional = False
   if _FormulaTokenizer is None or not text.startswith("="):
-    return refs, True
+    return refs, True, conditional
   try:
     tokens = _FormulaTokenizer(text).items
   except Exception:
-    return refs, True
+    return refs, True, conditional
   for token in tokens:
     if token.type == "FUNC" and token.subtype == "OPEN":
       name = token.value[:-1].rsplit(".", 1)[-1].upper()
-      unknown |= name in ("INDEX", "INDIRECT", "OFFSET")
+      unknown |= name in ("INDIRECT", "OFFSET")
+      conditional |= name in ("INDEX", "VLOOKUP", "HLOOKUP", "XLOOKUP")
     if (token.type, token.subtype) != ("OPERAND", "RANGE"):
       continue
     name, sep, ref = token.value.rpartition("!")
@@ -1464,12 +1503,17 @@ def _formula_dependencies(text, cur_sheet, sheet_keys):
     ref = ref.replace("$", "").upper()
     first, delim, last = ref.partition(":")
     start, end = _parse_coord_rc(first), _parse_coord_rc(last) if delim else None
+    if delim and start is None and end is None:
+      if re.fullmatch(r"[A-Z]{1,3}:[A-Z]{1,3}", ref):
+        start, end = _parse_coord_rc(first + "1"), _parse_coord_rc(last + "1048576")
+      elif first.isdecimal() and last.isdecimal():
+        start, end = _parse_coord_rc("A" + first), _parse_coord_rc("XFD" + last)
     if sheet not in sheet_keys or start is None or (delim and end is None):
-      # Defined names, full rows or columns, table refs and external links may hide dependencies.
+      # Defined names, table references and external links may hide dependencies.
       unknown = True
       continue
     refs.append((sheet, first, start, end))
-  return refs, unknown
+  return refs, unknown, conditional
 
 def _range_blocks(start, end):
   # Split an inclusive interval into aligned power-of-two blocks.
@@ -1488,15 +1532,18 @@ def compute_transitive_volatile(orig_formulas, seed_coords, sheet_names, stop_at
   direct = defaultdict(list)
   ranges = defaultdict(dict)
   opaque = set()
+  conditional_refs = set()
   indexed = 0
   edge_limit = 750000
   for dst, text in orig_formulas.items():
     if time.monotonic() >= stop_at:
       return set(seed_coords), set(), False
-    refs, unknown = _formula_dependencies(text, dst[0].casefold(), sheet_keys)
+    refs, unknown, conditional = _formula_dependencies(text, dst[0].casefold(), sheet_keys)
     if unknown:
       opaque.add(dst)
       continue
+    if conditional:
+      conditional_refs.add(dst)
     for sheet, coord, start, end in refs:
       if end is None:
         direct[(sheet, coord)].append(dst)
@@ -1513,7 +1560,7 @@ def compute_transitive_volatile(orig_formulas, seed_coords, sheet_names, stop_at
             blocks = ranges[sheet].setdefault((width, height), {})
             blocks.setdefault((col, row), []).append(dst)
 
-  def walk(seeds, seen):
+  def walk(seeds, seen, *, include_conditional):
     queue = list(seeds - seen)
     seen.update(queue)
     while queue:
@@ -1530,15 +1577,18 @@ def compute_transitive_volatile(orig_formulas, seed_coords, sheet_names, stop_at
       for bucket in buckets:
         for dst in bucket:
           if dst not in seen:
+            if not include_conditional and dst in conditional_refs:
+              opaque.add(dst)
+              continue
             seen.add(dst)
             queue.append(dst)
     return True
 
   known = set()
-  if not walk(seed_coords, known):
+  if not walk(seed_coords, known, include_conditional=False):
     return known, set(), False
   affected = set(known)
-  complete = walk(opaque, affected)
+  complete = walk(opaque, affected, include_conditional=True)
   return affected, affected - known, complete
 
 def is_number(value):
@@ -1607,18 +1657,19 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
     snap_xlsx = tmp_p / "delivered.xlsx"
     real_src, src_sha, _, _, snap_err = snapshot_confined_file(src_raw, allowed_root_raw, snap_xlsx)
     if snap_err:
-        emit({"status": "error", "error": snap_err})
+        finish_xlsx({"status": "error", "error": snap_err})
         sys.exit(0)
 
     try:
         wb_of = openpyxl.load_workbook(snap_xlsx, data_only=False)
         wb_ov = openpyxl.load_workbook(snap_xlsx, data_only=True)
     except Exception as exc:
-        emit({"status": "error", "error": f"openpyxl load failed: {exc}"})
+        finish_xlsx({"status": "error", "error": f"openpyxl load failed: {exc}"})
         sys.exit(0)
 
     orig_empty_str_cached = cached_empty_str_coords(snap_xlsx)
     orig_formulas = {}
+    total_ranges = defaultdict(lambda: defaultdict(list))
     nondet_volatile_coords = set()
     disk_uncached = 0
     chartsheets = []
@@ -1632,6 +1683,18 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                 if is_formula_cell(cf):
                     ftxt = formula_text(cf)
                     orig_formulas[(s, cf.coordinate)] = ftxt
+                    match = TOTAL_SUM_RE.fullmatch(ftxt)
+                    if match and match[1].upper() == cf.column_letter:
+                        first, last = sorted((int(match[2]), int(match[3])))
+                        if last == cf.row - 1 and any(
+                            isinstance(cell.value, str) and TOTAL_LABEL_RE.fullmatch(cell.value.strip())
+                            for cell in row_f if cell is not cf
+                        ):
+                            # Merge overlapping or adjacent result ranges in row order.
+                            intervals = total_ranges[s][cf.column]
+                            while intervals and first <= intervals[-1][1] + 1:
+                                first = min(first, intervals.pop()[0])
+                            intervals.append((first, last))
                     if NONDET_VOLATILE_RE.search(ftxt):
                         nondet_volatile_coords.add((s, cf.coordinate))
                     if is_formula_uncached(cv, s, cf.coordinate, orig_empty_str_cached):
@@ -1727,6 +1790,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                 if isinstance(val, str) and val.strip() and not is_formula_cell(ws_of.cell(hr, c)):
                     hdrs[c] = (hdrs.get(c, "") + " " + val.strip()).strip()
         s_inputs = []
+        sheet_total_ranges = total_ranges.get(s, {})
         for row_f in ws_of.iter_rows(max_col=min(ws_of.max_column or 1, 200)):
             labels = [c.value.strip() for c in row_f[:3] if isinstance(c.value, str) and not is_formula_cell(c)]
             total_label = any(TOTAL_LABEL_RE.fullmatch(label) for label in labels)
@@ -1743,7 +1807,13 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                     hdr = hdrs.get(cf.column, "")
                     above = ws_of.cell(cf.row - 1, cf.column) if cf.row > 1 else None
                     left = row_f[cf.column - 2] if cf.column > 1 else None
-                    if cf.row > 1 and is_static_total(above, left, total_hint or bool(CALC_COL_RE.search(hdr)), total_label):
+                    intervals = sheet_total_ranges.get(cf.column, ())
+                    index = bisect_right(intervals, cf.row, key=lambda span: span[0]) - 1 if intervals else -1
+                    in_total_range = index >= 0 and cf.row <= intervals[index][1]
+                    if in_total_range or (
+                        cf.row > 1
+                        and is_static_total(above, left, total_hint or bool(CALC_COL_RE.search(hdr)), total_label)
+                    ):
                         hardcoded.append(f"{s}!{coord} (hdr={hdr[:30]!r}, val={fv})")
                     elif SKIP_INPUT_RE.search(hdr):
                         skipped_input_counts["header_skipped"] += 1
@@ -1847,6 +1917,8 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                     "new_errors_on_perturb": len(new_errs),
                     "propagates": ok_prop,
                 }
+                if ok_prop is None:
+                    sheet_prop[s]["reason"] = "opaque_volatile_dependency"
                 if ok_prop:
                     any_prop = True
             except Exception as exc:
@@ -1856,6 +1928,8 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                 untested_sheets.append(s)
             finally:
                 shutil.rmtree(pdir, ignore_errors=True)
+        if any(info.get("reason") == "opaque_volatile_dependency" for info in sheet_prop.values()):
+            tool_errors.append("opaque_volatile_dependency")
         non_prop_sheets = sorted(s for s, info in sheet_prop.items() if info["propagates"] is False)
         dead_sheets = [
             s for s in non_prop_sheets
@@ -1947,7 +2021,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         "skipped_input_counts": skipped_input_counts,
         "sheet_propagation": sheet_prop,
     }
-    emit(out)
+    finish_xlsx(out)
 """
 
 _IFC_3D_WORKER = _COMMON_PAYLOAD_HELPERS + r"""
@@ -2417,6 +2491,19 @@ if __name__ == "__main__":
                             "is_dist": is_dist,
                             "is_building": not is_dist and (e.is_a("IfcBuildingElement") or e.is_a("IfcBuiltElement")),
                             "is_structural": any(e.is_a(cls) for cls in STRUCT_OBS),
+                            "can_support": any(e.is_a(cls) for cls in ("IfcSlab", "IfcBeam", "IfcMember", "IfcFooting"))
+                            or (
+                                e.is_a("IfcCovering")
+                                and (
+                                    e.PredefinedType == "FLOORING"
+                                    or (
+                                        e.PredefinedType in (None, "NOTDEFINED")
+                                        and getattr(etype, "PredefinedType", None) == "FLOORING"
+                                    )
+                                )
+                            ),
+                            "can_rest": e.is_a("IfcFurnishingElement")
+                            or (e.is_a("IfcDistributionElement") and not e.is_a("IfcFlowSegment")),
                             "is_segment": e.is_a("IfcFlowSegment") and not is_amb_dist,
                             "is_sprinkler": is_sp,
                             "defl_assumed": defl_assumed,
@@ -2561,7 +2648,16 @@ if __name__ == "__main__":
             info["clash_type"] = "pierce"
         info["overlap_depth_mm"] = round(depth, 2)
     pen_pairs.update(_coincident_candidates())
-    touch_design, structural_contacts = {}, {}
+    def _rests_on(upper, lower):
+        gap = upper["lo"][2] - lower["hi"][2]
+        return (
+            upper["can_rest"] and lower["can_support"]
+            and -tol_mm <= gap <= 1e-6
+            and lower["lo"][2] < upper["lo"][2]
+            and lower["hi"][2] < upper["hi"][2]
+        )
+
+    touch_design, structural_contacts, supported_contacts = {}, {}, {}
     iface_touch_excluded = 0
     for key, info in col_pairs.items():
         if key in pen_pairs:
@@ -2575,6 +2671,8 @@ if __name__ == "__main__":
             continue
         if depth <= tol_mm and key in interface_touch_pairs:
             iface_touch_excluded += 1
+        elif axis == 2 and min(overlap[:2]) > 1e-6 and (_rests_on(a, b) or _rests_on(b, a)):
+            supported_contacts[key] = info
         elif 1e-6 < depth <= tol_mm:
             continue
         elif depth <= 1e-6 and a["is_building"] and b["is_building"]:
@@ -2618,8 +2716,9 @@ if __name__ == "__main__":
             if efl is not None and m["lo"][2] <= efl + 50.0 and m["hi"][2] >= efl + clear_h:
                 vertical_ids.add(m["id"])
 
-    # Spatial-indexed stacked-run vertical clearance checks local and global pairs.
-    runs = [m for m in dist_elems if stack_h is not None and m["id"] not in vertical_ids]
+    # Check the gaps between horizontal runs. Vertical drops still occupy
+    # the clear-height band, but do not create stacked-run violations.
+    runs = [m for m in dist_elems if stack_h is not None and m["id"] not in vertical_aligned_ids]
     cell_sz = 2000.0
     grid = defaultdict(list)
     global_idxs = []
@@ -2854,6 +2953,8 @@ if __name__ == "__main__":
         "bvh_touching_examples": [fmt_pair(i, j, touch_design[(i, j)]) for i, j in touch_sorted[:25]],
         "bvh_touching_omitted_count": max(0, len(touch_sorted) - 25),
         "interface_touch_excluded_count": iface_touch_excluded,
+        "supported_contacts_count": len(supported_contacts),
+        "supported_contacts": [fmt_pair(i, j, supported_contacts[(i, j)]) for i, j in sorted(supported_contacts)[:20]],
         "structural_contacts_count": len(structural_contacts),
         "structural_contacts": [fmt_pair(i, j, structural_contacts[(i, j)]) for i, j in sorted(structural_contacts)[:20]],
         "headroom_complete": headroom_complete,
@@ -3088,7 +3189,11 @@ if root_err:
     sys.exit(0)
 root = Path(root_real)
 
-SKIP_DIRS = {"output", "artifacts", ".git", "__pycache__", "node_modules", ".venv", "venv"}
+SKIP_DIRS = {
+    "output", "artifacts", ".git", "__pycache__", ".pytest_cache", ".vscode",
+    ".idea", ".ipynb_checkpoints", ".cache", ".mypy_cache", ".ruff_cache",
+    ".tox", "node_modules", ".venv", "venv",
+}
 METADATA_FILES = {".gitkeep", ".gitignore", ".gitattributes", ".ds_store", ".keep"}
 ARCHIVE_PATH_RE = re.compile(
     r"(?:^|/)(?:archive|superseded|cancelled|withdrawn|preliminary|old|obsolete)(?:/|$)",
@@ -3486,7 +3591,7 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
             break
         visited_dirs.add(os.path.normcase(dirpath))
         kept_dirs = []
-        for d in sorted(dirnames):
+        for d in sorted(dirnames, key=lambda name: (name.startswith("."), name)):
             total_entries_seen += 1
             if total_entries_seen > 5000:
                 cap_hit = True
@@ -3596,7 +3701,7 @@ with _c_tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_corpus_") as _ctmp
                 status = "ACTIVE"
 
             if status in ("ACTIVE", "LIBRARY_STD"):
-                active_texts[rel] = txt.lower()
+                active_texts[rel] = txt
                 if est != "ok":
                     incomplete_active_docs.add(rel)
             elif status == "ARCHIVE_SUPERSEDED":
@@ -3948,7 +4053,6 @@ async def run_audit_tool(
               "path": resolved,
               "allowed_root": workdir,
               "require_live_formulas": req_live,
-              "budget_sec": 155.0,
           },
       )
       return await agent.bash(cmd, timeout_sec=180)

@@ -1479,8 +1479,8 @@ class TestPhaseAgentAndServe(unittest.TestCase):
     self.assertIn("(-sin(az), -cos(az), 0)", prompts.ENGINEER_SYSTEM)
 
     self.assertIn("Independent Clean-Room Verification", prompts.AUDITOR_SYSTEM)
-    self.assertIn("VERDICT: PASS", prompts.AUDITOR_SYSTEM)
-    self.assertIn("VERDICT: FIX", prompts.AUDITOR_SYSTEM)
+    self.assertIn("```hl-verdict", prompts.AUDITOR_SYSTEM)
+    self.assertIn('"verdict":"FIX"', prompts.AUDITOR_SYSTEM)
     self.assertIn("Lens A", prompts.AUDITOR_SYSTEM)
     self.assertIn("Lens B", prompts.AUDITOR_SYSTEM)
     self.assertIn("[CRITICAL-FORENSIC]", prompts.AUDITOR_SYSTEM)
@@ -2584,6 +2584,15 @@ def _eval_formula(sh, ftxt):
         return random.random()
     if up == "NOW()":
         return 42000.0
+    m = re.fullmatch(
+        r"([A-Z]+\d+)\*VLOOKUP\(([A-Z]+\d+),([A-Za-z0-9_]+)!A:B,2,FALSE(?:\(\))?\)", body, re.I,
+    )
+    if m:
+        qty, key, table = m.groups()
+        for r in range(2, wb[table].max_row + 1):
+            if _get(table, f"A{r}") == _get(sh, key):
+                return float(_get(sh, qty)) * float(_get(table, f"B{r}"))
+        return ("#N/A", "e")
     if up == "1/0":
         return ("#DIV/0!", "e")
     if up == "BADFUNC(1)":
@@ -3588,39 +3597,52 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
     self.assertEqual(len(bad["xref_issues"]), 1)
 
   def test_X09_xlsx_twenty_thousand_running_totals_with_now(self) -> None:
-    import openpyxl
-    import subprocess
-    import time
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from openpyxl.formula import Tokenizer
+    from openpyxl.utils import column_index_from_string
 
-    with tempfile.TemporaryDirectory() as tmp:
-      root = pathlib.Path(tmp)
-      bin_dir = root / "bin"
-      bin_dir.mkdir()
-      recalc = _make_fake_lo_shim(bin_dir, mode="single_pass")
-      wb = openpyxl.Workbook(write_only=True)
-      rates = wb.create_sheet("Rates")
-      rates.append(["Item", "Rate"])
-      rates.append(["A", 120.0])
-      takeoff = wb.create_sheet("Takeoff")
-      takeoff.append(["Item", "Qty", "Length", "Amount", "Running total", "Report time"])
-      takeoff.append(["Header", None, None, None, None, "=NOW()"])
-      for i in range(3, 20003):
-        takeoff.append(["A", 1 + i % 17, 1.5 + i % 9, f"=B{i}*C{i}*Rates!$B$2", f"=SUM($D$3:D{i})"])
-      raw = root / "long.xlsx"
-      wb.save(raw)
-      cached = root / "cached"
-      subprocess.run([str(recalc), "--outdir", str(cached), str(raw)], check=True, timeout=45)
-      start = time.monotonic()
-      result = _run_embedded_script(
-          audit_tools._XLSX_LIVE_SCRIPT,
-          {"allowed_root": str(root), "path": str(cached / raw.name)},
-          env_override={"PATH": str(bin_dir)}, timeout=59,
-      )
-      self.assertLess(time.monotonic() - start, 60)
-      self.assertEqual(result["status"], "ok", result)
-      self.assertEqual(result["formula_count"], 40001)
-      self.assertEqual(result["volatile_or_unstable_formula_count"], 1)
-      self.assertIs(result["propagates"], True)
+    source = audit_tools._XLSX_LIVE_SCRIPT
+    filename = "<xlsx dependency index>"
+    coord_re = source[source.index("_CELL_COORD_RE ="):source.index("def is_formula_cell")]
+    helpers = source[source.index("def _parse_coord_rc"):source.index("def is_number")]
+    namespace = {
+        "re": re, "_col_idx": column_index_from_string, "_FormulaTokenizer": Tokenizer,
+        "defaultdict": defaultdict, "time": SimpleNamespace(monotonic=lambda: 0),
+    }
+    exec(compile(coord_re + helpers, filename, "exec"), namespace)
+    compute = namespace["compute_transitive_volatile"]
+
+    def count_steps(rows):
+      seeds = {("Takeoff", "D2"), ("Takeoff", "F2")}
+      formulas = {key: "=NOW()" for key in seeds}
+      for r in range(3, rows + 3):
+        formulas[("Takeoff", f"E{r}")] = f"=SUM($D$2:D{r})"
+        formulas[("Takeoff", f"H{r}")] = f"=SUM($G$3:G{r})"
+      steps = 0
+
+      def trace(frame, event, _arg):
+        nonlocal steps
+        if frame.f_code.co_filename != filename:
+          return None
+        if event == "line":
+          steps += 1
+        return trace
+
+      previous_trace = sys.gettrace()
+      try:
+        sys.settrace(trace)
+        affected, uncertain, complete = compute(formulas, seeds, ["Takeoff"], 1)
+      finally:
+        sys.settrace(previous_trace)
+      self.assertTrue(complete)
+      self.assertFalse(uncertain)
+      self.assertEqual(affected, seeds | {("Takeoff", f"E{r}") for r in range(3, rows + 3)})
+      return steps
+
+    small, large = count_steps(10000), count_steps(20000)
+    self.assertGreater(small, 0)
+    self.assertLess(large, 2.5 * small)
 
   def test_X09_volatile_range_reaches_transitive_dependents(self) -> None:
     import openpyxl
@@ -3711,6 +3733,47 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
             )
             self.assertEqual(result["status"], "ok" if proven else "incomplete", result)
             self.assertIs(result["propagates"], True if proven else None)
+            if not proven:
+              self.assertIn("opaque_volatile_dependency", result["tool_errors"])
+
+  def test_Y05_xlsx_lookup_depends_on_volatile_cells_in_its_range_only(self) -> None:
+    import openpyxl
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      recalc = _make_fake_lo_shim(bin_dir, mode="perturb_value_change")
+      for volatile in ("absent", "isolated", "lookup"):
+        with self.subTest(volatile=volatile):
+          wb = openpyxl.Workbook()
+          rates = wb.active
+          rates.title = "Rates"
+          rates.append(["Item", "Rate"])
+          rates.append(["A", "=RAND()" if volatile == "lookup" else 120])
+          takeoff = wb.create_sheet("Takeoff")
+          takeoff.append(["Item", "Qty", "Amount"])
+          takeoff.append(["A", 10, "=B2*VLOOKUP(A2,Rates!A:B,2,FALSE())"])
+          if volatile == "isolated":
+            takeoff["F2"] = "=NOW()"
+          raw = root / f"lookup_{volatile}.xlsx"
+          wb.save(raw)
+          cached = root / "cached"
+          subprocess.run([str(recalc), "--outdir", str(cached), str(raw)], check=True)
+          result = _run_embedded_script(
+              audit_tools._XLSX_LIVE_SCRIPT,
+              {"allowed_root": str(root), "path": str(cached / raw.name)},
+              env_override={"PATH": str(bin_dir)},
+          )
+          if volatile == "lookup":
+            self.assertEqual(result["status"], "incomplete", result)
+            self.assertIsNone(result["propagates"])
+            self.assertIn("opaque_volatile_dependency", result["tool_errors"])
+          else:
+            self.assertEqual(result["status"], "ok", result)
+            self.assertIs(result["propagates"], True)
+            self.assertEqual(result["volatile_or_unstable_formula_count"], int(volatile == "isolated"))
 
   def test_X11_xlsx_perturbation_failure_is_a_tool_error(self) -> None:
     import openpyxl
@@ -3742,6 +3805,47 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
       self.assertEqual(broken["non_propagating_sheets"], [])
       self.assertEqual(broken["untested_sheets"], ["Takeoff"])
       self.assertIsNone(broken["propagates"])
+
+  def test_Y11_xlsx_budget_caps_and_emits_timeout_json(self) -> None:
+    import io
+    import time
+    from types import SimpleNamespace
+
+    payload = audit_tools._XLSX_LIVE_SCRIPT.removeprefix(audit_tools._COMMON_PAYLOAD_HELPERS)
+    prelude = payload.split("\ntry:\n    import openpyxl", 1)[0]
+    for requested, limit in ((None, 145.0), (25.0, 25.0), (155.0, 150.0)):
+      with self.subTest(requested=requested):
+        cfg = {"path": "workbook.xlsx"}
+        if requested is not None:
+          cfg["budget_sec"] = requested
+        alarms, callbacks = [], {}
+        signal = SimpleNamespace(
+            SIGALRM=14, ITIMER_REAL=0, signal=callbacks.__setitem__,
+            setitimer=lambda _timer, timeout: alarms.append(timeout),
+        )
+        output = io.StringIO()
+        namespace = {"json": json, "sys": sys, "emit": lambda result: print(json.dumps(result))}
+        with (
+            mock.patch.dict(sys.modules, {"signal": signal}),
+            mock.patch.object(sys, "argv", ["audit", json.dumps(cfg)]),
+            mock.patch.object(sys, "stdout", output),
+            mock.patch.object(time, "monotonic", return_value=1000),
+        ):
+          exec(prelude, namespace)
+          self.assertEqual(namespace["deadline"], 1000 + limit)
+          self.assertEqual(alarms, [limit])
+          if requested is None:
+            namespace["finish_xlsx"]({"status": "ok"})
+            self.assertEqual(json.loads(output.getvalue()), {"status": "ok"})
+          else:
+            with self.assertRaises(SystemExit) as expired:
+              callbacks[signal.SIGALRM](signal.SIGALRM, None)
+            self.assertEqual(expired.exception.code, 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["status"], "timed_out")
+            self.assertIsNone(result["propagates"])
+            self.assertTrue(result["tool_errors"])
+          self.assertEqual(alarms, [limit, 0])
 
   def test_X15_xlsx_total_named_input_and_static_result(self) -> None:
     import openpyxl
@@ -3777,6 +3881,40 @@ class TestV35CouncilRound1BehavioralFixes(unittest.TestCase):
           self.assertEqual(result["hardcoded_total_count"], int(static_total), result)
           self.assertEqual(result["status"], "issues_found" if static_total else "ok", result)
           self.assertTrue(result["propagates"])
+
+  def test_Y04_xlsx_static_amounts_do_not_prove_sum_propagation(self) -> None:
+    import openpyxl
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      recalc = _make_fake_lo_shim(bin_dir)
+      for static in (False, True):
+        with self.subTest(static=static):
+          wb = openpyxl.Workbook()
+          sheet = wb.active
+          sheet.title = "Takeoff"
+          sheet.append(["Item", "Qty", "Rate", "Amount"])
+          for r, (qty, rate) in enumerate(((10, 5.5), (3, 2), (4, 1.5)), start=2):
+            sheet.append([str(r), qty, rate, qty * rate if static else f"=B{r}*C{r}"])
+          sheet.append(["Total", None, None, "=SUM($D$2:$D$4)"])
+          raw = root / f"amount_{static}.xlsx"
+          wb.save(raw)
+          cached = root / "cached"
+          subprocess.run([str(recalc), "--outdir", str(cached), str(raw)], check=True)
+          result = _run_embedded_script(
+              audit_tools._XLSX_LIVE_SCRIPT,
+              {"allowed_root": str(root), "path": str(cached / raw.name)},
+              env_override={"PATH": str(bin_dir)},
+          )
+          self.assertEqual(result["status"], "issues_found" if static else "ok", result)
+          self.assertEqual(result["hardcoded_total_count"], 3 if static else 0)
+          self.assertIs(result["propagates"], not static)
+          if static:
+            self.assertIn("hardcoded_totals_found", result["issues"])
+            self.assertEqual(result["sheet_propagation"]["Takeoff"]["perturbed_inputs"], 6)
 
   def test_X12_csi_correct_titles_in_uppercase_prose(self) -> None:
     toc = {
@@ -5086,8 +5224,6 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
         self.assertTrue(bool(os.stat(run_sh).st_mode & 0o111), "run.sh lost executable permission after restore!")
 
   def test_W07_UV1_07_stream_keeps_completed_turn_on_api_connection_error(self) -> None:
-    from httpx import Request
-
     class _FakeChunk:
       def __init__(self, text=None, finish=None):
         self.usage = None
@@ -5100,7 +5236,7 @@ class TestV35Dot2ResidualsAndUv1Fixes(unittest.TestCase):
         yield _FakeChunk(finish="stop")
       raise engine.openai.APIConnectionError(
           message="connection dropped",
-          request=Request("POST", "https://example.invalid/v1/chat/completions"),
+          request=types.SimpleNamespace(headers={}),
       )
 
     async def _replayed_stream():
@@ -5614,7 +5750,7 @@ class TestIfcLive(unittest.TestCase):
           unit="METRE",
           storeys=[("L1", 0.0)],
           elements=[
-              # Low pipe at 2000 mm (< 2600 mm clear_h)
+              # Low pipe at 2000 mm (< 2450 mm clear_h)
               {"cls": "IfcFlowSegment", "name": "S0_low", "lo_mm": (0, 0, 2000), "hi_mm": (3000, 150, 2150), "storey_idx": 0, "type_cls": "IfcPipeSegmentType", "type_predefined": "RIGIDSEGMENT"},
               # Stacked pair: 200 mm gap (< 300 mm stack_h)
               {"cls": "IfcFlowSegment", "name": "ST_a", "lo_mm": (0, 2000, 3000), "hi_mm": (3000, 2200, 3150), "storey_idx": 0, "type_cls": "IfcDuctSegmentType", "type_predefined": "RIGIDSEGMENT"},
@@ -5629,7 +5765,7 @@ class TestIfcLive(unittest.TestCase):
           {
               "allowed_root": str(tp),
               "ifc_path": str(ifc_2x3),
-              "clear_height_min_mm": 2600.0,
+              "clear_height_min_mm": 2450.0,
               "stack_headroom_min_mm": 300.0,
           },
       )
@@ -5675,7 +5811,7 @@ class TestIfcLive(unittest.TestCase):
       self.assertEqual(verdict_s, "PASS", f"Site model failed K05 contract: {verdict_s}, {issues_s}")
       rep_with_datum = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(site_ifc), "ffl_mm": 0, "clear_height_min_mm": 2600},
+          {"allowed_root": str(tp), "ifc_path": str(site_ifc), "ffl_mm": 0, "clear_height_min_mm": 2450},
       )
       self.assertEqual(rep_with_datum["clear_height_band_count"], 0)
       self.assertEqual(rep_with_datum["datum_complete"], "not_applicable")
@@ -5692,7 +5828,7 @@ class TestIfcLive(unittest.TestCase):
       )
       rep_r = _run_embedded_script(
           audit_tools._IFC_3D_SCRIPT,
-          {"allowed_root": str(tp), "ifc_path": str(riser_ifc), "clear_height_min_mm": 2600.0},
+          {"allowed_root": str(tp), "ifc_path": str(riser_ifc), "clear_height_min_mm": 2450.0},
       )
       self.assertEqual(rep_r["clear_height_band_count"], 0, f"Vertical riser falsely flagged: {rep_r}")
       self.assertGreaterEqual(rep_r.get("vertical_runs_count", 0), 1)
@@ -5784,7 +5920,7 @@ class TestIfcLive(unittest.TestCase):
           _build_ifc_box_model(path, storeys=[("Level 1", 0)], elements=compliant + failures)
           report = _run_embedded_script(
               audit_tools._IFC_3D_SCRIPT,
-              {"allowed_root": tmp, "ifc_path": str(path), "clear_height_min_mm": 2600},
+              {"allowed_root": tmp, "ifc_path": str(path), "clear_height_min_mm": 2450},
           )
           self.assertEqual(self._eval_k05_contract(report)[0], "FAIL" if failures else "PASS", report)
           self.assertEqual({v.split(":")[-1] for v in report["vertical_runs"]}, {"FloorRiser"})
@@ -5816,6 +5952,66 @@ class TestIfcLive(unittest.TestCase):
           self.assertEqual(report["bvh_touching_collision_count"], int(contact), report)
           if contact:
             self.assertEqual(report["bvh_touching_by_class_pair"], {"IfcPipeSegment x IfcWall": 1})
+
+  def test_Y02_only_horizontal_runs_count_for_stacking(self) -> None:
+    services = [
+        {"cls": "IfcPipeSegment", "name": "Main", "lo_mm": (0, 100, 3000), "hi_mm": (4000, 350, 3200)},
+        {"cls": "IfcPipeSegment", "name": "Drop", "lo_mm": (300, 150, 2700), "hi_mm": (450, 300, 3000)},
+    ]
+    upper = {"cls": "IfcPipeSegment", "name": "Upper", "lo_mm": (1000, 175, 3300), "hi_mm": (4000, 325, 3450)}
+    with tempfile.TemporaryDirectory() as tmp:
+      path = pathlib.Path(tmp) / "stacked_runs.ifc"
+      for include_upper in (False, True):
+        for clear_height in ({}, {"clear_height_min_mm": 2450}):
+          with self.subTest(include_upper=include_upper, clear_height=clear_height):
+            _build_ifc_box_model(
+                path, storeys=[("Level 1", 0)], elements=services + ([upper] if include_upper else []),
+            )
+            report = _run_embedded_script(
+                audit_tools._IFC_3D_SCRIPT,
+                {"allowed_root": tmp, "ifc_path": str(path), "stack_headroom_min_mm": 250, **clear_height},
+            )
+            self.assertEqual(report["clear_height_band_count"], 0, report)
+            self.assertEqual(report["stacked_headroom_violation_count"], int(include_upper), report)
+            if include_upper:
+              violation = report["stacked_headroom_violations"][0]
+              self.assertTrue(violation["lower"].endswith(":Main"), violation)
+              self.assertTrue(violation["upper"].endswith(":Upper"), violation)
+              self.assertEqual(violation["dz_gap_mm"], 100.0, violation)
+
+  def test_Y03_supported_equipment_and_furniture_do_not_hide_clashes(self) -> None:
+    supported = [
+        {"cls": "IfcSlab", "name": "Floor", "lo_mm": (0, 0, -200), "hi_mm": (3000, 3000, 0)},
+        {"cls": "IfcUnitaryEquipment", "name": "Unit", "lo_mm": (400, 400, 0), "hi_mm": (800, 800, 900)},
+        {"cls": "IfcCovering", "name": "Finish", "predefined_type": "FLOORING",
+         "lo_mm": (1000, 1000, 0), "hi_mm": (2000, 2000, 25)},
+        {"cls": "IfcFurniture", "name": "Chair", "lo_mm": (1200, 1200, 25), "hi_mm": (1600, 1600, 825)},
+        {"cls": "IfcBeam", "name": "Stand", "lo_mm": (2200, 400, 0), "hi_mm": (2800, 1000, 150)},
+        {"cls": "IfcElectricDistributionBoard", "name": "Board",
+         "lo_mm": (2300, 500, 149.5), "hi_mm": (2700, 900, 850)},
+    ]
+    clashes = [
+        {"cls": "IfcUnitaryEquipment", "name": "Below",
+         "lo_mm": (400, 1200, -1000), "hi_mm": (800, 1600, -200)},
+        {"cls": "IfcPipeSegment", "name": "Pipe",
+         "lo_mm": (2200, 1400, -400), "hi_mm": (2300, 1500, 400)},
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+      path = pathlib.Path(tmp) / "equipment_contacts.ifc"
+      for has_clashes in (False, True):
+        with self.subTest(has_clashes=has_clashes):
+          _build_ifc_box_model(path, elements=supported + (clashes if has_clashes else []))
+          report = _run_embedded_script(audit_tools._IFC_3D_SCRIPT, {"allowed_root": tmp, "ifc_path": str(path)})
+          self.assertEqual(self._eval_k05_contract(report)[0], "FAIL" if has_clashes else "PASS", report)
+          self.assertEqual(report.get("supported_contacts_count"), 3, report)
+          self.assertEqual(report["bvh_touching_collision_count"], int(has_clashes), report)
+          self.assertEqual(report["bvh_penetration_clash_count"], int(has_clashes), report)
+          if has_clashes:
+            self.assertEqual(report["bvh_touching_by_class_pair"], {"IfcSlab x IfcUnitaryEquipment": 1})
+            self.assertTrue(
+                any(hit[side].endswith(":Pipe") for hit in report["bvh_penetration_clashes"] for side in ("a", "b")),
+                report,
+            )
 
   def test_X07_worker_launches_with_legacy_python_options_and_ignores_snapshot_imports(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -6270,16 +6466,45 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
         ("2.3 A/E Responsibilities\nReply in 10 days.", "2.3", "10 days", None),
         ("5.2 Min. Concrete Cover\nProvide 40 mm.", "5.2", "40 mm", None),
         ("4.4 S-Shapes and Channels\nUse 36 ksi.", "4.4", "36 ksi", None),
+        ("4.2 V-Belt Drives\nUse a factor of 150 percent.", "4.2", "150 percent", None),
+        ("1.3 In-Situ Testing\nPerform 3 tests per lot.", "1.3", "3 tests", None),
+        ("6.2 M-Shapes\nUse 36 ksi.", "6.2", "36 ksi", None),
+        ("6.1 W Shapes\nUse 50 ksi.", "6.1", "50 ksi", None),
+        ("5.1 Min/Max Settings\nSet 72 F.", "5.1", "72 F", None),
+        ("2.1 PA System\nProvide 8 speakers per zone.", "2.1", "8 speakers", None),
+        ("2.4 A/V Equipment\nProvide 2 projectors.", "2.4", "2 projectors", None),
+        ("3.1 In General\nProvide a 25 year warranty.", "3.1", "25 year", None),
         ("[p.3] 3.2 m minimum.", "3.2", "3.2 m", "WEAK_CLAUSE_MATCH"),
+        ("Hold time\n1.5 min. at test pressure 150 psi.", "1.5", "150 psi", "WEAK_CLAUSE_MATCH"),
+        ("Anchor embedment\n2.5 in. minimum, 4 anchors.", "2.5", "4 anchors", "WEAK_CLAUSE_MATCH"),
+        ("Clear distance\n3.2 m\nMeasured in the field.", "3.2", "3.2 m", "WEAK_CLAUSE_MATCH"),
+        ("Air speed\n3.2 m/s minimum.", "3.2", "3.2 m/s", "WEAK_CLAUSE_MATCH"),
         ("[p.7] 3.2 Concrete Cover\nProvide 40 mm.", "3.2", "7 bolts", "CROSS_CLAUSE_VALUE_MISMATCH"),
     )
     for doc, clause, value, error in cases:
-      with self.subTest(doc=doc):
-        row = {"document": "spec.pdf", "clause": clause, "requirement": "Design rule", "value": value}
-        result = audit_tools.audit_register_rows([row], {"spec.pdf": doc.lower()})
-        self.assertEqual(result["rows_verified"], int(error is None))
-        if error:
-          self.assertIn(error, result["precision_counts_by_code"])
+      for text in (doc, doc.lower()):
+        with self.subTest(text=text):
+          row = {"document": "spec.pdf", "clause": clause, "requirement": "Design rule", "value": value}
+          result = audit_tools.audit_register_rows([row], {"spec.pdf": text})
+          self.assertEqual(result["rows_verified"], int(error is None))
+          if error:
+            self.assertIn(error, result["precision_counts_by_code"])
+
+  def test_Y07_corpus_uses_original_title_case(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      spec = root / "scope.txt"
+      register = root / "register.csv"
+      register.write_text("Document,Clause,Requirement,Value\nscope.txt,4.2,Shield,40 mm\n", encoding="utf-8")
+      cfg = {"allowed_root": tmp, "root_dir": tmp, "register_path": str(register)}
+      for text, expected in (("4.2 In High Winds\nProvide a 40 mm shield.", 1),
+                             ("4.2 in. high shield with a 40 mm lip.", 0)):
+        with self.subTest(text=text):
+          spec.write_text(text, encoding="utf-8")
+          result = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)["register_audit"]
+          self.assertEqual(result["rows_verified"], expected)
+          if expected == 0:
+            self.assertIn("WEAK_CLAUSE_MATCH", result["precision_counts_by_code"])
 
   def test_X17_register_column_roles(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -6353,6 +6578,31 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
       clean = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
       self.assertTrue(clean["inventory_complete"])
       self.assertEqual(clean["all_scanned_files"], ["specs/scope.txt"])
+
+  def test_Y08_excludes_tool_state_but_scans_hidden_documents(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      tool_dirs = (".pytest_cache", ".vscode", ".idea", ".ipynb_checkpoints", ".cache",
+                   ".mypy_cache", ".ruff_cache", ".tox", "node_modules", ".venv", "venv")
+      for name in (*tool_dirs, "specs", ".addenda"):
+        (root / name).mkdir()
+      for name in tool_dirs:
+        (root / name / "state.txt").write_text("Tool-generated state.", encoding="utf-8")
+      for index in range(181):
+        (root / ".cache" / f"{index}.txt").touch()
+      (root / "specs" / "scope.txt").write_text("Section 2.1 Supply 15 bolts.", encoding="utf-8")
+      cfg = {"allowed_root": tmp, "root_dir": tmp}
+      clean = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
+      self.assertEqual(clean["status"], "ok")
+      self.assertEqual(set(clean["excluded_dirs"]), set(tool_dirs))
+      self.assertEqual(clean["all_scanned_files"], ["specs/scope.txt"])
+
+      for index in range(181):
+        (root / ".addenda" / f"{index}.txt").write_text("Section 2.2 Verify bolts.", encoding="utf-8")
+      capped = _run_embedded_script(audit_tools._CORPUS_SCAN_SCRIPT, cfg)
+      self.assertFalse(capped["inventory_complete"])
+      self.assertIn(".addenda/0.txt", capped["all_scanned_files"])
+      self.assertIn("specs/scope.txt", capped["all_scanned_files"])
 
   def test_X19_readme_states_regression_only_rollback(self) -> None:
     readme = (HARNESS_DIR / "README.md").read_text(encoding="utf-8")
@@ -6580,6 +6830,31 @@ class TestV36AuditRound2(unittest.TestCase):
         expected_value = 2 if scenario == "critical" else 1
         self.assertEqual((work / "output" / "solution.py").read_text(), f"VALUE = {expected_value}\n")
         self.assertFalse((work / "unapproved").exists())
+
+  def test_Y10_pytest_cache_is_ignored_by_digest_and_snapshot(self) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+      base = pathlib.Path(directory)
+      work = base / "work"
+      backups = base / "backups"
+      backups.mkdir()
+      cache = work / "output" / ".pytest_cache" / "cache"
+      cache.mkdir(parents=True)
+      state = cache / "nodeids"
+      state.write_bytes(b"original cache")
+      report = work / "report.md"
+      report.write_bytes(b"original report")
+      session = RealFsSession(str(work), snap_root=str(backups))
+      snapshot = asyncio.run(serve._snapshot_workspace_dir(session, "pytest_cache"))
+      self.assertIsNotNone(snapshot)
+      self.assertEqual(snapshot.file_count, 1)
+
+      state.write_bytes(b"new cache")
+      self.assertEqual(asyncio.run(serve._workspace_digest(session)), snapshot.pre_digest)
+      report.write_bytes(b"edited report")
+      self.assertNotEqual(asyncio.run(serve._workspace_digest(session)), snapshot.pre_digest)
+      self.assertTrue(asyncio.run(serve._restore_workspace_dir(session, snapshot)))
+      self.assertEqual(state.read_bytes(), b"new cache")
+      self.assertEqual(report.read_bytes(), b"original report")
 
   def test_X03_special_files_do_not_prevent_snapshot_or_restore(self) -> None:
     import socket

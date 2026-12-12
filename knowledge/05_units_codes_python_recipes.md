@@ -182,7 +182,7 @@ def extract_pdf_summary(pdf_path: str) -> dict:
 
 ## 4. IFC (`ifcopenshell`) Release Verification Contract (`inspect_ifc_3d`)
 
-**Use `inspect_ifc_3d(ifc_path=...)` for release.** It hashes the audited IFC and checks schema, units, profiles, mesh coverage, clashes and applicable MEP clearances. Face contacts between non-MEP building elements (in structural_contacts_count) and shallow verified port/opening interfaces are reported separately. Deep interface penetrations and unintended touching contacts fail. Review bounding-box overlap candidates. `overlap_depth_mm` estimates depth. `clash_metric_mm` is the BVH measure (pierced length for `pierce`). `not_applicable` is valid for clearance checks outside scope. `schema_only` leaves EXPRESS unverified. Set `require_express=True` when EXPRESS validation is required.
+**Use `inspect_ifc_3d(ifc_path=...)` for release.** It hashes the audited IFC and checks schema, units, profiles, mesh coverage, clashes and applicable MEP clearances. Non-MEP building face contacts, shallow verified port/opening interfaces and equipment or furniture resting on supports (`supported_contacts_count`) are reported separately. Deep interface penetrations and unintended touching contacts fail. Review bounding-box overlap candidates. `overlap_depth_mm` estimates depth. `clash_metric_mm` is the BVH measure (pierced length for `pierce`). `not_applicable` is valid for clearance checks outside scope. `schema_only` leaves EXPRESS unverified. Set `require_express=True` when EXPRESS validation is required.
 
 ```python
 def evaluate_ifc_audit_report(rep: dict, *, require_express=False) -> tuple[str, list[str]]:
