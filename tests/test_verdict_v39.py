@@ -51,14 +51,16 @@ class TestV39AuditVerdict(unittest.TestCase):
         "OPEN - pending", "Open", "Open/Pending", "UNRESOLVED", "NOT RESOLVED", "NOT VERIFIED",
         "UNVERIFIED", "FAIL", "FAILED - unsafe", "PENDING", "WAIVED", "ACCEPTED", "INFO", "", "  ",
         "?", "PASSING", "COMPLETELY", "OKAY", "N/ABLE",
+        "COMPLETE", "COMPLETED", "CLOSED - verified", "PASS (manual read: pages 1-4)",
+        "RESOLVED (verified on disk)", "not applicable (out of scope)",
+        "RESOLVED..", "RESOLVED .", "NOT\tAPPLICABLE", None, True, 1, ["RESOLVED"],
     ):
       with self.subTest(status=status):
         self.assertEqual(_parse(_fence(_payload("PASS", "CRITICAL", status))).status, "FIX")
 
     for status in (
-        "RESOLVED", "Closed", "PASS", "FIXED", "PASSED", "VERIFIED", "OK", "DONE", "COMPLETE",
-        "COMPLETED", "N/A", "NOT APPLICABLE", "  Resolved.", "CLOSED - verified",
-        "PASS (manual read: pages 1-4)", "RESOLVED (verified on disk)", "not applicable (out of scope)",
+        "RESOLVED", "Closed", "PASS", "FIXED", "PASSED", "VERIFIED", "OK", "DONE",
+        "N/A", "NA", "NOT APPLICABLE", "  Resolved.", "\u00a0\tVerified.\t\u00a0",
     ):
       with self.subTest(status=status):
         self.assertEqual(_parse(_fence(_payload("PASS", "CRITICAL", status))).status, "PASS")
@@ -70,7 +72,9 @@ class TestV39AuditVerdict(unittest.TestCase):
 
     for status, expected in (
         ("UNRESOLVED", "FIX"), ("NOT VERIFIED", "FIX"), ("Resolved.", "INCONCLUSIVE"),
-        ("CLOSED - checked on disk", "INCONCLUSIVE"), ("N/A (out of scope)", "INCONCLUSIVE"),
+        ("\u00a0\tVerified.\t\u00a0", "INCONCLUSIVE"), ("NA", "INCONCLUSIVE"),
+        ("CLOSED - checked on disk", "FIX"), ("N/A (out of scope)", "FIX"),
+        ("RESOLVED..", "FIX"), (None, "FIX"),
     ):
       malformed = _payload("PASS", "critical_safety", status) + " extra text"
       self.assertEqual(_parse(_fence(malformed)).status, expected)
@@ -89,11 +93,14 @@ class TestV39AuditVerdict(unittest.TestCase):
     ):
       with self.subTest(wrapped=wrap(_payload("PASS"))):
         active = wrap(_payload("PASS", "critical_safety", "OPEN - pending"))
-        closed = wrap(_payload("PASS", "CRITICAL-SAFETY", "FIXED - verified on disk"))
+        closed = wrap(_payload("PASS", "CRITICAL-SAFETY", "FIXED"))
+        decorated = wrap(_payload("PASS", "CRITICAL-SAFETY", "FIXED - verified on disk"))
         self.assertEqual(_parse(active).critical_tags, ["[CRITICAL-SAFETY]"])
         self.assertEqual(_parse(strong_pass + "\n" + active).status, "FIX")
         self.assertEqual(_parse(closed).status, "INCONCLUSIVE")
         self.assertEqual(_parse(strong_pass + "\n" + closed).status, "PASS")
+        self.assertEqual(_parse(decorated).status, "FIX")
+        self.assertEqual(_parse(strong_pass + "\n" + decorated).status, "FIX")
 
     evidence = '{"items":[{"tag":"CRITICAL-SAFETY","status":"OPEN"}]}'
     for source in (evidence, _fence(evidence, "text"), _fence(evidence, "json")):
@@ -146,8 +153,10 @@ class TestV39AuditVerdict(unittest.TestCase):
         self._check_pipeline(audit, status, fixed, "Original report", "Corrected report")
 
   def test_B01_pipeline_keeps_verified_delivery(self):
-    closed = _fence(_payload("PASS", "CRITICAL-SAFETY", "VERIFIED (on disk)"))
-    self._check_pipeline(closed, "PASS", False, "FOS=1.65", "Unexpected rewrite")
+    for status in ("RESOLVED", "VERIFIED", "N/A", "PASSED"):
+      with self.subTest(status=status):
+        closed = _fence(_payload("PASS", "CRITICAL-SAFETY", status))
+        self._check_pipeline(closed, "PASS", False, "FOS=1.65", "Unexpected rewrite")
     still_open = _fence(_payload("PASS", "CRITICAL-SAFETY", "NOT VERIFIED"))
     self._check_pipeline(still_open, "FIX", True, "FOS=1.20", "FOS=1.65")
 

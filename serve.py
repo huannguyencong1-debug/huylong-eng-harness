@@ -95,19 +95,18 @@ def _fix_item_re(tags: tuple[str, ...]) -> re.Pattern[str]:
 ANY_FIX_ITEM_RE = _fix_item_re(prompts.ALL_SEVERITY_TAGS)
 BLOCKING_FIX_RE = _fix_item_re(prompts.BLOCKING_SEVERITY_TAGS)
 CRITICAL_FIX_RE = _fix_item_re(prompts.CRITICAL_SEVERITY_TAGS)
-_CLOSED_AUDIT_STATUS = (
-    r"(?:RESOLVED|CLOSED|FIXED|PASS(?:ED)?|VERIFIED|OK|DONE|COMPLETE(?:D)?|N/A|NOT[ \t]+APPLICABLE)\b"
+_CLOSED_AUDIT_STATUSES = (
+    "RESOLVED", "CLOSED", "FIXED", "PASS", "PASSED", "VERIFIED", "DONE", "OK", "N/A", "NA", "NOT APPLICABLE",
 )
-_CLOSED_AUDIT_STATUS_RE = re.compile(_CLOSED_AUDIT_STATUS, re.I)
-_OPEN_STATUS_TAIL_RE = re.compile(
+_OPEN_PROSE_TAIL_RE = re.compile(
     r"\?|->|\u2192|\\u2192|<|\b(?:not|no\s+longer|fail(?:ed|ing)?|open|reopen(?:ed)?|pending|"
     r"partial(?:ly)?|still|defer(?:red)?|outstanding|unverified|unresolved|todo|tbd)\b",
     re.I,
 )
 _FINDING_STATUS_RE = re.compile(
-    r"(?:[|:;]|\s[-\u2013\u2014]\s+|\bnow\s+|(?P<standalone>^\s*(?:\d+[.)]\s*)?))"
-    rf"\s*(?:\(\s*)?(?P<status>{_CLOSED_AUDIT_STATUS}|ADVISORY(?:\s+ONLY)?\b)"
-    r"(?(standalone)(?=\s*(?:$|[(),.:;!?|<\-\u2013\u2014\u2192])))",
+    r"(?:[|:;]|\s[-\u2013\u2014]\s+|\bnow\s+|^\s*(?:\d+[.)]\s*)?)"
+    rf"\s*(?:\(\s*)?(?:RESOLVED\s+ON\s+DISK|{'|'.join(_CLOSED_AUDIT_STATUSES)})"
+    r"(?=\s*(?:$|[(),.;\]|\u2013\u2014]|-(?=\s|>|$)))",
     re.I,
 )
 _FINDING_MARKUP_RE = re.compile(r"[*_`]+")
@@ -124,12 +123,13 @@ _EVIDENCE_ONLY_RE = re.compile(
     re.I,
 )
 _CLOSED_DESCRIPTION_RE = re.compile(
-    r"^\s*[:|\-\u2013\u2014]*\s*(?:none\b|not applicable\b|N/A\b)"
-    r"|\b(?:is|are|was|were)\s+(?:(?:now|already)\s+)?(?:resolved|fixed)\b"
+    r"^\s*[:|\-\u2013\u2014]*\s*none\b"
+    r"|\b(?:is|are|was|were)\s+(?:(?:now|already)\s+)?(?:resolved|fixed)"
+    r"(?=\s*(?:$|[(),.;\]|\u2013\u2014]|-(?=\s|>|$)))"
     r"|\bfixed and re[- ]verified\b",
     re.I,
 )
-_CLOSED_ITEM_PREFIX_RE = re.compile(r"\b(?:RESOLVED|ADVISORY)\s*[:\-\u2013\u2014]\s*$", re.I)
+_CLOSED_ITEM_PREFIX_RE = re.compile(r"\bRESOLVED\s*[:\-\u2013\u2014]\s*$", re.I)
 _EXPLICIT_ITEM_RE = re.compile(r"(?:\bopen|;\s*new)\s*$", re.I)
 _ADVERSE_ITEM_RE = re.compile(r"\b(?:is|are)\s+(?:inadequate|missing|unsafe|unresolved)\s*$", re.I)
 _REGRESSION_RE = re.compile(r"\bREGRESSION:\s*\S", re.I)
@@ -280,7 +280,7 @@ _AUDIT_BLOCK_LANGUAGES = {"hl-verdict", "json"}
 _VERDICT_FIELDS_RE = re.compile(r'"(verdict|items)"\s*:', re.I)
 _BARE_JSON_START_RE = re.compile(r"^[ \t]*\{", re.M)
 _TRAILING_JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*")|(?<=[\w"}\]])\s*,(?=\s*[]}])')
-_AUDIT_ITEM_FIELDS_RE = re.compile(r'"(tag|status)"\s*:\s*"([^"\r\n]*)"', re.I)
+_AUDIT_ITEM_FIELDS_RE = re.compile(r'"(tag|status)"\s*:\s*("(?:[^"\\\r\n]|\\.)*")?', re.I)
 _AUDIT_TAG_ALIASES = {
     "CRITICAL": "CRITICAL-SAFETY",
     "SAFETY": "CRITICAL-SAFETY",
@@ -400,7 +400,9 @@ def _structured_audit_findings(
     return None
   findings = []
   for item in result["items"]:
-    if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("tag", "status", "summary")):
+    if not isinstance(item, dict) or "status" not in item or not all(
+        isinstance(item.get(key), str) for key in ("tag", "summary")
+    ):
       return None
     tag = _normalize_audit_tag(item["tag"])
     if not item["summary"].strip():
@@ -415,10 +417,8 @@ def _normalize_audit_tag(tag: str) -> str:
   return _AUDIT_TAG_ALIASES.get(normalized, normalized)
 
 
-def _is_open_audit_status(status: str) -> bool:
-  status = status.lstrip()
-  head = _CLOSED_AUDIT_STATUS_RE.match(status)
-  return head is None or bool(_OPEN_STATUS_TAIL_RE.search(status, head.end()))
+def _is_open_audit_status(status: Any) -> bool:
+  return not isinstance(status, str) or status.strip().removesuffix(".").upper() not in _CLOSED_AUDIT_STATUSES
 
 
 def _is_blocking_tag(tag: str) -> bool:
@@ -433,7 +433,7 @@ def _weak_audit_findings(lines: list[str], fenced: list[str]) -> list[tuple[str,
     if not isinstance(result, dict) or "verdict" not in result or not isinstance(result.get("items"), list):
       return
     for item in result["items"]:
-      if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("tag", "status")):
+      if not isinstance(item, dict) or "status" not in item or not isinstance(item.get("tag"), str):
         continue
       tag = _normalize_audit_tag(item["tag"])
       if _is_open_audit_status(item["status"]) and (tag in prompts.ALL_SEVERITY_TAGS or _is_blocking_tag(tag)):
@@ -466,7 +466,15 @@ def _recover_audit_findings(payload: str) -> list[tuple[str, str, str]]:
   for fragment in re.findall(r"\{([^{}]*)", content):
     fields = {}
     for field in _AUDIT_ITEM_FIELDS_RE.finditer(fragment):
-      fields.setdefault(field[1].lower(), set()).add(field[2].strip().upper())
+      key, literal = field[1].lower(), field[2]
+      value = None
+      if literal is not None:
+        try:
+          value = json.loads(literal, strict=False)
+        except ValueError:
+          pass
+      if value is not None or key == "status":
+        fields.setdefault(key, set()).add(value)
     if not any(_is_open_audit_status(status) for status in fields.get("status", ())):
       continue
     for raw_tag in sorted(fields.get("tag", ())):
@@ -504,17 +512,15 @@ def _legacy_audit_findings(line: str, *, explicit_fix: bool) -> list[tuple[str, 
       status_text = prefix.lstrip(" >-+")
       status = _FINDING_STATUS_RE.match(status_text)
     if status:
-      value = status_text[status.start("status"):]
+      tail = status_text[status.end():]
       if table:
-        value = value.partition("|")[0]
-      closed = not _is_open_audit_status(value) or (
-          status["status"].upper().startswith("ADVISORY") and not _OPEN_STATUS_TAIL_RE.search(value)
-      )
+        tail = tail.partition("|")[0]
+      closed = not _OPEN_PROSE_TAIL_RE.search(tail)
     else:
       description = _CLOSED_DESCRIPTION_RE.search(suffix)
       closed = (
           _CLOSED_ITEM_PREFIX_RE.search(prefix)
-          or (description and not _OPEN_STATUS_TAIL_RE.search(suffix, description.end()))
+          or (description and not _OPEN_PROSE_TAIL_RE.search(suffix, description.end()))
           or _CLOSED_COUNTS_RE.search(suffix)
       )
     if closed and not _TRAILING_FAILURE_RE.search(remaining):
@@ -550,7 +556,7 @@ def _current_audit_prose(lines: list[str], round_num: int) -> list[str]:
     if _HISTORY_HEADING_RE.fullmatch(title) or (
         number and (number.lstrip("0") or "0") != str(round_num)
     ):
-      history_level = level
+      history_level = min(history_level or level, level)
       continue
     if history_level:
       if (not heading or level > history_level) and not current_heading:
@@ -1956,10 +1962,11 @@ async def solve(session: taskbridge.Session) -> str:
             f"{summary}\n\n"
             "Re-verify every prior fix item directly on disk, repeating the"
             " applicable available checks, and confirm no regressions were"
-            " introduced. In the Evidence Summary report resolved items as"
-            " `RESOLVED - <description>` without starting lines with bracketed"
-            " severity tags; put any HOLD or memo quality note above the"
-            " verdict and use the required verdict format."
+            " introduced. In `hl-verdict`, use exactly `OPEN` or `RESOLVED`"
+            " as the item status. Other values are treated as `OPEN`. Put"
+            " the evidence in `summary`. Keep"
+            " bracketed severity tags out of evidence headings and any HOLD"
+            " or memo quality note above the verdict."
         )
         audit_sys = ""
       else:
@@ -2237,10 +2244,11 @@ async def solve(session: taskbridge.Session) -> str:
                   + f"## Post-Emergency-Fix Delivery Summary\n{summary}\n\n"
                   "Repeat the applicable available checks on the modified deliverables"
                   " to confirm the critical blocker is resolved with zero"
-                  " regressions. Report resolved items as `RESOLVED - ...`"
-                  " without starting summary lines with bracketed severity tags;"
-                  " put any HOLD note above the verdict and use the required"
-                  " verdict format.",
+                  " regressions. Use exactly `OPEN` or `RESOLVED` for each"
+                  " verdict item status. Other values are treated as `OPEN`."
+                  " Put the evidence in `summary`. Keep"
+                  " bracketed severity tags out of evidence headings and any"
+                  " HOLD note above the verdict.",
                   continue_existing=rc_reuse,
                   update_final_message=False,
                   max_turns=min(15, AUDITOR_MAX_TURNS),

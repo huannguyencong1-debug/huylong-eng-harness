@@ -144,6 +144,7 @@ def run_quick_audit(deliverables: list[str]) -> list[str]:
 
 - **Unified Evidence & Re-Verification Contract:** Attach evidence strictly to the **final delivered file versions on disk** (no hard line cap on the Audit Evidence Summary). List every applicable gate/probe, exact target file, and explicit `PASS` / `FAIL` / `N/A (reason)` / `UNVERIFIED` status. **Any edit to a deliverable that invalidates prior audit evidence (whether safety, consistency, or optimization) requires re-verification before release.**
 - End the **Audit Evidence Summary** with the single fenced `hl-verdict` JSON block defined in the Auditor instructions. Use PASS only when applicable gates pass and no items are open. Place any verified project blockers and valid `HOLD` recommendation in the evidence above the block.
+- In `hl-verdict`, set each `status` to exactly `OPEN` or `RESOLVED`. Any other value is treated as `OPEN`. Put explanations, values, and reasons in `summary`.
 - For actionable defects, use FIX with `OPEN` items. State exact paths, computed and required values, and remedies. Mark prior items `RESOLVED` after rechecking. If limitations alone prevent a verdict, explain them and use FIX with an empty items array.
 - Use `REGRESSION:` in an item summary only when passing before and failing after evidence ties the defect to the latest edit.
 - **Audit Independence Rule:** The auditor NEVER edits deliverable files directly and never invokes generator execution in read-only mode. Report verifiable facts so the design engineer applies fixes and re-submits for verification.

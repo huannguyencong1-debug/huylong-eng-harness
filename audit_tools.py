@@ -573,7 +573,7 @@ def audit_register_rows(
   )
   next_clause_re = re.compile(
       clause_line_prefix
-      + r"(?:(?:(?:Section|Clause|Article|Chapter|Appendix|Table|Note|Part)\s+|§\s*)"
+      + r"(?:(?:(?:Section|Clause|Article|Chapter|Appendix|Part|(?P<embedded>Table|Note))\s+|§\s*)"
       r"(?P<keyword>[A-Z0-9]+(?:\.\d+)*)(?!\w|[.,/-]\w)"
       r"|(?P<decimal>\d+(?:\.\d+)+)(?:(?:[.):][ \t]*|[ \t]+)(?=[A-Z])|[.):]?[ \t]*(?=\r?$))"
       rf"|(?P<integer>\d+){integer_heading_suffix})",
@@ -867,8 +867,17 @@ def audit_register_rows(
               if tail_heading:
                 win_end = tail_heading.start()
               for next_clause in next_clause_re.finditer(doc_txt, pos=line_end, endpos=win_end):
-                next_code = next_clause["decimal"] or next_clause["keyword"] or ""
-                if code and next_code.startswith(code + "."):
+                embedded_heading = heading and heading["embedded"]
+                if next_clause["embedded"] and not embedded_heading:
+                  continue
+                next_code = next_clause["decimal"] or next_clause["keyword"] or next_clause["integer"] or ""
+                if code and (next_code.startswith(code + ".") or (
+                    heading and not embedded_heading and next_code.count(".") > code.count(".")
+                )):
+                  continue
+                # Bare list items inside a decimal clause restart from low integers.
+                parent = code.partition(".")[0]
+                if next_clause["integer"] and "." in code and parent.isdecimal() and int(next_code) <= int(parent):
                   continue
                 if next_clause["decimal"] and _is_measurement(doc_txt, next_clause.end("decimal")):
                   continue
@@ -1514,6 +1523,7 @@ RATE_QTY_RE = re.compile(
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
 TOTAL_LABEL_RE = re.compile(r"(?:grand\s+total|sub[\s-]*total|total)\b", re.I)
+SUBTOTAL_PREFIX_RE = re.compile(r"(?:grand\s+total|sub[\s-]*total)\b", re.I)
 PLAIN_TOTAL_LABEL_RE = re.compile(
     TOTAL_LABEL_RE.pattern + r"(?:\s+(?:cost|amount|price|value))?(?:\s*\([A-Z]{3}\))?\s*[:=-]?",
     re.I,
@@ -1766,6 +1776,7 @@ def table_header_rows(ws, max_col):
   header_patterns = (TABLE_HEADER_RE, CALC_COL_RE, QTY_COL_RE, RATE_COL_RE, INPUT_MEASURE_RE, SKIP_INPUT_RE)
   band = []
   recognized = False
+  after_blank = False
   for index, row in enumerate(ws.iter_rows(max_col=max_col), start=1):
     numeric_cells = sum(is_number(cell.value) or is_formula_cell(cell) for cell in row)
     labels = {}
@@ -1782,12 +1793,19 @@ def table_header_rows(ws, max_col):
         yield index, band
       band = []
       recognized = False
+      after_blank = False
     elif labels:
+      if after_blank:
+        if matches < 2:
+          continue
+        band = []
+        after_blank = False
       band.append(labels)
-      recognized |= bool(matches)
+      recognized |= matches >= 2
+    elif recognized:
+      after_blank = True
     else:
       band = []
-      recognized = False
 
 def has_majority_row_amounts(ws_values, column, spans, last_row, qty_cols, rate_cols):
   matched = compared = 0
@@ -2098,10 +2116,13 @@ with xlsx_temp_dir as tmp:
                     )
                     typed_total = False
                     if (total_label and not detail_row and not parameter_row and not input_like and above is not None
-                        and (calculated or plain_total and is_formula_cell(above))
+                        and (calculated or plain_total)
                         and (is_number(above.value) or is_formula_cell(above))):
                       below = ws_of.cell(cf.row + 1, cf.column) if cf.row < sheet_last_row else None
-                      typed_total = below is None or not (is_number(below.value) or is_formula_cell(below))
+                      typed_total = (
+                          plain_total or any(SUBTOTAL_PREFIX_RE.match(label) for label in labels)
+                          or below is None or not (is_number(below.value) or is_formula_cell(below))
+                      )
                     if in_total_range or (
                         cf.row > 1
                         and not parameter_row

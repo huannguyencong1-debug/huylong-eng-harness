@@ -111,6 +111,42 @@ class WorkbookRoundSevenTests(unittest.TestCase):
     sheet.append(["Total", None, None, None, "=SUM(E12:E14)"])
     self.assert_suspects(book, {"Sheet!E12", "Sheet!E13", "Sheet!E14"})
 
+  def test_D03_split_headers_survive_blank_and_single_match_titles(self):
+    book = Workbook()
+    book.remove(book.active)
+    for name, typed in (("Typed", True), ("Live", False)):
+      sheet = book.create_sheet(name)
+      sheet.append(["Item", "Qty", "Material", None, "Labor", None])
+      sheet.append([None, None, "Rate", "Ext", "Rate", "Ext"])
+      sheet.append([None, None, None, "USD", None, "USD"])
+      sheet.append([])
+      sheet.append(["Phase 1 - low voltage"])
+      for row, qty in enumerate((2, 3, 4), start=6):
+        sheet.append(["Cable", qty, 4, qty * 4 if typed else f"=B{row}*C{row}",
+                      2, qty * 2 if typed else f"=B{row}*E{row}"])
+      sheet.append(["Total", None, None, "=SUM(D6:D8)", None, "=SUM(F6:F8)"])
+    self.assert_suspects(book, {f"Typed!{col}{row}" for col in ("D", "F") for row in (6, 7, 8)})
+
+  def test_D03_typed_totals_with_a_following_amount_and_at_sheet_end(self):
+    book = Workbook()
+    book.remove(book.active)
+    for name, label, live in (
+        ("Plain", "Total", False), ("Subtotal", "Subtotal site works", False),
+        ("Grand", "Grand total for site works", False), ("Live", "Total", True),
+        ("Detail", "Total station survey", False),
+    ):
+      sheet = book.create_sheet(name)
+      sheet.append(["Description", "Qty", "Rate", "Amount"])
+      sheet.append(["Clearing", 4, 25, "=B2*C2"])
+      sheet.append([label, None, None, "=SUM(D2:D2)" if live else 95])
+      sheet.append(["Contingency", None, None, "=D2*0.1"])
+    sheet = book.create_sheet("Last")
+    sheet.append(["Item", "Qty", "Rate", "Ext"])
+    sheet.append(["A", 4, 25, 100])
+    sheet.append(["B", 2, 4, 8])
+    sheet.append(["Total", None, None, 103])
+    self.assert_suspects(book, {"Plain!D3", "Subtotal!D3", "Grand!D3", "Last!D4"})
+
   def test_C06_hard_timeout_cleans_only_its_workspace_and_always_exits(self):
     payload = audit_tools._XLSX_LIVE_SCRIPT.removeprefix(audit_tools._COMMON_PAYLOAD_HELPERS)
     prelude = payload.split("\ntry:\n    import openpyxl", 1)[0]

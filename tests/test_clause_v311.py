@@ -110,3 +110,39 @@ class TestClauseV311(unittest.TestCase):
     for clause, value in (("3.1", "50 ksi"), ("3.1", "65 ksi"), ("3.2", "25 psf")):
       with self.subTest(clause=clause, value=value):
         self.assert_citation(criteria, clause, value, "CROSS_CLAUSE_VALUE_MISMATCH")
+
+  def test_D04_clause_stays_open_for_tables_notes_and_list_items(self):
+    criteria = (
+        "3.2 Concrete\nTable 1 - Minimum strengths\nNOTE 1 Guidance\n"
+        "Note 2: Exposure class controls.\n1 Footings\n2 LAYERS OF REBAR\n"
+        "Use 4000 psi.\n3.2.1 Slabs\nUse 4500 psi.\n"
+        "3.3 Steel\nYield 50 ksi.\n4 Roof loads\nUse 25 psf.\n"
+    )
+    for clause, value in (("3.2", "4000 psi"), ("3.2", "4500 psi")):
+      with self.subTest(clause=clause, value=value):
+        self.assert_citation(criteria, clause, value)
+    for clause, value in (("3.2", "50 ksi"), ("3.3", "25 psf"), ("3.2.1", "4000 psi")):
+      with self.subTest(clause=clause, value=value):
+        self.assert_citation(criteria, clause, value, "CROSS_CLAUSE_VALUE_MISMATCH")
+    table = "3.2 Concrete\nTable 1 - Minimum strengths\nFootings 4000 psi.\n3.3 Steel\nYield 50 ksi.\n"
+    self.assert_citation(table, "Table 1", "4000 psi")
+    self.assert_citation(table, "Table 1", "50 ksi", "CROSS_CLAUSE_VALUE_MISMATCH")
+
+  def test_D05_heading_syntax_and_reference_priority(self):
+    cases = (
+        ("M47", "5 anchors shall be provided.\nMinimum strength 4000 psi.",
+         "5", "4000 psi", "CLAUSE_NOT_FOUND"),
+        ("M54", "Section 3.2 Concrete\nUse 4000 psi.\n3.3 Steel\nSteel follows Section 3.2 at 50 ksi.",
+         "Section 3.2", "50 ksi", "CROSS_CLAUSE_VALUE_MISMATCH"),
+        ("M57", "Section 3.2 Concrete\nUse 4000 psi.\n3.3 Steel refers to Section 3.2 at 50 ksi.",
+         "Section 3.2", "50 ksi", "CROSS_CLAUSE_VALUE_MISMATCH"),
+        ("M59", "Section 4 Concrete\nUse 4000 psi.\n5 Steel\nSteel follows Section 4 at 50 ksi.",
+         "4", "50 ksi", "CROSS_CLAUSE_VALUE_MISMATCH"),
+        ("M61", "3.2 Concrete\nSection 3.8-1 reference\nUse 4000 psi.\n3.3 Steel\nYield 50 ksi.",
+         "3.2", "4000 psi", None),
+        ("M62", "3.1\nLOADS\nFloor 100 psf.\n3.2\nSTEEL\nYield 50 ksi.",
+         "3.1", "100 psf", None),
+    )
+    for mutant, criteria, clause, value, error in cases:
+      with self.subTest(mutant=mutant):
+        self.assert_citation(criteria, clause, value, error)

@@ -29,7 +29,9 @@ valid JSON with only `verdict` and `items` keys. Example of a clean audit:
 
 Each item has only `tag`, `status`, and a nonempty `summary`. Use tags
 `CRITICAL-SAFETY`, `CRITICAL-FORENSIC`, `MISSING-DELIVERABLE`, `HIGH`,
-`CONSISTENCY`, or `OPTIMIZATION`, and status `OPEN` or `RESOLVED`.
+`CONSISTENCY`, or `OPTIMIZATION`. Set `status` to exactly `OPEN` or `RESOLVED`.
+Any other status is treated as `OPEN`. Put all explanations, values, and
+reasons in `summary`.
 Summarize each OPEN item's exact file, evidence, and required fix. Mark an
 item RESOLVED only after rechecking it. For a confirmed regression, include
 `REGRESSION:` and the passing before and failing after checks in its summary.
