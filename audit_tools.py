@@ -872,7 +872,7 @@ def audit_register_rows(
                   continue
                 next_code = next_clause["decimal"] or next_clause["keyword"] or next_clause["integer"] or ""
                 if code and (next_code.startswith(code + ".") or (
-                    heading and not embedded_heading and next_code.count(".") > code.count(".")
+                    heading and not embedded_heading and next_clause["keyword"] and next_code.count(".") > code.count(".")
                 )):
                   continue
                 # Bare list items inside a decimal clause restart from low integers.

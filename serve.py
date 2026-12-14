@@ -99,13 +99,13 @@ _CLOSED_AUDIT_STATUSES = (
     "RESOLVED", "CLOSED", "FIXED", "PASS", "PASSED", "VERIFIED", "DONE", "OK", "N/A", "NA", "NOT APPLICABLE",
 )
 _OPEN_PROSE_TAIL_RE = re.compile(
-    r"\?|->|\u2192|\\u2192|<|\b(?:not|no\s+longer|fail(?:ed|ing)?|open|reopen(?:ed)?|pending|"
+    r"\?|->|\u2192|\\u2192|<|\b(?:not|no\s+longer|fail(?:s|ed|ing|ure)?|below|exceed(?:s|ed|ing)?|missing|inadequate|insufficient|unsafe|overstress(?:ed)?|but|open|reopen(?:ed)?|pending|"
     r"partial(?:ly)?|still|defer(?:red)?|outstanding|unverified|unresolved|todo|tbd)\b",
     re.I,
 )
 _FINDING_STATUS_RE = re.compile(
     r"(?:[|:;]|\s[-\u2013\u2014]\s+|\bnow\s+|^\s*(?:\d+[.)]\s*)?)"
-    rf"\s*(?:\(\s*)?(?:RESOLVED\s+ON\s+DISK|{'|'.join(_CLOSED_AUDIT_STATUSES)})"
+    rf"\s*(?:\(\s*)?(?:NA(?=\s*(?:\.?\s*$|\|))|RESOLVED\s+ON\s+DISK|{'|'.join(w for w in _CLOSED_AUDIT_STATUSES if w != 'NA')})"
     r"(?=\s*(?:$|[(),.;\]|\u2013\u2014]|-(?=\s|>|$)))",
     re.I,
 )
@@ -475,7 +475,7 @@ def _recover_audit_findings(payload: str) -> list[tuple[str, str, str]]:
           pass
       if value is not None or key == "status":
         fields.setdefault(key, set()).add(value)
-    if not any(_is_open_audit_status(status) for status in fields.get("status", ())):
+    if not any(_is_open_audit_status(status) for status in fields.get("status", (None,))):
       continue
     for raw_tag in sorted(fields.get("tag", ())):
       tag = _normalize_audit_tag(raw_tag)
