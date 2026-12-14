@@ -95,14 +95,21 @@ def _fix_item_re(tags: tuple[str, ...]) -> re.Pattern[str]:
 ANY_FIX_ITEM_RE = _fix_item_re(prompts.ALL_SEVERITY_TAGS)
 BLOCKING_FIX_RE = _fix_item_re(prompts.BLOCKING_SEVERITY_TAGS)
 CRITICAL_FIX_RE = _fix_item_re(prompts.CRITICAL_SEVERITY_TAGS)
-_FINDING_STATUS_RE = re.compile(
-    r"(?:^\s*(?:\d+[.)]\s*)?|[|:;]|\s[-\u2013\u2014]\s+|\bnow\s+)"
-    r"\s*(?:\(\s*)?(?P<status>RESOLVED(?:\s+ON DISK)?|VERIFIED(?:\s+ON DISK)?|ADVISORY(?:\s+ONLY)?|"
-    r"PASS(?:ED)?|N/A|FAIL(?:ED)?|OPEN|UNRESOLVED|UNVERIFIED)\b"
-    r"(?=\s*(?:$|[(),.:;!?|\-\u2013\u2014]))",
+_CLOSED_AUDIT_STATUS = (
+    r"(?:RESOLVED|CLOSED|FIXED|PASS(?:ED)?|VERIFIED|OK|DONE|COMPLETE(?:D)?|N/A|NOT[ \t]+APPLICABLE)\b"
+)
+_CLOSED_AUDIT_STATUS_RE = re.compile(_CLOSED_AUDIT_STATUS, re.I)
+_OPEN_STATUS_TAIL_RE = re.compile(
+    r"\?|->|\u2192|\\u2192|<|\b(?:not|no\s+longer|fail(?:ed|ing)?|open|reopen(?:ed)?|pending|"
+    r"partial(?:ly)?|still|defer(?:red)?|outstanding|unverified|unresolved|todo|tbd)\b",
     re.I,
 )
-_CLOSED_FINDING_STATUSES = frozenset({"RESOLVED", "VERIFIED", "ADVISORY", "PASS", "PASSED", "N/A"})
+_FINDING_STATUS_RE = re.compile(
+    r"(?:[|:;]|\s[-\u2013\u2014]\s+|\bnow\s+|(?P<standalone>^\s*(?:\d+[.)]\s*)?))"
+    rf"\s*(?:\(\s*)?(?P<status>{_CLOSED_AUDIT_STATUS}|ADVISORY(?:\s+ONLY)?\b)"
+    r"(?(standalone)(?=\s*(?:$|[(),.:;!?|<\-\u2013\u2014\u2192])))",
+    re.I,
+)
 _FINDING_MARKUP_RE = re.compile(r"[*_`]+")
 _FINDING_START_RE = re.compile(r"\s*(?:(?:#{1,6}|[-+>])\s+|\d+[.)]\s*)*")
 _GROUPED_TAG_RE = re.compile(r"\]\s*/\s*\[")
@@ -274,10 +281,6 @@ _VERDICT_FIELDS_RE = re.compile(r'"(verdict|items)"\s*:', re.I)
 _BARE_JSON_START_RE = re.compile(r"^[ \t]*\{", re.M)
 _TRAILING_JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*")|(?<=[\w"}\]])\s*,(?=\s*[]}])')
 _AUDIT_ITEM_FIELDS_RE = re.compile(r'"(tag|status)"\s*:\s*"([^"\r\n]*)"', re.I)
-_CLOSED_AUDIT_STATUS_RE = re.compile(
-    r"(?:RESOLVED|CLOSED|FIXED|PASS(?:ED)?|VERIFIED|OK|DONE|COMPLETE(?:D)?|N/A|NOT[ \t]+APPLICABLE)\b",
-    re.I,
-)
 _AUDIT_TAG_ALIASES = {
     "CRITICAL": "CRITICAL-SAFETY",
     "SAFETY": "CRITICAL-SAFETY",
@@ -294,7 +297,10 @@ _HISTORY_HEADING_RE = re.compile(
     r"(?:prior|previous|earlier)[ -](?:rounds?|audits?)(?:[ -]+(?:recap|history|findings))?|"
     r"round[ -]+\d+[ -]+(?:recap|history))\s*:?[ \t]*", re.I,
 )
-_CURRENT_HEADING_RE = re.compile(r"current (?:round(?: findings)?|audit|review|findings)\s*:?", re.I)
+_CURRENT_HEADING_RE = re.compile(
+    r"(?:(?:current|this) round(?: findings)?|current (?:audit|review|findings)|"
+    r"round[ -]+(?P<number>\d+)(?: findings)?)\s*:?", re.I,
+)
 _QUOTED_PROSE_RE = re.compile(r"^\s*(?:#{1,6}\s+)?[*_]*[`'\"\u2018\u2019\u201c\u201d>]")
 _ROUND_RECHECK_RE = re.compile(r"\(\s*round[ -]+\d+\s*\)[.!]?\s+rechecked on disk\s*:\s*(\S.*)", re.I)
 _RECHECK_FAILURE_RE = re.compile(r"\b(?:fail(?:ed|ing|s)?|open|unresolved|unverified|unsafe)\b", re.I)
@@ -410,7 +416,9 @@ def _normalize_audit_tag(tag: str) -> str:
 
 
 def _is_open_audit_status(status: str) -> bool:
-  return not _CLOSED_AUDIT_STATUS_RE.match(status.lstrip())
+  status = status.lstrip()
+  head = _CLOSED_AUDIT_STATUS_RE.match(status)
+  return head is None or bool(_OPEN_STATUS_TAIL_RE.search(status, head.end()))
 
 
 def _is_blocking_tag(tag: str) -> bool:
@@ -489,17 +497,26 @@ def _legacy_audit_findings(line: str, *, explicit_fix: bool) -> list[tuple[str, 
     suffix = clean[item.end():end]
     if _NO_FINDINGS_RE.search(prefix.rsplit(";", 1)[-1] + item.group() + suffix.split(";", 1)[0]):
       continue
-    status = _FINDING_STATUS_RE.match(prefix.lstrip(" >-+"))
-    remaining = suffix
-    for match in _FINDING_STATUS_RE.finditer(suffix):
-      status = match
-      remaining = suffix[match.end():]
-    closed = (
-        (status and status["status"].upper().split()[0] in _CLOSED_FINDING_STATUSES)
-        or _CLOSED_ITEM_PREFIX_RE.search(prefix)
-        or _CLOSED_DESCRIPTION_RE.search(suffix)
-        or _CLOSED_COUNTS_RE.search(suffix)
-    )
+    status_text = suffix
+    status = _FINDING_STATUS_RE.search(suffix)
+    remaining = suffix[status.end():] if status else suffix
+    if not status:
+      status_text = prefix.lstrip(" >-+")
+      status = _FINDING_STATUS_RE.match(status_text)
+    if status:
+      value = status_text[status.start("status"):]
+      if table:
+        value = value.partition("|")[0]
+      closed = not _is_open_audit_status(value) or (
+          status["status"].upper().startswith("ADVISORY") and not _OPEN_STATUS_TAIL_RE.search(value)
+      )
+    else:
+      description = _CLOSED_DESCRIPTION_RE.search(suffix)
+      closed = (
+          _CLOSED_ITEM_PREFIX_RE.search(prefix)
+          or (description and not _OPEN_STATUS_TAIL_RE.search(suffix, description.end()))
+          or _CLOSED_COUNTS_RE.search(suffix)
+      )
     if closed and not _TRAILING_FAILURE_RE.search(remaining):
       continue
     item_start = (
@@ -528,11 +545,15 @@ def _current_audit_prose(lines: list[str], round_num: int) -> list[str]:
     heading = _MARKDOWN_HEADING_RE.fullmatch(line)
     title = (heading[2] if heading else line).strip().strip("*_").strip()
     level = len(heading[1]) if heading else 6
-    if _HISTORY_HEADING_RE.fullmatch(title):
+    current_heading = _CURRENT_HEADING_RE.fullmatch(title)
+    number = current_heading["number"] if current_heading else None
+    if _HISTORY_HEADING_RE.fullmatch(title) or (
+        number and (number.lstrip("0") or "0") != str(round_num)
+    ):
       history_level = level
       continue
     if history_level:
-      if (not heading or level > history_level) and not _CURRENT_HEADING_RE.fullmatch(title):
+      if (not heading or level > history_level) and not current_heading:
         continue
       history_level = 0
     marker = _VERDICT_LINE_RE.fullmatch(line)
