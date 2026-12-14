@@ -5744,6 +5744,22 @@ class TestIfcLive(unittest.TestCase):
                            result["bvh_touching_collision_count"], clashes, result)
           self.assertEqual(result["status"], "issues_found" if clashes else "ok", result)
 
+      with self.subTest(name="equipment_touches_wall_end_edge_only"):
+        path = pathlib.Path(tmp) / "wall_end_edge.ifc"
+        _build_ifc_box_model(path, storeys=[("L1", 0.0)], elements=[
+            dict(wall, storey_idx=0),
+            {"cls": "IfcElectricDistributionBoard", "name": "Board",
+             "lo_mm": (4000, -220, 900), "hi_mm": (4400, 0, 1350), "storey_idx": 0},
+        ])
+        result = _run_embedded_script(
+            audit_tools._IFC_3D_SCRIPT,
+            {"allowed_root": tmp, "ifc_path": str(path), "clash_tolerance_mm": 1.5},
+        )
+        self.assertEqual(result["supported_contacts_count"], 0, result)
+        self.assertEqual(result["bvh_touching_collision_count"], 1, result)
+        self.assertEqual(result["bvh_penetration_clash_count"], 0, result)
+        self.assertEqual(result["status"], "issues_found", result)
+
       with self.subTest(name="equipment_is_not_a_wall"):
         path = pathlib.Path(tmp) / "side_contacts.ifc"
         _build_ifc_box_model(path, storeys=[("L1", 0.0)], elements=[
@@ -6697,6 +6713,12 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
         ("1,5 m clearance for forklifts; 3 racks per bay.", "1,5", "3 racks", "WEAK_CLAUSE_MATCH"),
         *((f"1.5 {unit} applies to 4 fixtures.", "1.5", "4 fixtures", "WEAK_CLAUSE_MATCH")
           for unit in ("kPa", "L/s", "gal", "m\u00b2", "m2", "kgf/cm2", "\u00baC")),
+        # Isolate the unit/suffix checks from the trailing quantity check.
+        ("2.5 MPa compressive strength required.", "2.5", "2.5 MPa", "WEAK_CLAUSE_MATCH"),
+        ("2.5 kN Working Load", "2.5", "2.5 kN", "WEAK_CLAUSE_MATCH"),
+        ("1.5 MM THICK", "1.5", "1.5 mm", "WEAK_CLAUSE_MATCH"),
+        ("1.5 M CLEARANCE", "1.5", "1.5 m", "WEAK_CLAUSE_MATCH"),
+        ("1.5 M AT GRID LINES", "1.5", "1.5 m", "WEAK_CLAUSE_MATCH"),
         ("[p.7] 3.2 Concrete Cover\nProvide 40 mm.", "3.2", "7 bolts", "CROSS_CLAUSE_VALUE_MISMATCH"),
     )
     for doc, clause, value, error in cases:
@@ -6708,6 +6730,58 @@ class TestV36CorpusAndDeliveryPolicy(unittest.TestCase):
           self.assertEqual(result["rows_verified"], int(error is None))
           if error:
             self.assertIn(error, result["precision_counts_by_code"])
+
+  def test_B03_clause_labels_are_not_substrings(self) -> None:
+    numbered = (
+        "Owner Requirements\n"
+        "1. Floor load shall be 100 psf.\n"
+        "2. Roof load shall be 25 psf.\n"
+        "3. Concrete strength shall be 4000 psi.\n"
+        "4. Steel strength shall be 50 ksi.\n"
+    )
+    mismatch = "CROSS_CLAUSE_VALUE_MISMATCH"
+    absent = "CLAUSE_NOT_FOUND"
+    cases = (
+        (numbered, "3", "4000 psi", None),
+        (numbered, "1", "4000 psi", mismatch),
+        (numbered, "2", "50 ksi", mismatch),
+        (numbered, "4", "4000 psi", mismatch),
+        (numbered, "5", "50 ksi", absent),
+        (numbered, "9", "50 ksi", absent),
+        (numbered, "6", "25 psf", absent),
+        (numbered, "25", "25 psf", absent),
+        ("Strength shall be 4000 psi.", "4", "4000 psi", absent),
+        ("25 psf roof load.", "25", "25 psf", absent),
+        ("5.2 Steel Strength\nUse 50 ksi.", "5", "50 ksi", absent),
+        ("See Item 52. Use 25 psf.", "5", "25 psf", absent),
+        ("See Item 5.2. Use 25 psf.", "5", "25 psf", absent),
+        ("See Subsection 5. Use 25 psf.", "5", "25 psf", absent),
+        ("Table 5 mm Cover", "5", "5 mm", absent),
+        ("[p.3] 5) Steel Strength\nUse 50 ksi.", "5", "50 ksi", None),
+        ("5)Steel Strength\nUse 50 ksi.", "5", "50 ksi", None),
+        ("(5) Steel Strength\nUse 50 ksi.", "5", "50 ksi", None),
+        ("(5)Steel Strength\nUse 50 ksi.", "5", "50 ksi", None),
+        ("Refer to the note (5) and use 50 ksi.", "5", "50 ksi", absent),
+        ("A. Steel Strength\nUse 50 ksi.", "a", "50 ksi", None),
+        ("Use a steel strength of 50 ksi.", "A", "50 ksi", absent),
+        ("General Notes: Use 50 ksi.", "General Notes", "50 ksi", None),
+        ("Subgeneral Notes: Use 50 ksi.", "General Notes", "50 ksi", absent),
+        ("General Noteworthy Details: Use 50 ksi.", "General Note", "50 ksi", absent),
+        ("3.3 Concrete Strength\nUse 4000 psi.", "3.3", "4000 psi", None),
+        ("3.3 Concrete Strength\nUse 4000 psi.", "3.9", "4000 psi", absent),
+        *((f"See {label}. Use 25 psf.", code, "25 psf", None)
+          for label, code in (
+              ("Item 5", "5"), ("Clause 5", "5"), ("Section 5", "5"),
+              ("Para 5", "5"), ("No.5", "5"), ("No. 5", "5"), ("Item A", "A"),
+          )),
+    )
+    for doc, clause, value, error in cases:
+      with self.subTest(doc=doc, clause=clause, value=value):
+        row = {"document": "spec.pdf", "clause": clause, "requirement": "Design rule", "value": value}
+        result = audit_tools.audit_register_rows([row], {"spec.pdf": doc})
+        self.assertEqual(result["rows_verified"], int(error is None))
+        if error:
+          self.assertIn(error, result["precision_counts_by_code"])
 
   def test_Y07_corpus_uses_original_title_case(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:

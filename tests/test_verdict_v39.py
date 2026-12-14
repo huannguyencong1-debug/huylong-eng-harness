@@ -47,11 +47,19 @@ class TestV39AuditVerdict(unittest.TestCase):
           self.assertEqual(result.blocking_tags, [f"[{canonical}]"])
           self.assertEqual(result.critical_tags, [] if canonical == "HIGH" else [f"[{canonical}]"])
 
-    for status in ("UNRESOLVED", "FAIL", "OPEN - pending", "Open", "Open/Pending", "VERIFIED", "?"):
+    for status in (
+        "OPEN - pending", "Open", "Open/Pending", "UNRESOLVED", "NOT RESOLVED", "NOT VERIFIED",
+        "UNVERIFIED", "FAIL", "FAILED - unsafe", "PENDING", "WAIVED", "ACCEPTED", "INFO", "", "  ",
+        "?", "PASSING", "COMPLETELY", "OKAY", "N/ABLE",
+    ):
       with self.subTest(status=status):
         self.assertEqual(_parse(_fence(_payload("PASS", "CRITICAL", status))).status, "FIX")
 
-    for status in ("RESOLVED", "Closed", "PASS", "FIXED"):
+    for status in (
+        "RESOLVED", "Closed", "PASS", "FIXED", "PASSED", "VERIFIED", "OK", "DONE", "COMPLETE",
+        "COMPLETED", "N/A", "NOT APPLICABLE", "  Resolved.", "CLOSED - verified",
+        "PASS (manual read: pages 1-4)", "RESOLVED (verified on disk)", "not applicable (out of scope)",
+    ):
       with self.subTest(status=status):
         self.assertEqual(_parse(_fence(_payload("PASS", "CRITICAL", status))).status, "PASS")
         self.assertEqual(_parse(_fence(_payload("FIX", "CRITICAL", status))).status, "INCONCLUSIVE")
@@ -60,7 +68,10 @@ class TestV39AuditVerdict(unittest.TestCase):
       self.assertEqual(_parse(_fence(_payload("PASS", tag))).status, "PASS")
       self.assertEqual(_parse(_fence(_payload("FIX", tag))).status, "INCONCLUSIVE")
 
-    for status, expected in (("UNRESOLVED", "FIX"), ("CLOSED", "INCONCLUSIVE")):
+    for status, expected in (
+        ("UNRESOLVED", "FIX"), ("NOT VERIFIED", "FIX"), ("Resolved.", "INCONCLUSIVE"),
+        ("CLOSED - checked on disk", "INCONCLUSIVE"), ("N/A (out of scope)", "INCONCLUSIVE"),
+    ):
       malformed = _payload("PASS", "critical_safety", status) + " extra text"
       self.assertEqual(_parse(_fence(malformed)).status, expected)
 
@@ -78,7 +89,7 @@ class TestV39AuditVerdict(unittest.TestCase):
     ):
       with self.subTest(wrapped=wrap(_payload("PASS"))):
         active = wrap(_payload("PASS", "critical_safety", "OPEN - pending"))
-        closed = wrap(_payload("PASS", "CRITICAL-SAFETY", "FIXED"))
+        closed = wrap(_payload("PASS", "CRITICAL-SAFETY", "FIXED - verified on disk"))
         self.assertEqual(_parse(active).critical_tags, ["[CRITICAL-SAFETY]"])
         self.assertEqual(_parse(strong_pass + "\n" + active).status, "FIX")
         self.assertEqual(_parse(closed).status, "INCONCLUSIVE")
@@ -102,7 +113,7 @@ class TestV39AuditVerdict(unittest.TestCase):
         "`VERDICT: FIX`",
         "\u201cVERDICT: FIX\u201d",
         "> VERDICT: FIX",
-        "### History\nVERDICT: FIX",
+        "### Audit history\nVERDICT: FIX",
         "Round-1 recap:\nVERDICT: FIX",
     )
     for marker in clean_markers:
@@ -111,7 +122,7 @@ class TestV39AuditVerdict(unittest.TestCase):
 
     for marker in ("VERDICT: FIX", "Final verdict: FIX", "### **VERDICT: FIX** (round 2)"):
       with self.subTest(marker=marker):
-        result = _parse(f"### History\nNotes.\n### Current review\n{marker}\n{finding}\n{strong_pass}")
+        result = _parse(f"### Audit history\nNotes.\n### Current review\n{marker}\n{finding}\n{strong_pass}")
         self.assertEqual(result.status, "FIX")
         self.assertEqual(result.blocking_tags, ["[HIGH]"])
 
@@ -131,39 +142,81 @@ class TestV39AuditVerdict(unittest.TestCase):
         (_fence(_payload("PASS", "CRITICAL SAFETY", "UNRESOLVED")), "FIX", True),
         (_fence(_payload("FIX", "CRITICAL-SAFETY"), "text"), "FIX", True),
     ):
-      with self.subTest(audit=audit), tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        work = root / "work"
-        work.mkdir()
-        session = RealFsSession(str(work), snap_root=str(root), instruction="Deliver output/report.md.")
-        roles = []
+      with self.subTest(audit=audit):
+        self._check_pipeline(audit, status, fixed, "Original report", "Corrected report")
 
-        async def complete(agent, **_):
-          role = agent.role_name
-          if role in roles:
-            return _make_reply(text="Report saved.")
-          roles.append(role)
-          if role == "RECON":
-            return _make_reply(text="Review the report.")
-          if role.startswith("AUDITOR"):
-            return _make_reply(text=audit if role == "AUDITOR-1" else clean)
-          return _make_reply(calls=[("write", "write_file", {
-              "path": "output/report.md",
-              "content": "Corrected report" if role == "ENGINEER-FIX-1" else "Original report",
-          })])
+  def test_B01_pipeline_keeps_verified_delivery(self):
+    closed = _fence(_payload("PASS", "CRITICAL-SAFETY", "VERIFIED (on disk)"))
+    self._check_pipeline(closed, "PASS", False, "FOS=1.65", "Unexpected rewrite")
+    still_open = _fence(_payload("PASS", "CRITICAL-SAFETY", "NOT VERIFIED"))
+    self._check_pipeline(still_open, "FIX", True, "FOS=1.20", "FOS=1.65")
 
-        with (
-            mock.patch.object(engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")),
-            mock.patch.object(serve.PhaseAgent, "complete", complete),
-            mock.patch.object(serve, "time") as clock,
-        ):
-          clock.monotonic.return_value = 1_000.0
-          asyncio.run(serve.solve(session))
+  def test_B02_fallback_keeps_open_findings_under_history_headings(self):
+    for heading in (
+        "## Recap", "History", "**Previous round findings:**",
+        "## Prior rounds\n### Current round", "## Audit History\n### Findings",
+    ):
+      with self.subTest(heading=heading):
+        report = f"{heading}\n1. [CRITICAL-SAFETY] The support failed its capacity check."
+        result = _parse(report + "\nVERDICT: FIX")
+        self.assertEqual(result.status, "FIX")
+        self.assertEqual(result.critical_tags, ["[CRITICAL-SAFETY]"])
+        self.assertEqual(_parse(report + " - RESOLVED\nVERDICT: FIX").status, "INCONCLUSIVE")
 
-        expected_roles = ["RECON", "ENGINEER", "AUDITOR-1"]
-        if fixed:
-          expected_roles.extend(["ENGINEER-FIX-1", "AUDITOR-2"])
-        self.assertEqual(roles, expected_roles)
-        self.assertTrue(any(f"phase[AUDITOR-1]: status={status}" in line for line in session.logs))
-        self.assertEqual((work / "output" / "report.md").read_text(encoding="utf-8"),
-                         "Corrected report" if fixed else "Original report")
+    quoted = "## Recap\n> 1. [CRITICAL-SAFETY] A finding copied from the previous report."
+    self.assertEqual(_parse(quoted + "\nVERDICT: FIX").status, "INCONCLUSIVE")
+
+  def test_B02_generic_headings_do_not_hide_current_verdict_markers(self):
+    clean = _fence(_payload("PASS"))
+    finding = "1. [CRITICAL-SAFETY] The support failed its capacity check."
+    for heading in ("## Recap", "### History"):
+      with self.subTest(heading=heading):
+        self.assertEqual(_parse(f"{heading}\nVERDICT: FIX\n{finding}\n{clean}").status, "FIX")
+
+    retired = f"Round-1 recap:\nVERDICT: FIX (round 1)\n{finding}\n{clean}"
+    self.assertEqual(_parse(retired).status, "PASS")
+
+  def test_B02_pipeline_repairs_open_finding_under_recap(self):
+    report = "## Recap\n1. [CRITICAL-SAFETY] The FOS failed its check."
+    self._check_pipeline(report + "\nVERDICT: FIX", "FIX", True, "FOS=1.20", "FOS=1.65")
+    self._check_pipeline(report + " - RESOLVED\nVERDICT: PASS", "INCONCLUSIVE", False, "FOS=1.65",
+                         "Unexpected rewrite")
+
+  def _check_pipeline(self, audit, status, fixed, original, corrected):
+    clean = _fence(_payload("PASS"))
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      work = root / "work"
+      work.mkdir()
+      session = RealFsSession(str(work), snap_root=str(root), instruction="Deliver output/report.md.")
+      roles = []
+
+      async def complete(agent, **_):
+        role = agent.role_name
+        if role in roles:
+          return _make_reply(text="Report saved.")
+        roles.append(role)
+        if role == "RECON":
+          return _make_reply(text="Review the report.")
+        if role.startswith("AUDITOR"):
+          return _make_reply(text=audit if role == "AUDITOR-1" else clean)
+        return _make_reply(calls=[("write", "write_file", {
+            "path": "output/report.md",
+            "content": corrected if role == "ENGINEER-FIX-1" else original,
+        })])
+
+      with (
+          mock.patch.object(engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")),
+          mock.patch.object(serve.PhaseAgent, "complete", complete),
+          mock.patch.object(serve, "time") as clock,
+      ):
+        clock.monotonic.return_value = 1_000.0
+        asyncio.run(serve.solve(session))
+
+      expected_roles = ["RECON", "ENGINEER", "AUDITOR-1"]
+      if fixed:
+        expected_roles.extend(["ENGINEER-FIX-1", "AUDITOR-2"])
+      self.assertEqual(roles, expected_roles)
+      self.assertTrue(any(f"phase[AUDITOR-1]: status={status}" in line for line in session.logs))
+      self.assertEqual((work / "output" / "report.md").read_text(encoding="utf-8"),
+                       corrected if fixed else original)

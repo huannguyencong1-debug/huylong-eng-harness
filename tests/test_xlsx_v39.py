@@ -1,10 +1,16 @@
+# Copyright 2026 Contributors
+# SPDX-License-Identifier: Apache-2.0
+
 import tempfile
 import unittest
 from pathlib import Path
 
 from openpyxl import Workbook
 
-from tests.test_harness import _run_embedded_script, audit_tools
+if __package__:
+  from .test_harness import _run_embedded_script, audit_tools
+else:
+  from test_harness import _run_embedded_script, audit_tools
 
 
 class WorkbookAuditTests(unittest.TestCase):
@@ -100,3 +106,72 @@ class WorkbookAuditTests(unittest.TestCase):
     result.append(["Total", 30, None, "=SUM(D2:D3)"])
     result.append(["Budget check", "=IF(D4<Parameters!B4,1,0)"])
     self.assert_suspects(book, {"Typed quantity total!B4"})
+
+  def test_B05_result_expression_headers(self):
+    for header in ("Amount (Qty x Rate)", "Line Total = Qty * Unit Price",
+                   "Cost (Area \u00d7 Rate)", "Value = Qty * Rate"):
+      with self.subTest(header=header):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Item", "Qty", "Rate", header, "Total Area (m2)"])
+        sheet.append(["A", 10, 5.5, 58, "=B2*2"])
+        sheet.append(["B", 3, 2, 6, 6])
+        sheet.append(["C", 4, 1.5, "=B4*C4", 8])
+        sheet.append(["Total", None, None, "=SUM(D2:D4)", "=SUM(E2:E4)"])
+        self.assert_suspects(book, {"Sheet!D2", "Sheet!D3"})
+
+  def test_B05_header_row_below_titles(self):
+    for header_row in (4, 10):
+      with self.subTest(header_row=header_row):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Bill of Quantities"])
+        sheet.append(["Currency: USD"])
+        for _ in range(3, header_row):
+          sheet.append([])
+        sheet.append(["Description", "Qty", "Unit Price", "Amount", "Area"])
+        first = header_row + 1
+        sheet.append(["A", 3, 5, 16, 3])
+        sheet.append(["B", 4, 2, f"=B{first + 1}*C{first + 1}", f"=B{first + 1}+1"])
+        sheet.append(["Total", None, None, f"=SUM(D{first}:D{first + 1})",
+                      f"=SUM(E{first}:E{first + 1})"])
+        self.assert_suspects(book, {f"Sheet!D{first}"})
+
+  def test_B05_total_label_suffixes_and_input_description(self):
+    for label in ("Total Project Cost", "TOTAL DIRECT COST", "Total ($)",
+                  "Total Cost (excl. VAT)", "Subtotal materials",
+                  "Sub-total phase 1", "Grand Total after allowances", "Totalizer setting"):
+      with self.subTest(label=label):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["Item", "Qty", "Rate", "Amount"])
+        sheet.append(["A", 10, 5.5, 60])
+        sheet.append(["B", 3, 2, 8])
+        sheet.append(["C", 4, 1.5, 10])
+        sheet.append([label, None, None, "=SUM(D2:D4)"])
+        inputs = book.create_sheet("Inputs")
+        inputs.append(["Description", "Value"])
+        inputs.append(["Unit rate", 8])
+        inputs.append(["Total amount", 500])
+        expected = set() if label == "Totalizer setting" else {f"Sheet!D{row}" for row in range(2, 5)}
+        self.assert_suspects(book, expected)
+
+  def test_B05_product_evidence_needs_a_strict_majority(self):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Item", "Qty", "Rate", "Extension", "Budget", "Supplier Quote"])
+    sheet.append(["A", 1, 10, 10, 10, 10])
+    sheet.append(["B", 2, 20, 40, 41, 40])
+    sheet.append(["C", 3, 30, 90, 92, 92])
+    sheet.append(["D", 4, 40, 163, 163, 163])
+    sheet.append(["Total", None, None, "=SUM(D2:D5)", "=SUM(E2:E5)", "=SUM(F2:F5)"])
+    self.assert_suspects(book, {f"Sheet!D{row}" for row in range(2, 6)})
+
+  def test_B05_total_prefix_in_a_detail_description_preserves_inputs(self):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Description", "Qty", "Unit Price", "Amount"])
+    sheet.append(["Survey", 4, 25, "=B2*C2"])
+    sheet.append(["Total station hire", 2, 40, "=B3*C3"])
+    sheet.append(["Total Project Cost", None, None, "=SUM(D2:D3)"])
+    self.assert_suspects(book, set())

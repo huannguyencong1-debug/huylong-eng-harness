@@ -792,7 +792,11 @@ def audit_register_rows(
               line_start = (st_i == 0) or (doc_txt[doc_txt.rfind("\n", 0, st_i) + 1 : st_i].strip() == "")
               all_found_positions.append((0 if line_start else 1, st_i))
 
-        def _check_vals_in_windows(positions: list[int], is_freeform: bool) -> list[str]:
+        def _check_vals_in_windows(
+            positions: list[int],
+            is_freeform: bool,
+            item_label_re: re.Pattern[str] | None = None,
+        ) -> list[str]:
           req_decs: list[tuple[str, Decimal]] = []
           for num_str in val_nums[:12]:
             raw_clean = num_str.replace("\u2212", "-")
@@ -816,7 +820,12 @@ def audit_register_rows(
           best_missing: list[str] | None = None
           for fpos in positions:
             end_limit = min(len(doc_txt), fpos + 1500)
-            if is_freeform:
+            item_label = item_label_re.match(doc_txt, fpos) if item_label_re else None
+            if item_label:
+              win_start = item_label.end()
+              next_item = item_label_re.search(doc_txt, pos=win_start, endpos=end_limit)
+              win_end = next_item.start() if next_item else end_limit
+            elif is_freeform:
               win_end = end_limit
               win_start = max(0, fpos - 100)
             else:
@@ -860,16 +869,36 @@ def audit_register_rows(
                   ),
               })
         else:
-          # Freeform clause header (e.g. 'General Notes') without numeric token
-          free_words = clause_s.strip().split()
-          free_positions: list[int] = []
-          if free_words:
-            free_rx = re.compile(r"\s+".join(re.escape(w) for w in free_words), re.I)
+          # Freeform references need whole words. A bare item code also needs
+          # a line label or a clause keyword to distinguish it from a quantity.
+          free_pattern = r"\s+".join(re.escape(word) for word in clause_s.split())
+          item_label_re = None
+          if re.fullmatch(r"[0-9]+|[A-Za-z]", clause_s):
+            label_code = r"[0-9]+" if clause_s.isdecimal() else r"[A-Za-z]"
+            item_label_re = re.compile(
+                r"^[ \t]*(?:\[p\.\d+\][ \t]*)?"
+                rf"(?:\(({label_code})\)|({label_code})(?:\)|\.(?=[ \t\r\n]|$)))",
+                re.I | re.M,
+            )
+            free_positions = [
+                label.start() for label in item_label_re.finditer(doc_txt)
+                if (label[1] or label[2]).casefold() == clause_s.casefold()
+            ]
+            free_rx = re.compile(
+                r"(?<!\w)(?:(?:item|clause|section|para(?:graph)?\.?)[ \t]+"
+                rf"|no\.[ \t]*){free_pattern}(?!\w|[.,/-]\w)",
+                re.I,
+            )
+            free_positions.extend(m.start() for m in free_rx.finditer(doc_txt))
+          else:
+            free_rx = re.compile(rf"(?<!\w){free_pattern}(?!\w)", re.I)
             free_positions = [m.start() for m in free_rx.finditer(doc_txt)]
           if free_positions:
             row_clause_ok = True
             if val_nums:
-              miss_free = _check_vals_in_windows(free_positions, is_freeform=True)
+              miss_free = _check_vals_in_windows(
+                  free_positions, is_freeform=True, item_label_re=item_label_re
+              )
               if miss_free:
                 row_value_ok = False
                 findings.append({
@@ -1415,6 +1444,9 @@ RATE_COL_RE = re.compile(r"\b(?:rate|unit\s+(?:price|cost)|(?:price|cost)\s+per)
 INPUT_MEASURE_RE = re.compile(
     r"\b(?:area|length|width|height|volume|weight|count|param(?:eter)?s?)\b", re.I,
 )
+RESULT_WORD_RE = re.compile(r"\b(?:amount|total|cost|value)\b", re.I)
+RESULT_OPERATOR_RE = re.compile(r"\bx\b|[*\u00d7=]", re.I)
+TABLE_HEADER_RE = re.compile(r"\b(?:item|description|unit|value|price|name)\b", re.I)
 PARAMETER_LABEL_COL_RE = re.compile(r"(?:param(?:eter)?s?|inputs?)", re.I)
 SKIP_INPUT_RE = re.compile(
     r"\b(?:id|no|num|row|year|code|zip|clause|req|step|seg|set|phase|voltage)\b",
@@ -1425,9 +1457,10 @@ RATE_QTY_RE = re.compile(
     re.I,
 )
 SUMMARY_SHEET_RE = re.compile(r"(?:summary|total|estimate|cost|boq|takeoff|result|output)", re.I)
-TOTAL_LABEL_RE = re.compile(
-    r"(?:grand\s+total|sub[\s-]*total|total)(?:\s+(?:cost|amount|price|value))?"
-    r"(?:\s*\([A-Z]{3}\))?\s*[:=-]?", re.I,
+TOTAL_LABEL_RE = re.compile(r"(?:grand\s+total|sub[\s-]*total|total)\b", re.I)
+PLAIN_TOTAL_LABEL_RE = re.compile(
+    TOTAL_LABEL_RE.pattern + r"(?:\s+(?:cost|amount|price|value))?(?:\s*\([A-Z]{3}\))?\s*[:=-]?",
+    re.I,
 )
 _TOTAL_SHEET = r"'(?:[^']|'')+'|[\w.]+"
 _TOTAL_COORD = r"\$?[A-Z]{1,3}\$?[1-9]\d*"
@@ -1673,14 +1706,39 @@ def covers_total_range(ranges, row):
   index = bisect_right(ranges, row, key=lambda span: span[0]) - 1
   return index >= 0 and row <= ranges[index][1]
 
-def same_row_amount(value, row, ws_values, qty_cols, rate_cols):
-  quantities = [ws_values.cell(row, col).value for col in qty_cols]
-  rates = [ws_values.cell(row, col).value for col in rate_cols]
-  return any(
-      math.isclose(qty * rate, value, rel_tol=1e-9, abs_tol=1e-6)
-      for qty in quantities if is_number(qty)
-      for rate in rates if is_number(rate)
-  )
+def table_header_rows(ws, max_col):
+  header_patterns = (TABLE_HEADER_RE, CALC_COL_RE, QTY_COL_RE, RATE_COL_RE, INPUT_MEASURE_RE)
+  fallback = []
+  for index, row in enumerate(ws.iter_rows(max_row=min(10, ws.max_row), max_col=max_col), start=1):
+    labels = {
+        cell.column: cell.value.strip()
+        for cell in row if isinstance(cell.value, str) and cell.value.strip() and not is_formula_cell(cell)
+    }
+    if sum(any(pattern.search(label.replace("_", " ")) for pattern in header_patterns)
+           for label in labels.values()) >= 2:
+      return [labels]
+    if index <= 3:
+      fallback.append(labels)
+  return fallback
+
+def has_majority_row_amounts(ws_values, column, spans, last_row, qty_cols, rate_cols):
+  matched = compared = 0
+  for first, last in spans:
+    for row in range(first, min(last, last_row) + 1):
+      value = ws_values.cell(row, column).value
+      if not is_number(value):
+        continue
+      quantities = [ws_values.cell(row, col).value for col in qty_cols]
+      rates = [ws_values.cell(row, col).value for col in rate_cols]
+      quantities = [qty for qty in quantities if is_number(qty)]
+      rates = [rate for rate in rates if is_number(rate)]
+      if not quantities or not rates:
+        continue
+      compared += 1
+      if any(math.isclose(qty * rate, value, rel_tol=1e-9, abs_tol=1e-6)
+             for qty in quantities for rate in rates):
+        matched += 1
+  return 2 * matched > compared
 
 def recalc_lo(lo_bin: str | None, file_path: Path, out_dir: Path) -> tuple[Path | None, str]:
     global active_lo_process
@@ -1759,6 +1817,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
     orig_empty_str_cached = cached_empty_str_coords(snap_xlsx)
     orig_formulas = {}
     total_ranges = defaultdict(lambda: defaultdict(list))
+    aggregate_total_rows = set()
     formula_rows = defaultdict(list)
     last_value_rows = {}
     sheet_names = {name.casefold(): name for name in wb_of.sheetnames}
@@ -1783,7 +1842,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                         if row_has_total_label is None:
                             row_has_total_label = any(
                                 not is_formula_cell(cell) and isinstance(cell.value, str)
-                                and TOTAL_LABEL_RE.fullmatch(cell.value.strip())
+                                and TOTAL_LABEL_RE.match(cell.value.strip().replace("_", " "))
                                 for cell in row_f
                             )
                         if row_has_total_label:
@@ -1791,6 +1850,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                                 aggregate["refs"], s, cf.column, cf.row, sheet_names,
                             ):
                                 total_ranges[target][column].append((first, last))
+                                aggregate_total_rows.add((s, cf.row))
                     if NONDET_VOLATILE_RE.search(ftxt):
                         nondet_volatile_coords.add((s, cf.coordinate))
                     if is_formula_uncached(cv, s, cf.coordinate, orig_empty_str_cached):
@@ -1897,29 +1957,47 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
         if (ws_of.max_column or 0) > 200:
             truncated_col_sheets.append(s)
         ws_v = wb_v[s] if s in wb_v.sheetnames else wb_ov[s]
+        max_col = min(ws_of.max_column or 1, 200)
         hdrs = {}
         parameter_label_cols = set()
-        for hr in range(1, min(4, ws_of.max_row + 1)):
-            for c in range(1, min(ws_of.max_column, 200) + 1):
-                val = ws_of.cell(hr, c).value
-                if isinstance(val, str) and val.strip() and not is_formula_cell(ws_of.cell(hr, c)):
-                    label = val.strip()
-                    hdrs[c] = (hdrs.get(c, "") + " " + label).strip()
-                    if PARAMETER_LABEL_COL_RE.fullmatch(label.replace("_", " ")):
-                        parameter_label_cols.add(c)
+        input_sheet = PARAMETER_LABEL_COL_RE.fullmatch(s.strip())
+        for labels in table_header_rows(ws_of, max_col):
+            for c, label in labels.items():
+                hdrs[c] = (hdrs.get(c, "") + " " + label).strip()
+                if PARAMETER_LABEL_COL_RE.fullmatch(label) or (input_sheet and label.casefold() == "description"):
+                    parameter_label_cols.add(c)
         normalized_hdrs = {col: hdr.replace("_", " ") for col, hdr in hdrs.items()}
-        qty_cols = {col for col, hdr in normalized_hdrs.items() if QTY_COL_RE.search(hdr)}
-        rate_cols = {col for col, hdr in normalized_hdrs.items() if RATE_COL_RE.search(hdr)}
-        input_cols = qty_cols | rate_cols | {col for col, hdr in normalized_hdrs.items() if INPUT_MEASURE_RE.search(hdr)}
-        calculated_cols = {col for col, hdr in normalized_hdrs.items() if CALC_COL_RE.search(hdr)} - input_cols
+        expression_cols = {
+            col for col, hdr in normalized_hdrs.items() if RESULT_WORD_RE.search(hdr) and RESULT_OPERATOR_RE.search(hdr)
+        }
+        qty_cols = {col for col, hdr in normalized_hdrs.items() if QTY_COL_RE.search(hdr)} - expression_cols
+        rate_cols = {col for col, hdr in normalized_hdrs.items() if RATE_COL_RE.search(hdr)} - expression_cols
+        measure_cols = {col for col, hdr in normalized_hdrs.items() if INPUT_MEASURE_RE.search(hdr)} - expression_cols
+        input_cols = qty_cols | rate_cols | measure_cols
+        calculated_cols = expression_cols | (
+            {col for col, hdr in normalized_hdrs.items() if CALC_COL_RE.search(hdr)} - input_cols
+        )
         s_inputs = []
         sheet_total_ranges = total_ranges.get(s, {})
         sheet_formula_ranges = formula_total_ranges.get(s, {})
-        for row_f in ws_of.iter_rows(max_col=min(ws_of.max_column or 1, 200)):
+        amount_cols = {
+            col for col, ranges in sheet_total_ranges.items()
+            if qty_cols and rate_cols and col <= max_col and col not in input_cols and col not in calculated_cols
+            and has_majority_row_amounts(ws_v, col, ranges, last_value_rows.get((s, col), 0), qty_cols, rate_cols)
+        }
+        for row_f in ws_of.iter_rows(max_col=max_col):
             label_cells = [c for c in row_f[:3] if isinstance(c.value, str) and not is_formula_cell(c)]
             labels = [c.value.strip().replace("_", " ") for c in label_cells]
             parameter_row = any(c.column in parameter_label_cols for c in label_cells)
-            total_label = any(TOTAL_LABEL_RE.fullmatch(label) for label in labels)
+            total_label = any(TOTAL_LABEL_RE.match(label) for label in labels)
+            if total_label and (s, row_f[0].row) not in aggregate_total_rows:
+                # Detail descriptions can start with 'Total', e.g. 'Total station hire'.
+                has_detail_inputs = all(
+                    any(is_number(row_f[col - 1].value) or is_formula_cell(row_f[col - 1]) for col in columns)
+                    for columns in (qty_cols, rate_cols)
+                )
+                if has_detail_inputs:
+                    total_label = any(PLAIN_TOTAL_LABEL_RE.fullmatch(label) for label in labels)
             formula_in_total_row = total_label and any(is_formula_cell(cell) for cell in row_f)
             total_hint = any(CALC_COL_RE.search(label) and not (INPUT_MEASURE_RE.search(label)
                              or QTY_COL_RE.search(label) or RATE_COL_RE.search(label)) for label in labels)
@@ -1940,7 +2018,7 @@ with tempfile.TemporaryDirectory(dir=_tmp_base, prefix="hl_xlsx_") as tmp:
                     in_total_range = not input_like and (
                         covers_total_range(sheet_formula_ranges.get(cf.column, ()), cf.row)
                         or (covers_total_range(sheet_total_ranges.get(cf.column, ()), cf.row)
-                            and (calculated or same_row_amount(fv, cf.row, ws_v, qty_cols, rate_cols)))
+                            and (calculated or cf.column in amount_cols))
                     )
                     if in_total_range or (
                         cf.row > 1

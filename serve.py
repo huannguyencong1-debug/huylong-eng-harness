@@ -274,7 +274,10 @@ _VERDICT_FIELDS_RE = re.compile(r'"(verdict|items)"\s*:', re.I)
 _BARE_JSON_START_RE = re.compile(r"^[ \t]*\{", re.M)
 _TRAILING_JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*")|(?<=[\w"}\]])\s*,(?=\s*[]}])')
 _AUDIT_ITEM_FIELDS_RE = re.compile(r'"(tag|status)"\s*:\s*"([^"\r\n]*)"', re.I)
-_CLOSED_AUDIT_STATUSES = {"RESOLVED", "CLOSED", "PASS", "FIXED"}
+_CLOSED_AUDIT_STATUS_RE = re.compile(
+    r"(?:RESOLVED|CLOSED|FIXED|PASS(?:ED)?|VERIFIED|OK|DONE|COMPLETE(?:D)?|N/A|NOT[ \t]+APPLICABLE)\b",
+    re.I,
+)
 _AUDIT_TAG_ALIASES = {
     "CRITICAL": "CRITICAL-SAFETY",
     "SAFETY": "CRITICAL-SAFETY",
@@ -287,11 +290,11 @@ _LEGACY_FIX_RE = re.compile(r"\s*(?:#{1,6}\s*)?[*_]*(?:(?:final|audit)\s+)?VERDI
 _VERDICT_ROUND_RE = re.compile(r"\(\s*round[ -]+(\d+)\b", re.I)
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$")
 _HISTORY_HEADING_RE = re.compile(
-    r"(?:audit history|history|historical (?:findings|verdicts)|recap|"
+    r"(?:audit history|historical (?:findings|verdicts)|"
     r"(?:prior|previous|earlier)[ -](?:rounds?|audits?)(?:[ -]+(?:recap|history|findings))?|"
     r"round[ -]+\d+[ -]+(?:recap|history))\s*:?[ \t]*", re.I,
 )
-_CURRENT_HEADING_RE = re.compile(r"current (?:round|audit|review|findings)\s*:", re.I)
+_CURRENT_HEADING_RE = re.compile(r"current (?:round(?: findings)?|audit|review|findings)\s*:?", re.I)
 _QUOTED_PROSE_RE = re.compile(r"^\s*(?:#{1,6}\s+)?[*_]*[`'\"\u2018\u2019\u201c\u201d>]")
 _ROUND_RECHECK_RE = re.compile(r"\(\s*round[ -]+\d+\s*\)[.!]?\s+rechecked on disk\s*:\s*(\S.*)", re.I)
 _RECHECK_FAILURE_RE = re.compile(r"\b(?:fail(?:ed|ing|s)?|open|unresolved|unverified|unsafe)\b", re.I)
@@ -407,7 +410,7 @@ def _normalize_audit_tag(tag: str) -> str:
 
 
 def _is_open_audit_status(status: str) -> bool:
-  return status.strip().upper() not in _CLOSED_AUDIT_STATUSES
+  return not _CLOSED_AUDIT_STATUS_RE.match(status.lstrip())
 
 
 def _is_blocking_tag(tag: str) -> bool:
@@ -518,12 +521,10 @@ def _legacy_audit_findings(line: str, *, explicit_fix: bool) -> list[tuple[str, 
 
 
 def _current_audit_prose(lines: list[str], round_num: int) -> list[str]:
-  """Exclude quoted prose, retired round markers, and history sections."""
+  """Scope legacy verdict markers and contradictions to the current round."""
   current = []
   history_level = 0
   for line in lines:
-    if _QUOTED_PROSE_RE.match(line):
-      continue
     heading = _MARKDOWN_HEADING_RE.fullmatch(line)
     title = (heading[2] if heading else line).strip().strip("*_").strip()
     level = len(heading[1]) if heading else 6
@@ -582,7 +583,8 @@ def _parse_audit_verdict(
         raw_text=text or "",
     )
   lines, blocks, weak = _audit_response_parts(text)
-  prose = _current_audit_prose(lines, round_num)
+  visible_prose = [line for line in lines if not _QUOTED_PROSE_RE.match(line)]
+  current_prose = _current_audit_prose(visible_prose, round_num)
   verdict = ""
   findings = _weak_audit_findings(lines, weak)
   malformed_lines = []
@@ -603,16 +605,16 @@ def _parse_audit_verdict(
   legacy_fix = any(
       (marker := _VERDICT_LINE_RE.fullmatch(line)) and marker["verdict"].upper() == "FIX"
       and _LEGACY_FIX_RE.match(line)
-      for line in prose
+      for line in current_prose
   )
   legacy_pass = any(
       (marker := _VERDICT_LINE_RE.fullmatch(line)) and marker["verdict"].upper() == "PASS"
-      for line in prose
+      for line in current_prose
   )
   for line in malformed_lines:
     findings.extend(finding for finding in _legacy_audit_findings(line, explicit_fix=False)
                     if _is_blocking_tag(finding[0]))
-  for line in prose:
+  for line in current_prose if verdict == "PASS" else visible_prose:
     numbered = bool(_NUMBERED_FINDING_RE.match(line))
     line_findings = _legacy_audit_findings(line, explicit_fix=legacy_fix)
     if verdict == "PASS":
