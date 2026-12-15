@@ -1,4 +1,7 @@
 # Copyright 2026 Google LLC
+# Modifications Copyright 2026 Huy Long Engineering Contributors (V2.5: 12-attempt
+# Retry-After/httpx transport resilience, shared cooldown, completed-turn retention,
+# and safe file/compaction guards; preserves prefix caching).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -29,11 +32,15 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import email.utils
 import json
 import os
 import posixpath
+import random
 import re
 import sys
+import time
 import types
 from typing import Any
 
@@ -41,6 +48,28 @@ import openai
 import taskbridge
 
 MODEL = os.environ.get("MODEL_NAME", "")
+MODEL_API = os.environ.get("MODEL_API", "")
+
+
+def _discover_transport_errors() -> tuple[type[BaseException], ...]:
+  """Collects loaded HTTP transport error base classes without extra imports."""
+  errs: list[type[BaseException]] = [ConnectionError]
+  for mod_name in ("httpx2", "httpx"):
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+      continue
+    for cls_name in ("HTTPError", "TransportError", "TimeoutException"):
+      cls = getattr(mod, cls_name, None)
+      if (
+          isinstance(cls, type)
+          and issubclass(cls, BaseException)
+          and cls not in errs
+      ):
+        errs.append(cls)
+  return tuple(errs)
+
+
+_TRANSPORT_ERRORS = _discover_transport_errors()
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
@@ -66,7 +95,16 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_MAX_ATTEMPTS = max(1, int(os.environ.get("RETRY_MAX_ATTEMPTS", "12")))
+RETRY_MAX_WAIT_SEC = max(1, int(os.environ.get("RETRY_MAX_WAIT_SEC", "180")))
+_BASE_RETRY_WAITS = (5, 10, 20, 40, 60, 90, 120, 150, 180)
+RETRY_WAITS = tuple(
+    min(
+        RETRY_MAX_WAIT_SEC,
+        _BASE_RETRY_WAITS[min(i, len(_BASE_RETRY_WAITS) - 1)],
+    )
+    for i in range(RETRY_MAX_ATTEMPTS)
+)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -797,6 +835,46 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+def _parse_retry_after(exc: BaseException) -> float | None:
+  """Extracts a bounded Retry-After delay (seconds) from an APIStatusError."""
+  resp = getattr(exc, "response", None)
+  headers = getattr(resp, "headers", None)
+  if headers is None:
+    return None
+  raw = headers.get("retry-after") or headers.get("Retry-After")
+  if not raw:
+    return None
+  raw_s = str(raw).strip()
+  try:
+    sec = float(raw_s)
+    if sec != sec or sec <= 0:
+      return None
+    return min(float(RETRY_MAX_WAIT_SEC), max(1.0, sec))
+  except ValueError:
+    pass
+  try:
+    dt = email.utils.parsedate_to_datetime(raw_s)
+    if dt.tzinfo is None:
+      dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    if delta <= 0:
+      return None
+    return min(float(RETRY_MAX_WAIT_SEC), max(1.0, delta))
+  except (TypeError, ValueError, OverflowError):
+    return None
+
+
+def _compute_retry_wait(attempt_idx: int, exc: BaseException) -> float:
+  """Returns wait seconds combining Retry-After with bounded exponential backoff."""
+  base = float(RETRY_WAITS[min(attempt_idx, len(RETRY_WAITS) - 1)])
+  jitter = random.uniform(0.0, min(3.0, base * 0.15))
+  computed = min(float(RETRY_MAX_WAIT_SEC), base + jitter)
+  ra = _parse_retry_after(exc)
+  if ra is not None:
+    return min(float(RETRY_MAX_WAIT_SEC), max(computed, ra))
+  return computed
+
+
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
 
@@ -819,6 +897,7 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self._retry_not_before: float = 0.0
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -944,7 +1023,7 @@ class Agent:
               await self.complete(tool_choice="none", reserve=reserve, head="")
           ).text
       )
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (CutOff, openai.OpenAIError, OutOfTime) + _TRANSPORT_ERRORS:
       text = ""
     return text or self.session.final_message
 
@@ -961,8 +1040,14 @@ class Agent:
     for spec in self.session.mcp_servers:
       server = MCPServer(self.session, spec)
       try:
-        await server.start()
-      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await asyncio.wait_for(server.start(), timeout=60.0)
+      except (
+          taskbridge.TaskError,
+          RuntimeError,
+          ValueError,
+          OSError,
+          asyncio.TimeoutError,
+      ) as exc:
         await self.session.log(f"MCP server {server.name} unavailable: {exc}")
         continue
       for t in server.tools:
@@ -1079,8 +1164,15 @@ class Agent:
         reason.
     """
     reserve = self.finish_margin if reserve is None else reserve
-    waits = iter(RETRY_WAITS)
+    attempt = 0
     while True:
+      cool = self._retry_not_before - time.monotonic()
+      if cool > 0:
+        left = self.session.time_left()
+        if left is not None and left - cool < reserve:
+          raise OutOfTime(f"cooldown {cool:.1f}s exceeds phase budget")
+        await asyncio.sleep(cool)
+        self._retry_not_before = 0.0
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
@@ -1092,28 +1184,34 @@ class Agent:
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
-        failure = exc
+        failure: BaseException = exc
       except StreamBadRequest as exc:
         if await self.remedy(str(exc)):
           continue
         raise
       # a connection error, a timeout, or a stream that errored or ended early
-      except (openai.APIError, StreamCut) as exc:
+      except (openai.APIError, StreamCut) + _TRANSPORT_ERRORS as exc:
         failure = exc
-      wait = next(waits, None)
-      if wait is None:
+      if attempt >= RETRY_MAX_ATTEMPTS:
         raise failure
+      wait = _compute_retry_wait(attempt, failure)
+      attempt += 1
+      self._retry_not_before = max(
+          self._retry_not_before, time.monotonic() + wait
+      )
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
             f"model call failed ({str(failure)[:300]}); no time left to wait"
-            f" {wait}s"
+            f" {wait:.1f}s"
         )
         raise OutOfTime(str(failure)[:300]) from failure
       await self.session.log(
-          f"model call failed ({str(failure)[:300]}); again in {wait}s"
+          f"model call failed ({str(failure)[:300]}); retry"
+          f" {attempt}/{RETRY_MAX_ATTEMPTS} in {wait:.1f}s"
       )
       await asyncio.sleep(wait)
+      self._retry_not_before = 0.0
 
   async def remedy(self, error: str) -> bool:
     """Adjusts request parameters for the next call after a bad request.
@@ -1160,7 +1258,11 @@ class Agent:
     Returns:
       `True` if calls now go to the Responses API.
     """
-    if self.responses or not RESPONSES_ONLY.search(error):
+    if (
+        self.responses
+        or MODEL_API.startswith("google-cloud/")
+        or not RESPONSES_ONLY.search(error)
+    ):
       return False
     self.responses = True
     return True
@@ -1379,17 +1481,25 @@ class Agent:
         raise
       raise CutOff() from None
     except openai.APIError as exc:
-      # the SDK raises an error sent inside a chat stream as an APIError
-      said = {
-          "message": getattr(exc, "message", None) or str(exc),
-          "type": getattr(exc, "type", None),
-          "code": getattr(exc, "code", None),
-      }
-      if isinstance(exc, openai.APIStatusError) or isinstance(
-          stream_error(said), StreamCut
-      ):
-        raise
-      raise StreamBadRequest(said["message"]) from exc
+      if reply.finish is not None and (reply.text or reply.calls):
+        pass
+      else:
+        # the SDK raises an error sent inside a chat stream as an APIError
+        said = {
+            "message": getattr(exc, "message", None) or str(exc),
+            "type": getattr(exc, "type", None),
+            "code": getattr(exc, "code", None),
+        }
+        if isinstance(exc, openai.APIStatusError) or isinstance(
+            stream_error(said), StreamCut
+        ):
+          raise
+        raise StreamBadRequest(said["message"]) from exc
+    except _TRANSPORT_ERRORS as exc:
+      if reply.finish is not None and (reply.text or reply.calls):
+        pass
+      else:
+        raise StreamCut(f"transport error during stream: {exc}") from exc
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       # some open models leak chat-template tokens into it
@@ -1590,7 +1700,10 @@ class Agent:
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
     """
-    data = await self.session.read_file(self.path(path))
+    try:
+      data = await self.session.read_file(self.path(path))
+    except OSError as exc:
+      return f"error: could not read {path} ({exc})"
     if b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
@@ -1631,7 +1744,11 @@ class Agent:
       Confirmation string or an error message if `old_text` is missing or
       ambiguous.
     """
-    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    try:
+      raw = await self.session.read_file(self.path(path))
+      text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+      return f"error: could not edit {path} ({exc})"
     count = text.count(old_text) if old_text else 0
     if count == 0:
       return f"error: old_text was not found in {path}"
@@ -1709,21 +1826,30 @@ class Agent:
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts)
+    cool = self._retry_not_before - time.monotonic()
+    if cool > 0:
+      left = self.session.time_left()
+      if left is None or left - cool >= self.finish_margin:
+        await asyncio.sleep(cool)
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    except (
+        openai.APIError,
+        StreamCut,
+        asyncio.TimeoutError,
+    ) + _TRANSPORT_ERRORS as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return bool(cuts)
     await self.report(notes)
-    if notes.finish is None:
+    if notes.finish is None or notes.finish == "content_filter":
       await self.session.log(
-          "context: the notes were cut short, so the turns are kept"
+          "context: the notes were cut short or filtered, so the turns are kept"
       )
       return bool(cuts)
     text = visible(notes.text)

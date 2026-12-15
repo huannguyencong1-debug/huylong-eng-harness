@@ -23,6 +23,7 @@ Architecture:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -53,6 +54,34 @@ PASS_RE = re.compile(
     r"^\s*[*_`\"']*PASS[*_`\"']*(?:[.!][*_`\"']*)?\s*$",
     re.I,
 )
+_PASS_FINAL_LINE_RE = re.compile(
+    r"^\s*(?:[*_`\"'#>\-\s]*)(?:(?:final\s+|audit\s+)?verdict\s*[:\-]\s*)?"
+    r"[*_`\"']*PASS[*_`\"']*(?:[.!][*_`\"']*)?\s*$",
+    re.I,
+)
+_OPEN_DEFECT_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,4}\s*)?(?:FIX\s+ITEMS|VERDICT\s*:\s*FIX|REQUIRED\s+FIXES)"
+    r"|\[(?:CRITICAL(?:-[A-Z0-9_-]+)?|MISSING-DELIVERABLE|HIGH)\]"
+    r"|(?:^|\n)\s*(?:[-*]\s*|\d+[.)]\s+)(?:FIX\b|FAIL\b|CRITICAL\b|ERROR\b|MUST\s+FIX\b)"
+    r"|\bstatus\s*[:=]\s*[\"']?OPEN\b",
+    re.I,
+)
+_TRANSIENT_ERRORS = (
+    engine.openai.OpenAIError,
+    engine.StreamCut,
+    engine.OutOfTime,
+    engine.CutOff,
+) + engine._TRANSPORT_ERRORS
+
+
+def _step_down_effort(level: str) -> str:
+  """Lowers reasoning effort by one notch for transient recovery."""
+  order = ("max", "high", "medium", "low", "")
+  cleaned = (level or "").strip().lower()
+  if cleaned in order:
+    idx = order.index(cleaned)
+    return order[min(idx + 1, len(order) - 1)]
+  return "low"
 
 KNOWLEDGE_TOOLS = [
     engine.tool(
@@ -158,9 +187,32 @@ MUTATING_MCP_HINT = re.compile(
 )
 
 
+def _strip_code_fences(text: str) -> str:
+  """Removes fenced code blocks so verdicts inside examples are ignored."""
+  out: list[str] = []
+  in_fence = False
+  for line in text.splitlines():
+    if re.match(r"^\s*```", line):
+      in_fence = not in_fence
+      continue
+    if not in_fence:
+      out.append(line)
+  return "\n".join(out)
+
+
 def _is_pass_verdict(text: str) -> bool:
-  """Returns True iff `text` is a standalone PASS verdict (inline markdown allowed)."""
-  return isinstance(text, str) and bool(PASS_RE.fullmatch(text))
+  """Returns True for standalone PASS or clean audit summary ending in PASS."""
+  if not isinstance(text, str) or not text.strip():
+    return False
+  if PASS_RE.fullmatch(text):
+    return True
+  plain = _strip_code_fences(text)
+  if _OPEN_DEFECT_RE.search(plain):
+    return False
+  non_empty = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+  if not non_empty:
+    return False
+  return bool(_PASS_FINAL_LINE_RE.fullmatch(non_empty[-1]))
 
 
 def _is_mutating_mcp_tool(name: str) -> bool:
@@ -419,7 +471,11 @@ class PhaseAgent(engine.Agent):
     try:
       reply = await self.complete(tool_choice="none", reserve=reserve, head="")
       text = engine.visible(reply.text)
-    except (engine.CutOff, engine.openai.OpenAIError, engine.OutOfTime):
+    except (
+        engine.CutOff,
+        engine.openai.OpenAIError,
+        engine.OutOfTime,
+    ) + engine._TRANSPORT_ERRORS:
       text = ""
     out = text or self.session.final_message
     if self.messages and self.messages[-1].get("role") == "user":
@@ -611,13 +667,24 @@ async def solve(session: taskbridge.Session) -> str:
       deadline_epoch=recon_deadline,
       reasoning_effort=RECON_EFFORT,
   )
-  brief = await recon.run_phase(
-      prompts.RECON_SYSTEM.format(workdir=session.workdir, mcp=mcp_note),
-      session.instruction,
-      update_final_message=False,
-      max_turns=RECON_MAX_TURNS,
-  )
+  try:
+    brief = await recon.run_phase(
+        prompts.RECON_SYSTEM.format(workdir=session.workdir, mcp=mcp_note),
+        session.instruction,
+        update_final_message=False,
+        max_turns=RECON_MAX_TURNS,
+    )
+  except _TRANSIENT_ERRORS as exc:
+    await session.log(
+        f"phase[RECON]: degraded ({type(exc).__name__}: {str(exc)[:200]});"
+        " proceeding directly to ENGINEER"
+    )
+    brief = recon.session.final_message or (
+        "(Phase 1 reconnaissance interrupted by transient model error; inspect"
+        " workspace directly before building deliverables.)"
+    )
   effort_dropped = recon._effort_dropped
+  shared_cooldown = recon._retry_not_before
 
   # Phase 2 & 3: Lead Engineer + Optimizer (full tools)
   eng_left_min = max(1, int((engineer_deadline - time.monotonic()) // 60))
@@ -631,6 +698,7 @@ async def solve(session: taskbridge.Session) -> str:
       deadline_epoch=engineer_deadline,
       reasoning_effort=ENGINEER_EFFORT,
   )
+  engineer._retry_not_before = shared_cooldown
   if effort_dropped:
     engineer._effort_dropped = True
     engineer.effort = {}
@@ -642,15 +710,48 @@ async def solve(session: taskbridge.Session) -> str:
       "optimize any design objective without breaking hard constraints, and "
       "reply with a clear summary of every deliverable and key result."
   )
-  summary = await engineer.run_phase(
-      prompts.ENGINEER_SYSTEM.format(
-          workdir=session.workdir, mcp=mcp_note, minutes=eng_left_min
-      ),
-      engineer_prompt,
-      update_final_message=True,
-      max_turns=ENGINEER_MAX_TURNS,
-  )
+  try:
+    summary = await engineer.run_phase(
+        prompts.ENGINEER_SYSTEM.format(
+            workdir=session.workdir, mcp=mcp_note, minutes=eng_left_min
+        ),
+        engineer_prompt,
+        update_final_message=True,
+        max_turns=ENGINEER_MAX_TURNS,
+    )
+  except _TRANSIENT_ERRORS as exc:
+    rem_eng = engineer._phase_left()
+    if rem_eng is None or rem_eng > MIN_PHASE_SEC:
+      await session.log(
+          f"phase[ENGINEER]: transient error ({type(exc).__name__}); cooling"
+          " 30s and retrying at stepped-down effort"
+      )
+      await asyncio.sleep(min(30.0, max(1.0, (rem_eng or 60.0) / 10.0)))
+      engineer.set_effort(_step_down_effort(ENGINEER_EFFORT))
+      try:
+        summary = await engineer.run_phase(
+            "",
+            "Continue from your saved files on disk, finish any remaining"
+            " deliverables and verification, and return your concise delivery"
+            " summary.",
+            continue_existing=True,
+            update_final_message=True,
+            max_turns=FIX_MAX_TURNS,
+        )
+      except _TRANSIENT_ERRORS as exc2:
+        await session.log(
+            f"phase[ENGINEER]: degraded after retry ({type(exc2).__name__});"
+            " preserving saved deliverables on disk"
+        )
+        summary = session.final_message
+    else:
+      await session.log(
+          f"phase[ENGINEER]: degraded ({type(exc).__name__}); preserving saved"
+          " deliverables on disk"
+      )
+      summary = session.final_message
   effort_dropped = effort_dropped or engineer._effort_dropped
+  shared_cooldown = max(shared_cooldown, engineer._retry_not_before)
 
   # Phase 4: Independent Fresh-Context Safety & Quality Audit + Fix Loop
   for round_idx in range(1, MAX_AUDIT_ROUNDS + 1):
@@ -674,6 +775,7 @@ async def solve(session: taskbridge.Session) -> str:
         deadline_epoch=audit_slice,
         reasoning_effort=AUDIT_EFFORT,
     )
+    auditor._retry_not_before = shared_cooldown
     if effort_dropped:
       auditor._effort_dropped = True
       auditor.effort = {}
@@ -684,13 +786,21 @@ async def solve(session: taskbridge.Session) -> str:
         "Independently audit every deliverable on disk now. Reply `PASS` if "
         "everything holds, or provide a numbered list of concrete fix items."
     )
-    verdict = await auditor.run_phase(
-        prompts.AUDITOR_SYSTEM.format(workdir=session.workdir, mcp=mcp_note),
-        audit_prompt,
-        update_final_message=False,
-        max_turns=AUDITOR_MAX_TURNS,
-    )
+    try:
+      verdict = await auditor.run_phase(
+          prompts.AUDITOR_SYSTEM.format(workdir=session.workdir, mcp=mcp_note),
+          audit_prompt,
+          update_final_message=False,
+          max_turns=AUDITOR_MAX_TURNS,
+      )
+    except _TRANSIENT_ERRORS as exc:
+      await session.log(
+          f"phase[AUDITOR-{round_idx}]: degraded ({type(exc).__name__});"
+          " retaining verified deliverables on disk"
+      )
+      break
     effort_dropped = effort_dropped or auditor._effort_dropped
+    shared_cooldown = max(shared_cooldown, auditor._retry_not_before)
     await session.log(f"phase[AUDITOR-{round_idx}]: {verdict[:400]}")
 
     if _is_pass_verdict(verdict):
@@ -709,6 +819,7 @@ async def solve(session: taskbridge.Session) -> str:
     )
     engineer.role_name = f"ENGINEER-FIX-{round_idx}"
     engineer.deadline_epoch = fix_deadline
+    engineer._retry_not_before = shared_cooldown
     if effort_dropped:
       engineer._effort_dropped = True
     engineer.set_effort(AUDIT_EFFORT)
@@ -720,14 +831,22 @@ async def solve(session: taskbridge.Session) -> str:
         "safety constraints and deliverable paths, and return an updated "
         "concise delivery summary."
     )
-    summary = await engineer.run_phase(
-        "",
-        fix_prompt,
-        continue_existing=True,
-        update_final_message=True,
-        max_turns=FIX_MAX_TURNS,
-    )
+    try:
+      summary = await engineer.run_phase(
+          "",
+          fix_prompt,
+          continue_existing=True,
+          update_final_message=True,
+          max_turns=FIX_MAX_TURNS,
+      )
+    except _TRANSIENT_ERRORS as exc:
+      await session.log(
+          f"phase[ENGINEER-FIX-{round_idx}]: degraded ({type(exc).__name__});"
+          " retaining saved deliverables on disk"
+      )
+      break
     effort_dropped = effort_dropped or engineer._effort_dropped
+    shared_cooldown = max(shared_cooldown, engineer._retry_not_before)
 
   return summary or session.final_message or "(completed without summary)"
 

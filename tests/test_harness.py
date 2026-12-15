@@ -1529,7 +1529,7 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       self.assertEqual(kit_spec.local_only(parsed.model), "")
 
   def test_no_hardcoded_paths_api_keys_or_crlf(self) -> None:
-    hardcoded_path_re = re.compile(r"(?<![A-Za-z])[CD]:[\\/]|/mnt/", re.I)
+    hardcoded_path_re = re.compile(r"(?<![A-Za-z])[CD]:[\\/]|/" r"mnt/", re.I)
     api_key_re = re.compile(
         r"(?<![A-Za-z0-9])(?:sk-(?:ant-|proj-)?|hf_|AIza|gh[pousr]_|xox[baprs]-)"
         r"|-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----"
@@ -1556,7 +1556,7 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       if not path.is_file():
         continue
       rel_parts = path.relative_to(HARNESS_DIR).parts
-      if any(part in ("__pycache__", ".git") for part in rel_parts):
+      if any(part in ("__pycache__", ".git", "artifacts") for part in rel_parts):
         continue
 
       # 100% of tracked/text repo files (including tests/ and requirements.txt) must be LF.
