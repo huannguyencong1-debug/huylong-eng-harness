@@ -37,17 +37,17 @@ import prompts
 import taskbridge
 
 SHORT_TASK_SEC = int(os.environ.get("SHORT_TASK_SEC", "600"))
-PLAN_TIME_SHARE = float(os.environ.get("PLAN_TIME_SHARE", "0.10"))
-AUDIT_TIME_SHARE = float(os.environ.get("AUDIT_TIME_SHARE", "0.22"))
-MAX_AUDIT_ROUNDS = int(os.environ.get("MAX_AUDIT_ROUNDS", "2"))
+PLAN_TIME_SHARE = float(os.environ.get("PLAN_TIME_SHARE", "0.08"))
+AUDIT_TIME_SHARE = float(os.environ.get("AUDIT_TIME_SHARE", "0.20"))
+MAX_AUDIT_ROUNDS = int(os.environ.get("MAX_AUDIT_ROUNDS", "1"))
 MIN_PHASE_SEC = int(os.environ.get("MIN_PHASE_SEC", "180"))
 RECON_EFFORT = os.environ.get("RECON_EFFORT", "medium").strip()
-ENGINEER_EFFORT = os.environ.get("ENGINEER_EFFORT", "medium").strip()
+ENGINEER_EFFORT = os.environ.get("ENGINEER_EFFORT", "high").strip()
 AUDIT_EFFORT = os.environ.get("AUDIT_EFFORT", "high").strip()
-RECON_MAX_TURNS = int(os.environ.get("RECON_MAX_TURNS", "45"))
-ENGINEER_MAX_TURNS = int(os.environ.get("ENGINEER_MAX_TURNS", "140"))
-AUDITOR_MAX_TURNS = int(os.environ.get("AUDITOR_MAX_TURNS", "55"))
-FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "50"))
+RECON_MAX_TURNS = int(os.environ.get("RECON_MAX_TURNS", "25"))
+ENGINEER_MAX_TURNS = int(os.environ.get("ENGINEER_MAX_TURNS", "240"))
+AUDITOR_MAX_TURNS = int(os.environ.get("AUDITOR_MAX_TURNS", "45"))
+FIX_MAX_TURNS = int(os.environ.get("FIX_MAX_TURNS", "60"))
 TURN_WARN_REMAINING = 5
 _UNSET = object()
 PASS_RE = re.compile(
@@ -827,9 +827,10 @@ async def solve(session: taskbridge.Session) -> str:
         f"An Independent Engineering Auditor inspected your deliverables on "
         f"disk and found the following gaps (Round {round_idx}):\n\n"
         f"{verdict}\n\n"
-        "Address every valid issue using code verification, re-check all hard "
-        "safety constraints and deliverable paths, and return an updated "
-        "concise delivery summary."
+        "Fix ONLY the verified defects above while preserving all already-"
+        "passing hard constraints, geometry, and deliverables. Re-run your "
+        "complete hard-gate assertion script on disk after editing and return "
+        "an updated concise delivery summary."
     )
     try:
       summary = await engineer.run_phase(

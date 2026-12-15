@@ -1,7 +1,7 @@
 # Copyright 2026 Google LLC
-# Modifications Copyright 2026 Huy Long Engineering Contributors (V2.5: 12-attempt
-# Retry-After/httpx transport resilience, shared cooldown, completed-turn retention,
-# and safe file/compaction guards; preserves prefix caching).
+# Modifications Copyright 2026 Huy Long Engineering Contributors (V2.6: 12-attempt
+# Retry-After/transport resilience, shared cooldown, completed-turn retention,
+# 1800s high-effort timeout, and safe file/compaction guards; preserves prefix caching).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -164,7 +164,7 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=900,
+    timeout=1800,
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \

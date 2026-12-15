@@ -893,6 +893,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       raise AssertionError(f"Unexpected role/turn: {role} #{turn}")
 
     with (
+        mock.patch.object(serve, "MAX_AUDIT_ROUNDS", 2),
         mock.patch.object(
             engine.Agent,
             "connect_mcp",
@@ -942,6 +943,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       raise AssertionError(f"Unexpected role: {role}")
 
     with (
+        mock.patch.object(serve, "MAX_AUDIT_ROUNDS", 2),
         mock.patch.object(
             engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")
         ),
@@ -951,15 +953,16 @@ class TestPhaseAgentAndServe(unittest.TestCase):
 
     self.assertEqual(result, "Optimized cable size cleanly.")
     self.assertEqual(serve.RECON_EFFORT, "medium")
-    self.assertEqual(serve.ENGINEER_EFFORT, "medium")
+    self.assertEqual(serve.ENGINEER_EFFORT, "high")
     self.assertEqual(serve.AUDIT_EFFORT, "high")
-    self.assertEqual(serve.RECON_MAX_TURNS, 45)
-    self.assertEqual(serve.ENGINEER_MAX_TURNS, 140)
-    self.assertEqual(serve.AUDITOR_MAX_TURNS, 55)
-    self.assertEqual(serve.FIX_MAX_TURNS, 50)
+    self.assertEqual(serve.RECON_MAX_TURNS, 25)
+    self.assertEqual(serve.ENGINEER_MAX_TURNS, 240)
+    self.assertEqual(serve.AUDITOR_MAX_TURNS, 45)
+    self.assertEqual(serve.FIX_MAX_TURNS, 60)
+    self.assertEqual(serve.MAX_AUDIT_ROUNDS, 1)
     self.assertEqual(efforts_by_role["RECON"], {"reasoning_effort": "medium"})
     self.assertEqual(
-        efforts_by_role["ENGINEER"], {"reasoning_effort": "medium"}
+        efforts_by_role["ENGINEER"], {"reasoning_effort": "high"}
     )
     self.assertEqual(efforts_by_role["AUDITOR-1"], {"reasoning_effort": "high"})
     self.assertEqual(
@@ -969,10 +972,10 @@ class TestPhaseAgentAndServe(unittest.TestCase):
 
     joined_logs = "\n".join(session.logs)
     self.assertIn("phase[RECON]: starting", joined_logs)
-    self.assertIn("effort=medium, max_turns=45", joined_logs)
-    self.assertIn("effort=medium, max_turns=140", joined_logs)
-    self.assertIn("effort=high, max_turns=55", joined_logs)
-    self.assertIn("effort=high, max_turns=50", joined_logs)
+    self.assertIn("effort=medium, max_turns=25", joined_logs)
+    self.assertIn("effort=high, max_turns=240", joined_logs)
+    self.assertIn("effort=high, max_turns=45", joined_logs)
+    self.assertIn("effort=high, max_turns=60", joined_logs)
 
   def test_empty_effort_consistent_in_init_and_set_effort(self) -> None:
     session = _FakeSession(time_left_sec=10000.0)
@@ -1029,9 +1032,9 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       asyncio.run(serve.solve(e2e_session))
 
     self.assertEqual(seen["RECON"], {})
-    self.assertEqual(seen["ENGINEER"], {"reasoning_effort": "medium"})
+    self.assertEqual(seen["ENGINEER"], {"reasoning_effort": "high"})
     self.assertEqual(seen["AUDITOR-1"], {"reasoning_effort": "high"})
-    self.assertIn("effort=none, max_turns=45", "\n".join(e2e_session.logs))
+    self.assertIn("effort=none, max_turns=25", "\n".join(e2e_session.logs))
 
   def test_drop_effort_latch_stays_disabled_in_engineer_fix(self) -> None:
     session = _FakeSession(time_left_sec=10000.0)
@@ -1080,6 +1083,7 @@ class TestPhaseAgentAndServe(unittest.TestCase):
       raise AssertionError(f"Unexpected role: {role}")
 
     with (
+        mock.patch.object(serve, "MAX_AUDIT_ROUNDS", 2),
         mock.patch.object(
             engine.Agent, "connect_mcp", new=mock.AsyncMock(return_value="")
         ),
@@ -1495,22 +1499,24 @@ class TestSubmissionComplianceAndHygiene(unittest.TestCase):
       self.assertNotIn("${", v)
       self.assertNotIn("\n", v)
 
-    expected_v22_env = {
-        "MAX_OUTPUT_TOKENS": "32000",
-        "COMPACT_AT_TOKENS": "500000",
+    expected_v26_env = {
+        "MAX_OUTPUT_TOKENS": "48000",
+        "COMPACT_AT_TOKENS": "650000",
         "RECON_EFFORT": "medium",
-        "ENGINEER_EFFORT": "medium",
+        "ENGINEER_EFFORT": "high",
         "AUDIT_EFFORT": "high",
-        "RECON_MAX_TURNS": "45",
-        "ENGINEER_MAX_TURNS": "140",
-        "AUDITOR_MAX_TURNS": "55",
-        "FIX_MAX_TURNS": "50",
-        "MAX_AUDIT_ROUNDS": "2",
-        "PLAN_TIME_SHARE": "0.10",
-        "AUDIT_TIME_SHARE": "0.22",
+        "RECON_MAX_TURNS": "25",
+        "ENGINEER_MAX_TURNS": "240",
+        "AUDITOR_MAX_TURNS": "45",
+        "FIX_MAX_TURNS": "60",
+        "MAX_AUDIT_ROUNDS": "1",
+        "PLAN_TIME_SHARE": "0.08",
+        "AUDIT_TIME_SHARE": "0.20",
+        "RETRY_MAX_ATTEMPTS": "12",
+        "RETRY_MAX_WAIT_SEC": "180",
     }
     self.assertNotIn("WORK_EFFORT", env)
-    for key, val in expected_v22_env.items():
+    for key, val in expected_v26_env.items():
       self.assertEqual(
           env.get(key), val, f"Expected env.{key}={val!r}, got {env.get(key)!r}"
       )

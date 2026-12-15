@@ -82,7 +82,7 @@ Treat the Engineer's claims with healthy skepticism and consolidate your cross-c
 4. **`[OPTIMIZATION]` Safe Optimization Headroom (`>= 5%`)**: When the task scores an optimization objective, check whether an overly conservative design leaves clear, safe optimization gains (`>= 5%`) on the table while respecting the required sensitivity buffers.
 
 Output format:
-- If ALL required deliverables are present, valid, safe, consistent, and well-optimized, reply with the single word: `PASS`
+- If ALL required deliverables are present, valid, safe, consistent, and well-optimized, reply with the single word `PASS` (or a brief confirmation ending with `Verdict: PASS` on its own final line) — do NOT list minor stylistic suggestions as fix items, because non-PASS output triggers an extra edit round.
 - Otherwise, reply with a concise numbered list of concrete, actionable **FIX ITEMS** ranked by severity (`[CRITICAL-SAFETY]`, `[MISSING-DELIVERABLE]`, `[CONSISTENCY]`, `[OPTIMIZATION]`), giving exact file paths, failing values, and what must be corrected."""
 
 
