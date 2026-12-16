@@ -1,34 +1,36 @@
-All four Round 2 Auditor findings have been resolved, verified programmatically with zero failures/errors, and repackaged into `/filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip` (58,613 bytes).
+Both verified Round 1 audit findings have been resolved and `/filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip` (`conveyance_study.xlsx` + `conveyance_study_report.md`, 62 KB) has been rebuilt and re-verified on disk.
 
-### Fixes & Optimizations Applied & Verified
+### Fixes Implemented
 
-1. **`C02` Zero Substation Encroachment & 1-Manhole Optimization (`UFC 3-550-01 3-11.1.3`, `RFP 01 11 00 1.5`)**:
-   - Rerouted `C02` strictly east/southeast from `SS1-F2 (280, 520)` (`x > 280` throughout; zero `SS-1` footprint intrusion) along collinear `(280, 520) → (579.37, 438) → (637.78, 422) [cover = 62 in, box-shored, 14 in vertical clearance below T-2 at y = 430; >6.0 ft edge-to-edge outside deep zone] → (740, 394) [15.32° bend, 3.36 ft tangent, 6.64 ft clear west of HDD pit] → (750, 394) → HDD (800, 394) → MH-C02-1 (848, 394) → (1300, 394) → MB1-ERB (1300, 420)`.
-   - Eliminated the second manhole (`MH-C02-1` at `(848, 394)` has `58.0 ft` center / `53.34 ft` exterior-wall / `51.34 ft` excavation-edge clearance east of `MISSION-DR`; `P1 = 584.9 ft <= 600 ft`, `P2 = 478.0 ft <= 600 ft`, both `SWBP = 40.7 / 600 lb/ft`; `2 × 500 kcmil` derated at 72 in depth = `630.6 A >= 560 A`), reducing `C02` TPC from `$372,715.39` to **`$318,699.31`** (`-$54,016.08`, `-14.5%`).
+1. **Item `C07` Segment 1 — Non-Overlapping 25-ft Field Long-Sweep Bend (`PCSFA-IEDS Rev 3 4.10`, `UFC 3-550-01 3-11.6`):**
+   - Replaced the two overlapping consecutive sweeps in `C07` Seg 1 with a single `90°` (`R = 25 ft`, `T = 25.00 ft`) sweep: `500,1060; 500,1085.05; 600,1085.05; 755,1082` (`L1 = 25.05 ft >= 25.00 ft`, `L2 = 100.00 ft >= 25.00 ft`; outer conduit edge `1085.639 < 1085.646 ft` outside the `RR-SPUR-2` `12 ft` outer-rail zone; `1.127° < 5°` deflection at `(600, 1085.05)` requires no sweep).
+   - Tightened the shared `C04`/`C07` CE bend from `(920, 1082)` to `(900, 1082)` (clearing `T-203` by `45.5 ft >> 19.7 ft`), giving `C07-P1 = 594.28 ft <= 600 ft` (`T = 1,296.0 lb`, `SWBP = 32.1 lb/ft`).
+   - Upgraded `/tmp/work/physics_and_checks.py` to enforce full-chain non-overlapping sweep tangent checks (`L_between >= T_i + T_{i+1}`) across all underground routes on all 7 items.
 
-2. **`C01` Collinear Alignment Into Mission Dr HDD Pit (`PCSFA-IEDS 4.10`, `UFC 3-550-01 B-2.7`)**:
-   - Shifted `MH-C01-1` 10 ft north to **`(695, 725)`** (`65.0 ft` center / `60.34 ft` ext-wall / `58.34 ft` exc-edge from `MISSION-DR` and `P-1`; `231.6 ft >= 200 ft` from `FP-1`) so `(695, 725) → (750, 725) → (800, 725) → (1100, 725)` is strictly collinear (`0.00°` deflection at the HDD transition pit).
-
-3. **`C03` Zero-Manhole Route Optimization (`UFC 3-550-01 3-11.6`, `RFP 01 11 00 1.5`)**:
-   - Rerouted `C03` via `(240, 700) → (288, 932) → (440, 932) → CUP1-S (440, 960)` (`L = 416.9 ft <= 600 ft`, zero manholes, staying strictly in `B-1`/`B-6` [`rho <= 88` → `1 × 350 kcmil`, `410.1 A >= 400 A`], `18.08 ft > 16.0 ft` trench-edge clearance to `T-202`, `16.9 ft` west of `P-1`, `10.47 ft` edge-to-edge clear of `G-4`; single pull `T = 3,073.2 / 4,200 lb`, `SWBP = 558.5 / 600 lb/ft` [6.9% buffer]).
-   - Reduced `C03` TPC from `$102,814.88` to **`$62,549.66`** (`-$40,265.22`, `-39.2%`).
-
-4. **Documentation & Takeoff Alignment (`Findings` `F03`, `C05` Elbows, Exact `$0.00` Roll-Up Sync)**:
-   - Corrected `F03` location to **`Section 8 Table 2 (OSHA soil summary)`** of `GEO-24-0117` in both `Findings` and `conveyance_study_report.md`.
-   - Aligned `C05` (`RMC` / `EMT`) elbow count in `Takeoff` to **`6` elbows** (`2 sets × (1 horizontal bend + 2 vertical rises)`), consistent with `Pulls` where `PB-C05-1` executes the second 90° turn (`C05` TPC reduced to `$206,361.62`).
-   - Recalculated `bond_rate_pct` in `Markups` (`1.300531%` on updated 7-item pre-bond subtotal `$1,142,200.69`) and verified **`$0.0000`** maximum rounding drift between live Excel formulas and `conveyance_study_report.md` alongside zero hard-gate failures (`/tmp/work/verify_designs.py` & `/tmp/work/audit_zip.py`, including new assertions for zero building/substation encroachment and zero bend at HDD transition pits).
+2. **Item `C02` Re-Optimization — Direct 1-Manhole `2 × 500 kcmil` Alignment (`-$48,092` TPC / `-13.05%` on `C02`):**
+   - Replaced the 2-manhole `1,221.22 ft` south detour (`2 × 350 kcmil`) with the direct 1-manhole alignment using **`2 × 500 kcmil`** (`331.55 A/set → 663.1 A >= 560 A` through `B-3` `rho = 150`, and `685.4 A >= 560 A` at the `61 in` dip in `B-5`):
+     - `Seg 1 (CE, 18 in)`: `280,520; 745,465; 755,465` (straight approach into HDD, clearing `T-206` by `37 ft` and `T-2` by `35 ft`).
+     - `Seg 2 (HDD, 84 in, 2×2 6" HDPE)`: `755,465; 795,465` (`15.25 in >= 12 in` below `W-12`, `fill = 27.5% <= 30%`, `D/d = 3.305`).
+     - `Seg 3 (CE, 18 in)`: `795,465; 845,465` into **`MH-C02-1 (845, 465)`** (`box` protection, `55 ft >= 50 ft` east of `MISSION-DR`, `526.5 ft >= 200 ft` from `FP-1`).
+     - `Seg 4–6 (CE)`: `845,465; 931,437.55` (`18 in`, `7.55 ft >= 6.95 ft` from `T-2`) → `931,437.55; 979,422.23` (`61 in` box-shored dip, `13.0 in >= 12 in` below `T-2`) → `979,422.23; 1080,390; 1302,390; 1302,420` (`18 in`, `30.4 in` above `SD-30`, perpendicular entry into `MB1-ERB`).
+   - Total `C02` length reduced to **`1,066.92 ft`** (`-154.3 ft`), eliminating `MH-C02-2`; Pulls: `C02-P1 = 568.24 ft` (`T = 1,373.9 lb`, `SWBP = 40.7 lb/ft`), `C02-P2 = 498.68 ft` (`T = 1,594.6 lb`, `SWBP = 40.7 lb/ft`).
+   - Recomputed all linked `Takeoff` (659 rows), `Alternatives` (34 rows), `Items` (7 rows), effective 7-item `bond_rate_pct` (`1.308619%` on recommended base `$1,109,039.97`), and `conveyance_study_report.md`.
 
 ---
 
-### Updated Summary of Recommended Designs (`conveyance_study.xlsx` & `conveyance_study_report.md`)
+### Updated Recommended Total Project Costs
 
-| Item | Recommended Type | Conductor / Sets | Route Length (ft) | Total Project Cost (USD) | Cost / LF (USD) |
-|---|---|---|---:|---:|---:|
-| **C01** | **CEDB** | 2 × 500 kcmil Al | 828.6 | $261,941.71 | $316.12 |
-| **C02** | **CEDB** | 2 × 500 kcmil Al | 1,062.9 | $318,699.31 | $299.83 |
-| **C03** | **CEDB** | 1 × 350 kcmil Al | 416.9 | $62,549.66 | $150.03 |
-| **C04** | **OH** | 1 × 250 kcmil Al (UG) + 1/0 ACSR | 1,598.2 | $211,347.01 | $132.24 |
-| **C05** | **RMC** | 2 × 250 kcmil Al | 400.0 | $206,361.62 | $515.90 |
-| **C06** | **OH** | 1 × 250 kcmil Al (UG) + 1/0 ACSR | 1,799.2 | $111,179.94 | $61.79 |
-| **C07** | **CEDB** | 1 × 250 kcmil Al | 650.0 | $136,975.95 | $210.73 |
-| **TOTAL** | — | **All 7 Circuits** | — | **$1,309,055.21** | — |
+| Item | Recommended Type | Sizing | Route Length (ft) | Direct Cost ($) | Total Project Cost ($) | Cost / LF ($/ft) |
+|---|---|---|---:|---:|---:|---:|
+| **C01** | CEDB | 2 × 500 kcmil | 827.55 | $185,433.24 | $262,535.67 | $317.24 |
+| **C02** | CEDB | 2 × 500 kcmil (1 MH) | 1,066.92 | $226,303.66 | $320,399.86 | $300.30 |
+| **C03** | CEDB | 1 × 500 kcmil (0 MH) | 348.91 | $51,684.41 | $73,174.59 | $209.72 |
+| **C04** | OH | 1 × 250 kcmil + 1/0 ACSR | 1,441.19 | $124,727.10 | $176,588.15 | $122.53 |
+| **C05** | RMC | 2 × 250 kcmil (5" RGS) | 400.00 | $147,514.98 | $208,851.15 | $522.13 |
+| **C06** | OH | 1 × 250 kcmil + 1/0 ACSR | 1,805.16 | $75,378.23 | $106,720.21 | $59.12 |
+| **C07** | CEDB | 1 × 250 kcmil (shared w/ C04) | 775.89 | $86,793.28 | $122,881.59 | $158.38 |
+| **TOTAL** | **7 Recommended** | | | **$897,836.90** | **$1,271,151.23** | |
+
+### Verification Confirmation
+
+Re-ran `/tmp/work/assert_submission.py` against `/filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip`: **405/405 engineering & geometry hard-gate checks PASSED (0 FAILED)** and **all workbook, live-formula, template-header, Register/Findings, and report integrity checks PASSED (0 FAILURES)**.

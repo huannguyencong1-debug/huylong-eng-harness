@@ -1,24 +1,18 @@
-All three Round 1 audit findings have been resolved and verified programmatically against the regenerated deliverables on disk.
+All three verified audit findings have been resolved in `output/solution.py`, `output/model.ifc` and `output/reconciliation.json` have been regenerated on disk, and all hard-gate and consistency checks pass:
 
-### Resolution of Round 1 Audit Findings
-1. **[CRITICAL-SAFETY] NFPA 13 Below-Deflector Obstruction (`BuswayTap` elements)** — **FIXED**
-   - Shortened all four `BuswayTap` elements (`BW-1-Tap-RowA..D`) from `150.0 mm` to `50.0 mm` tall at **`Z = 2801.5..2851.5 mm`** (`Z_bot = 2801.5 mm > +2796.0 mm` ceiling sprinkler deflector plane — **zero projection below the deflector plane**) and shifted `BW-1-Tap-RowB` and `BW-1-Tap-RowD` to `X = 15000.0 mm` (midway between ceiling sprinkler columns `X = 13750` and `16250 mm`, horizontal edge clearance `>= 1220 mm`).
-   - Verified across **all** overhead MEP segments (`Z_bot = 2851.5 mm`), hangers (`Z_bot = 2998.5 mm`), and taps (`Z_bot = 2801.5 mm`) against all `94` ceiling sprinkler heads: **`0` below-deflector elements**, minimum overhead bottom elevation **`2801.5 mm > 2796.0 mm`**, and minimum horizontal edge distance **`657.5 mm`**.
-2. **[CONSISTENCY] `output/reconciliation.json` & Delivery Summary Reconciliation** — **FIXED**
-   - Verified `CAC-BC-Roof-4` (`X = 14600.0..21000.0 mm`) and `CAC-BC-Door-East` (`X = 21000.0..21060.0 mm`, flush with Row B east end and clearing `COL-3` at `21150 mm` by `90 mm`) directly from `output/model.ifc` and documented all four roof panel spans and both end door spans explicitly in `output/reconciliation.json`.
-   - Reconciled `CHW-1`-to-CRAH proximity metrics to exact values measured from `output/model.ifc`: max CRAH-centroid to `CHW-1`-centerline = **`2283.4 mm` (3D) / `1763.9 mm` (2D)** (`CRAH-01`); max CRAH-box to `CHW-1`-box = **`1063.5 mm` (3D) / `997.9 mm` (2D)** (`CRAH-B1`) — all `<= 2500 mm`.
-   - Added all four previously omitted numeric drawing notes (`E-101` Note 8 `900 mm` PDU front working clearance; `F-101` Note 5 `1200 mm` max continuous obstruction width without under-heads; `F-101` Note 6 `12.1 m²/head` protection area & `4600 mm` max head spacing; `F-101` Note 7 no under-floor sprinklers required in the `565 mm` plenum) — now `18` total entries in `output/reconciliation.json`.
-3. **[CONSISTENCY] Byte-for-Byte Deterministic IFC Output** — **FIXED**
-   - Replaced `unit.assign_unit` with explicit fixed-order `IfcSIUnit` creation, deterministically sorted `IfcRelContainedInSpatialStructure.RelatedElements` and `IfcRelAggregates.RelatedObjects` by entity ID, assigned deterministic MD5-based `GlobalId`s to **every** `IfcRoot` entity (including all `IfcPropertySet` and `IfcRel*` instances), and fixed `model.header.file_name.time_stamp = "2026-01-01T00:00:00"`.
-   - Verified with `PYTHONHASHSEED=1` vs. `PYTHONHASHSEED=42`: **`sha256sum` exact match (`a62a9afcb17f2fed09875d859131f718119c1d26c39ee9ed937aed582b3b2c58`)** and `0` differing lines in `diff -u`.
+### Fixes Applied
+1. **`Pset_DCM_Rack` Electrical Load & Mass (`A-601` Cabinet Schedule)**:
+   - Updated `output/solution.py` (`CABINET_IT_LOAD_KW = 8.0`, `CABINET_LOAD_W = 8000.0`, `CABINET_MASS_KG = 1363.0`) so every one of the 94 racks in `output/model.ifc` now carries `"DesignLoad_W": 8000.0`, `"ITLoad_kW": 8.0`, and `"Load_kg": 1363.0`.
+2. **`Pset_DCM_CRAH` In-Row CRAH Capacity & Airflow (`A-601` CRAH Schedule)**:
+   - Updated `expand_rows()` in `output/solution.py` to `"kw": 50.0, "airflow": 9000.0` so all 12 in-row CRAHs carry `"CoolingCapacity_kW": 50.0` and `"Airflow_m3h": 9000.0` (matching the 4 perimeter CRAHs at `100.0 kW` / `22000.0 m³/h`).
+3. **Deterministic `IfcUnitAssignment` Ordering**:
+   - Added `ua.Units = tuple(sorted(ua.Units, key=lambda u: u.id()))` in Section K of `output/solution.py`. Verified **100% byte-identical `DATA;` section** across independent subprocess runs with `PYTHONHASHSEED=1`, `42`, and `99999`.
 
-### Updated Deliverables & Verification Summary
-- **`/app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py`** (`43.7 KB`, self-contained `ifcopenshell==0.8.4` + `numpy` + stdlib, deterministic, `~2.2 s` runtime)
-- **`/app/files/dc_model__hall_seed005_d100__mep_routing/output/model.ifc`** (`356 KB`, `305` 3D solid shapes)
-- **`/app/files/dc_model__hall_seed005_d100__mep_routing/output/reconciliation.json`** (`5.3 KB`, `18` drawing notes reconciled)
-
-All hard gates re-verified **PASS (`G = 1`)**:
-- **Schema (`express_rules=True`)**: `0` errors; `MILLIMETRE` units (`scale = 0.001`); `0` non-2D profile points.
-- **Exact 3D Clash Check (`ifcopenshell.geom.tree`, `tol = 2.0 mm`)**: **`0` clashes** across all `305` shapes.
-- **Connectivity & Coverage**: Single connected component per service reaching West entry `(0, 12500 mm)`; row coverage `>= 83.1%` pure X-overlap (`84.6%` BW-1, `83.1%` CT-1, `85.1%` CHW-1) and `>= 93.0%` 3D box coverage on all 4 rows; all `16/16` CRAHs within `2283.4 mm` (3D centroid-to-centerline) / `1763.9 mm` (2D centroid-to-centerline) / `1063.5 mm` (3D box-to-box) of `CHW-1`.
-- **Code Compliance**: `0` headroom violations, `0` sprinkler clearance/NFPA 13 violations across all overhead elements (`min_Z_bot = 2801.5 mm > 2796.0 mm`), `2968.0 mm` tray–busway separation (`>= 300 mm`), `0` CHW segments in PDU `1800 mm` dedicated space, total combined route length **`L_yours = 157.773 m`** (`BW-1` `44.773 m` overhead, `CT-1` `44.491 m` under-floor, `CHW-1` `68.510 m` under-floor).
+### Verified Deliverables & Hard-Gate Status
+- **`output/solution.py`** (runs in **2.93 s**, `ifcopenshell` + `numpy` + stdlib only, 100% deterministic)
+- **`output/model.ifc`** (regenerated and validated)
+- **`output/reconciliation.json`** (regenerated alongside model)
+- **Verification (`26 / 26 PASS` + all 3 audit checks `PASS`)**:
+  - `ifcopenshell.validate(..., express_rules=True)`: **0 errors**
+  - All-pairs 3D clash check across all 368 solids (`67,528` pairs): **0 hard clashes (`> 2 mm`)**
+  - Total optimized route length preserved at **`143.522 m`** (`CT-1 = 43.465 m`, `BUS-1 = 43.475 m`, `CHW-1 = 56.582 m`), `>= 82.0%` strict 1D row coverage, `<= 1825.8 mm` 2D / `<= 2431.0 mm` 3D CRAH reach, `310.0 mm` tray–busway separation, `>= 1955.0 mm` sprinkler clearance, zero CHW over/under any PDU, and `1340.0 mm <= 1500 mm` max busway unsupported span.

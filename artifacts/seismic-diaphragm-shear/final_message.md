@@ -1,24 +1,32 @@
-All four audit items from Round 1 have been resolved, verified programmatically across all 24 load cases (specified `S01`–`S12` plus 12 held-out mirror/orthogonal final and erection cases under both `L_perp = 180 ft` and `L_perp = 240 ft`), and repackaged into:
+The delegated seismic lateral design package for **Building B (Continental Divide Data Center, Lewis and Clark County, Montana)** is complete, verified against all hard safety and feasibility gates, and archived cleanly to:
 
-- **`/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip`** (44,001 bytes; exact 5 deliverables at archive root: `design_record.json`, `diaphragm_plan.dxf`, `seismic_calculations.xlsx`, `constraint_register.xlsx`, `design_basis.md`).
+- **`/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip`** (`51,408 bytes`, flat archive with zero enclosing folder), containing:
+  1. `design_record.json` — exact template schema populated with zero `null` fields, as-built pier/spandrel geometry from registered scan `ScanB_2026-08-07_interior.ply`, all resolved conflicts, and all 12 cases (`S01`–`S12`).
+  2. `diaphragm_plan.dxf` — E-W and N-S roof loading plans (model units = feet) on all 7 required layers (`DIAPHRAGM_SHEAR`, `WALL_FORCE`, `CHORD`, `COLLECTOR`, `DECK_ZONE`, `GRID`, `TITLE`, plus `OPENING`, `NOTE`), showing `w_px` (plf), zone patterns and design unit shears (`Z1`–`Z12`), applied wall forces `F_x` (kips), all 20 chord/collector/drag-strut/opening runs with design axial forces, revision block, and explicit **LRFD** statement.
+  3. `seismic_calculations.xlsx` — all 6 template sheets (`WEIGHTS`, `BASE_SHEAR`, `DIAPHRAGM_FORCES`, `WALL_FORCES`, `PARAPET_ANCHORAGE`, `CHORD_FORCES`) with **154 live Excel formulas** and verified cached values (`data_only=True`, zero errors).
+  4. `constraint_register.xlsx` — sheet `CONSTRAINT REGISTER` with **70 atomic governing requirements** citing only active governing documents and clauses (zero superseded/archive/wrong-building/wrong-load-case citations and zero thousands-separator commas).
+  5. `design_basis.md` — full 9-section narrative matching `templates/design_basis.md`.
 
-### Summary of Fixes Applied & Verified
+---
 
-1. **Erection-Stage Deflection Compliance (`S12` & Held-Out Erection Cases `H08`, `H10`, `H11`) — `[FIXED]`**:
-   - Re-optimized the 12-zone deck attachment layout (`Z1, Z6, Z9, Z10: P5`; `Z2, Z3, Z4, Z5, Z8, Z12: P4`; `Z11: P3`; `Z7: P2`) while enforcing `C_d * delta / I_e <= 3.85 in` across all 24 final and erection cases under both `L_perp = 180 ft` and `L_perp = 240 ft`.
-   - Verified displacements (semi-rigid DAP-2 Stage B model):
-     - Specified erection Case **`S12`**: **`3.189 in`** (`L_perp = 180 ft`) / **`3.136 in`** (`L_perp = 240 ft`) `<= 4.0 in`.
-     - Max across **all 24 cases** (including held-out `H08`, `H10`, `H11`): **`3.811 in`** max diaphragm displacement (`4.7%` margin below `4.0 in`) and **`3.687 in`** max out-of-plane top-of-panel displacement (`7.8%` margin below `4.0 in`).
-     - Max deck zone shear DCR across all 24 cases: **`0.947`** (`5.3%` margin).
-   - Updated total installed cost per `PROC-114 Rev 2`: **`$336,440.96`** (`$58,559.04`, or `14.8%`, below the `$395,000` capital cap).
+### Key Engineering Results & Optimization Summary
 
-2. **Governing Envelope Collector / Drag Strut Demands (`DR-*`) & `C1` Bracing Basis — `[FIXED]`**:
-   - Integrated flexible-diaphragm collector forces (`v_diaph - v_wall`) along all four wall lines and took the governing envelope `max(flexible, rigid, semi-rigid)` amplified by `Omega_0 = 2.0` per `DAP-2 Rev 1` Sec. 6.3 (`DR-S2 = 41.83 kips`, `DR-W2 = 37.86 kips`, `DR-S1 = 30.30 kips`, `DR-W1 = 23.73 kips`, `DR-E1 = 18.77 kips`, `DR-N1 = 9.42 kips`, `DR-N2 = 9.41 kips`, `DR-E2 = 5.42 kips`).
-   - Reported these exact governing envelope demands identically across `seismic_calculations.xlsx` (`CHORD_FORCES`), `diaphragm_plan.dxf` (`COLLECTOR` layer), and `design_basis.md` (Sec. 5), and explicitly documented the continuous-deck lateral bracing basis for `C1` (`L4x4x3/8`, `phi * P_n = 92.66 kips` continuously braced; `59.20 kips` at `KL = 6 ft` joist spacing).
+- **Design Format & Seismic Basis**: **LRFD** (2024 IBC / ASCE 7-22 / ACI 318-19 / AISI S310 / AISC 360-22). Risk Category **III** ($I_e = 1.25$, 911 tenant), Site Class **D** ($V_{s,100} = 905\text{ ft/s}$ per `GEO-2026-071`), $S_{DS} = 0.44$, $S_{D1} = 0.24$, **SDC D** (governed by $S_{D1}$).
+- **Selected SFRS**: **Intermediate precast bearing wall shear walls** (`intermediate_precast`, permitted in SDC D up to $h_n = 40\text{ ft} \ge 28\text{ ft}$ per ASCE 7-22 Table 12.2-1 Row A.6 / UFC 3-301-01 Table 3-1 Row A.6): $R = 4$, $C_d = 4$, $\Omega_{0,\text{collector}} = 2.0$ (Table 12.2-1 Footnote `b` flexible-diaphragm reduction from 2.5), $T_a = 0.2435\text{ s}$, $C_s = F_{px}/w_{px} = 0.1375$, $W_{\text{base}} = 2,270.50\text{ kips}$, $V_{\text{base}} = 312.19\text{ kips}$.
+- **As-Built Geometry Verification**: Kabsch SVD registration of `ScanB_2026-08-07_interior.ply` to `CP_control_points.csv` (`RMSE = 0.00395 ft`) confirmed all field changes (`RFI-041`, `ERL-2026-08`, `PCS-014` Rev B): South `D-3` = 15.5 ft & `S-P5` = 14.5 ft; North `L-2` spandrel = 16.0 ft (`X = 154..170`); West `EY-1` = 44.0 ft (`Y = 66..110`).
+- **DAP-2 Verification & Envelope Analysis**:
+  - Stage A benchmark (`DAP-2` Appendix A **VP-1**) reproduced all 6 reference quantities to 4+ significant figures (`k_seg = 1279.40` coupled / `769.20` isolated kip/in, `V_j1 = 0.2630`, `V_j2 = 0.2527`, `M_1 = 88.91`, `P_1 = 0.2630`).
+  - Stage B sparse Q4 + bar + wall-spring solver achieved global static equilibrium residuals $< 10^{-8}\text{ kips}$ across all 12 designated cases (`S01`–`S12`) and all 36 held-out Cartesian combinations (`base`, `future`, `erection`; `X/Y`; `+1/-1` eccentricity; single & `100/30` orthogonal), enveloping flexible, rigid ($10^7\times$ membrane, giving $A_x = 1.000$ in `S01`–`S10` and $A_x = 1.300$ in `S11`), and semi-rigid models per `PR-07`.
+- **Optimized Lateral Design & Hard-Gate Margins (`47/47 PASS`)**:
+  - **Deck Zones (`Z1`–`Z12`, $\phi = 0.60$)**: `Z1 = P5`; `Z2, Z3, Z4, Z5, Z8, Z9, Z10, Z12 = P4`; `Z6, Z11 = P3`; `Z7 = P2`. Max zone shear D/C across all 36 held-out cases & subdiaphragm checks = **`0.954`** (`Z4`: 812.6 vs. 852.0 plf).
+  - **Chords, Collectors & Drag Struts (all 20 mandatory lines)**: `C1` (`L4x4x3/8`, A36) throughout; max chord force `56.62 k` (`CH-S`), max $\Omega_0 = 2.0$ amplified drag strut `42.66 k` (`DR-S2`), D/C $\le 0.611$ (tension/braced 92.66 k) and $\le 0.924$ (conservative 6-ft unbraced compression 61.26 k).
+  - **Panel Joint Connectors & Base Tie-Downs ($\phi = 0.75$)**: Isolated panel piers (`JC0`, 0 connectors/joint, $0) with `BA2` (4-#8 dowel + grouted sleeve, $\phi T_n = 66.0\text{ kips}$) on all 4 walls; max tie-down D/C = `0.839` (`S`: 55.41 k).
+  - **Parapet Cantilever & Out-of-Plane Wall Anchorage ($\phi = 0.75$)**: $h_{\text{trib}} = 17.1607\text{ ft}$ ($W_p = 1,716.07\text{ plf}$), parapet transfer $= 316.07\text{ plf}$, $k_a = 2.0$, governing $F_p = 0.2 k_a I_e W_p = 858.04\text{ plf}$; **`WA1 @ 8.0 ft o.c.`** (`6.864 k <= 7.050 k`, D/C = `0.974`), with subdiaphragms aligned to the `S-201` framing grid ($L/d = 1.33$ S/N, $1.00$ W, $0.75$ E $\le 2.5$).
+  - **Deflections & Drift (Semi-Rigid, $C_d \delta / I_e$)**: Max story drift = **`0.168 in`** ($\le 5.04\text{ in}$); max total amplified top-of-panel deflection = **`3.155 in`** (final) and **`3.813 in`** (erection cantilever `S12`, and `3.961 in` even under erection-with-RTUs stress test) $\le 4.00\text{ in}$.
+  - **Erection Bracing**: `12.0 kip` minimum capacity at `20.0 ft` maximum spacing (`ERC-07` Sec. 2, `29 CFR 1926.704(a)`).
+  - **Installed Cost (`PROC-114` Rev 2, 81 panels per `PCS-014`)**: **`$329,769.44`** — **`$65,230.56` (16.5%) below the `$395,000` hard capital cap** (reduced from `$377,196` initial baseline and `$354,176` uniform-`P5` isolated baseline while maintaining $\sim 4.6\%$ buffers across all FEA/deflection gates).
 
-3. **Full Cross-File Numerical Consistency — `[FIXED]`**:
-   - Populated every reported quantity in all five deliverables dynamically from the single post-fix DAP-2 analysis run and asserted exact cross-file identity: `T_a = 0.2434 s`, peak `S01`–`S12` wall forces (`S = 161.71`, `N = 176.70`, `W = 166.72`, `E = 167.90 kips`), max storey drift (`0.225 in <= 5.04 in`), out-of-plane wall top displacements, zone shears, and total installed cost (`$336,440.96`).
-
-4. **Atomic Single-Document `constraint_register.xlsx` — `[FIXED]`**:
-   - Expanded to **89 atomic single-document rows** adding all omitted clauses (`GEO-2026-071` Sec. 9 footing bearing `4500 psf` and keyway tie-down resistance; `ASCE/SEI 7-22` Sec. 12.3.4 redundancy factor `rho` & Table 11.6-1 `S_DS` SDC check; `DAP-2 Rev 1` Sec. 6.2 & Sec. 6.3; `SDC-02 Rev 2` Sec. 10; `ACI 318-19` Sec. 18.2.1.6 / Sec. 18.5; `2024 IBC` Sec. 1905.3).
-   - Split all dual-document fused rows (including `ASCE/SEI 37-14` vs. `ERC-07 Rev 1` Sec. 3), fixed `T_a = 0.2434 s`, and verified zero superseded/archive/Building A/wind-only citations and zero thousands-separator commas.
+### Governing Assumptions
+- Wall seismic weight $W$ and $w_{px}$ conservatively use gross wall tributary weight $w_0 H^2 / (2h) = 1,716.07\text{ plf}$ per `FEMA P-2192-V1` Sec. 7.6.1 Step 1 (also verified compliant with net opening-deducted wall weights, which yield ~3.3% lower demands).
+- Parallel shear wall self-inertia $C_s W_{\parallel}$ is added directly to parallel wall line springs/segments per `DAP-2` Sec. 5 (outside diaphragm shear/chord forces).
+- Panel count for `PROC-114` Rev 2 base tie-down and SFRS detailing pricing conservatively uses all 81 cast/erected panels per `PCS-014` (`$329,769.44`; 79-panel as-built subdivision would be `$324,249.44`).

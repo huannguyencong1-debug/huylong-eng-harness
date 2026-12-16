@@ -1,0 +1,37 @@
+### Deliverables Completed
+
+1. **Engineering Memorandum (Word Document):** `/filesystem/Corwyn_PTO_Memo.docx` (`58,200` bytes; verified via `python-docx` and LibreOffice PDF/PNG render — 8 balanced pages with zero margin overflow, zero formula/placeholder errors, and formal Reviewing Engineer, P.E. signature block).
+2. **OpenProject Work Package:** **Work Package `#47`** in **DER Program Backlog Review** (`project_id = 3`), titled *"PTO Hold & Pre-PTO Remediation — Corwyn Office Complex PV (PXA-2023-0629)"*, Type `Task`, Priority `High`, Assignee `S. Rennick` (`id = 31`, Commissioning Coordinator), Watchers `Lena Kovalchuk` (`id = 13`) and `Marcus Deele` (`id = 12`), `start_date = 2025-07-14`, `due_date = 2025-08-04`.
+
+---
+
+### Executive Determination (Record as of `07/14/2025`)
+
+- **Determination:** **HOLD — Permission to Operate (PTO) CANNOT issue on `08/04/2025` on the record as it stands at `07/14/2025`.**
+- **Correction to Phase 1 Brief:** Independent source-file verification identified a hard electrical topology and telemetry blocker missed in the Phase 1 brief.
+
+#### Blocking Record Finding (What Stands in the Way & What It Rests On)
+- **As-Built Power Flow Defect (`ISA Exhibit A/B.2`, `E-101 Rev C`, `WEP-25-0317`):** The customer-furnished station AC supply to the utility RTU enclosure (`PP-1` Circuit 1, `20 A`, `120 V`) is fed via `TX-1` (`15 kVA`, `480 V / 120–240 V`) from a `40 A` two-pole breaker in `SWBD-PV` — electrically **downstream** of step-up transformer `T-1`, primary switch `PSW-1`, and the utility POI recloser.
+- **Chronological & Physical Proof:** Under `ISA §6.1`, the POI recloser must remain open at all times before PTO except during the witnessed test. Distribution Operations closed the POI recloser only from `08:10` to `15:35` on `07/08/2025` (`WT-0629-01`, `DO-2025-0677`) — which is why all three `CX-CW-01` telemetry checks occurred on `07/08/2025`. When Distribution Operations opened the POI recloser at `15:35` on `07/08/2025`, `PP-1` Circuit 1 lost AC power; with `5.5 h` UPS ride-through (`E-101`), the UPS battery depleted at approximately **`21:05` on `07/08/2025`**. As of `07/14/2025` (`144 h` elapsed) and on `08/04/2025` (`648 h` elapsed), the RTU is unpowered and telemetry is dead.
+- **Violated Provisions:**
+  - `ISA §6.1`, `§6.2`, `§7.2`, and `TCS-02 §5(c)`: Physically impossible to keep the POI recloser open pre-PTO (`ISA §6.1`) while presenting all required SCADA points as valid at the moment PTO is issued (`TCS-02 §5(c)`).
+  - `ISA §6.3` & `DPS-07 §6.3`: First parallel operation cannot be observed with the POI recloser under active SCADA supervision if the RTU is dead.
+  - `ISA §5.2`, `TCS-02 §3.1`, `§3.4`, `§4.3`, `DPS-07 §4.2(4)`, and `ISA §8.3–§8.6`: Post-PTO, any utility disconnect (`§8.3`), clearance opening `PSW-1`/`SWBD-PV` main (`§8.5`), or planned outage `> 1 day` (`§8.6`) lasting `> 5.5 h` kills the RTU, blinds SCADA, and breaches `TCS-02 §4.3` (`>= 99.5%` monthly availability, max `3.60 h/mo` downtime; any isolation `> 9.1 h` breaches `§4.3`, and a `24 h` outage drops availability to `97.43%`).
+
+#### Required Remediation, Responsible Parties & Feasibility Before `08/04/2025`
+- **Can It Be Done Before `08/04/2025`?** **Yes — tight but feasible (`15 business days` / `21 calendar days`)** *only if* Corwyn Realty Partners and Brantley Electric Company immediately re-feed the dedicated `20 A` RTU station AC branch circuit from an existing always-energized building panel independent of the POI recloser (specifically **office building panel `LP-2`** in the parking structure ground-floor electrical room, which already feeds `DAS-1` on Circuit 14 per `E-401`). If a brand-new separate utility-side auxiliary service is required instead, `08/04/2025` is unlikely to be met.
+- **Closure Actions & Owners:**
+  1. **System Operations Center (`Lena Kovalchuk`):** Confirm RTU is currently offline/bad-quality at SCADA (`07/14/2025`), log PTO hold in `SOC_PTO_Hold_Log.xlsx` (`TCS-02 §5`), and keep POI recloser open (`ISA §6.1`).
+  2. **DER Program Office — Commissioning (`S. Rennick`) & Contracts:** Issue written hold/deficiency notice to Corwyn (`07/14–07/15/2025`, `ISA §13.1–§13.3`); process `E-101 Rev D` under `ISA §8.7`/`§12.1` change-order consent (no `DIS-01 §7` reapplication needed since `700 kW ac` capacity and Feeder `ALN-072` POI are unchanged); issue `CX-CW-01 Rev 3` upon closure. *(Contracts may optionally request a `$2,000,000` CGL COI under `ISA §11.3`, non-blocking.)*
+  3. **Corwyn Realty Partners (`Nadia Ferreira-Holt`) & Brantley Electric Company (`K. Osei`, `#EC-12306`):** Issue `E-101 Rev D` re-feeding the dedicated `20 A`, `120 V` RTU station AC circuit from always-energized panel `LP-2` (verifying `<= 3.0%` voltage drop at UPS recharge load, proportional EGC upsizing per `NEC 250.122(B)`, and separation from `COM-RTU` per `NEC 725.136`; marking `PP-1` Ckt 1 spare); obtain a supplemental/amended Wrenford electrical permit referencing `WEP-25-0317`; complete rewiring (`600 mm` cover under parking lot per `NEC Table 300.5`) and obtain supplemental AHJ Final Approval (`ISA §6.2`).
+  4. **City of Wrenford Department of Inspections (`Dolores Achebe`):** Issue supplemental permit, inspect trench/final installation under NEC 2023 (Ordinance `24-118`), and issue supplemental Certificate of Final Approval.
+  5. **SCADA/EMS Engineering (`Marcus Deele`):** Accept `E-101 Rev D`; verify UPS VRLA battery recharges (`>= 24 h`) and maintains `>= 4.0 h` ride-through after deep discharge since `07/08/2025` (replace if degraded); confirm live valid SCADA points (`TCS-02 §6.1`) with POI recloser, `PSW-1`, and `SWBD-PV` main **OPEN**.
+  6. **SOC (`Lena Kovalchuk`) & Corwyn (`(612) 555-0827`):** Conditional on closure of Steps 1–5, confirm valid live SCADA points at issuance (`TCS-02 §5(c)`), issue written PTO (`ISA §6.2`), and observe first parallel operation under active SCADA supervision (`ISA §6.3`, `DPS-07 §6.3`).
+
+---
+
+### Verification Summary of All Other In-Scope Items & Exclusions
+
+- **All Other In-Scope Items Verified Clear (16/16 Hard-Gate Assertions Passed):**
+  - Executed `ISA-Corwyn-Office-Complex` (`09/12/2024`), `CEL-2025-Q2` Row 18 (`VX-140C`, `UL 1741-SB`, `09/16/2024`), Vexlar CoC `VX-CC-25-0522` (`CTL-24-1187`, FW `4.2`/`4.2.7`, 5/5 serial numbers matched), passed Witness Test `WT-0629-01` (`07/08/2025`, `608 kW` anti-islanding `0.39–0.46 s <= 2.0 s`, enter-service `301–304 s >= 300 s`, calibrated instruments), Revenue Meter `RM-0629` (`07/08/2025`), original AHJ Final Approval `WEP-25-0317` (`07/02/2025`), NEC 2023 sizing (`Voc = 958.61 V <= 1000 V`, piecewise canopy `AC-C1..C5` runs `96–160 m` / `1.16%–1.93% <= 3.0%`, `SWBD-PV` `1165 A <= 1200 A` & `15.69 kA <= 35 kA`, `T-1`/`PSW-1` & `TX-1`/`PP-1` component ratings, `4.2 ohm <= 25 ohm` ground ring, `NEC 690.12` Exception No. 2 on open parking canopies), and zero holds/payment defaults/withdrawals across all 8 registries.
+- **Four Excluded Matters Under Separate Review (Explicitly Bounded Out of Memo Scope):** (1) RTU & POI recloser installation, configuration & commissioning (`SCADA/EMS Engineering`, `Distribution Protection Engineering`); (2) POI recloser settings & protection coordination study (`Distribution Protection Engineering`); (3) site queue position (`Meera Vellanki`); and (4) System Impact Study & conditions (`Ivo Grantham`, DER Planning Group). Final PTO release assumes all four remain clear.

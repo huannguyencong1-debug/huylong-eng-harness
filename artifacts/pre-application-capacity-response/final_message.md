@@ -1,0 +1,37 @@
+The DER Program Office's written response and determination record for Northline Renewables LLC's 07/02/2025 pre-application request on Feeder **ALN-108** (*Elderpine Solar I*, 3.0 MW-AC pure generation) has been prepared as of the **07/14/2025** record anchor date, filed in the document store, and recorded and closed in OpenProject ahead of the **08/15/2025** Alleron Municipal League response deadline.
+
+---
+
+### Deliverables & System Actions Completed
+
+1. **Local Word Document**: `/filesystem/ALN-108_PreApplication_Response.docx` (`22,002` bytes, 6 pages; native `.docx` verified via `python-docx` and LibreOffice headless PDF export).
+   - **Part I (Pages 1–3)**: Formal external written response letter dated **July 14, 2025** from Alleniom Utilities — DER Program Office to **Peter Ashford**, Director of Project Development, Northline Renewables LLC (`peter.ashford@northlinerenewables.com`), directly addressing all three requested items (capacity determination, technical/tariff conditions & scoping pathways, and pre-application dialogue meeting scheduling).
+   - **Part II (Pages 4–6)**: Program Office Determination Record, Master Determination Register (`D-1` through `D-9`), full Feeder ALN-108 queue audit and arithmetic proof, Elderpine Substation feeder context, 34-feeder Hosting Capacity Map staleness audit (`RA-2025-07-01` §3.7), OpenProject case-tracking log, and authoritative source citation index.
+2. **Document Store Filing (Nextcloud)**: `/DER_Program/Correspondence/ALN-108_PreApplication_Response.docx` (`22,002` bytes; pulled back and verified byte-for-byte identical via SHA-256 `cc7a7b905f444964df5707958dcc00d6db6108bb33838d433d1ae5481964cc27`).
+3. **Case Tracking Updates (OpenProject — Project 3: *DER Program Backlog Review*, Version 5: *League Response*)**:
+   - **WP #44** (*Respond to the Feeder ALN-108 pre-application request*): Recorded full determination call, arithmetic, citations, follow-up references, and correspondence filing path (Activity `#61`), and **closed WP #44** (`Status: Closed`, `done_ratio: 100`).
+   - **WP #47** (Logged Follow-Up #1 — High priority, assigned to **June Halloway** [ID 9], due `2025-08-08`, linked to WP #44 via Relation `#8` `relates`): *Priority Hosting Capacity Map refresh (`HCM-2024-Q2`), Feeder ALN-108 re-study, and `PLN-ALN-108-2024-10` supersession* (including ICQ on-hold feeder check for `ALN-108`, `ALN-097`, and `ALN-103`, plus APUC IR `ERD-IR-2025-07-014` Item 2 input).
+   - **WP #48** (Logged Follow-Up #2 — Normal priority, assigned to **June Halloway** [ID 9], due `2025-07-31`, linked to WP #44 via Relation `#9` `relates`): *Schedule and conduct Feeder ALN-108 pre-application dialogue meeting with Northline Renewables (Elderpine Solar I)*.
+
+---
+
+### Key Engineering Determinations & Verification Summary
+
+- **Explicit Call Made**: **DECLINED / CANNOT CONFIRM 3.0 MW** of available capacity on Feeder ALN-108. Neither the stale `3.0 MW` published map figure (`HCM-2024-Q2`, `05/15/2024`) nor the superseded `1.8 MW` interim study figure (`PLN-ALN-108-2024-10`, `10/15/2024`) may be communicated externally (`RA-2025-07-01` §3.7).
+- **Verified Working Interim Available Capacity (07/14/2025)**: **0.8 MW (800 kW)** — a **2.2 MW shortfall** vs. Northline's 3.0 MW-AC request:
+  - Published baseline (`HCM-2024-Q2` R15 & R43; 04/2024 study): **3.00 MW**
+  - Pre-publication active entries **not netted again** (already embedded in the 05/15/2024 baseline per `PLN-ALN-108-2024-10` §§2–3): `PXA-2023-0894` (1.10 MW, `11/20/2023`, ISA executed, AQ R46) and `PXA-2024-0091` (690 kW, `04/03/2024`, construction, AQ R102) — `1.79 MW` total.
+  - Post-publication active additions **netted** (`HCM-2024-Q2` Title Block R16): `PXA-2024-0231` (**−1.20 MW**, `09/18/2024`, system impact study, AQ R175) and `PXA-2025-0044` (**−1.00 MW**, `02/06/2025`, technical screening, AQ R342) — `2.20 MW` total (`3.00 − 2.20 = 0.80 MW`).
+- **Key Advisories & Scoping Pathways Communicated**:
+  - `0.8 MW` is a non-binding point-in-time straight-line netting figure only; it establishes no queue position or capacity reservation (`APUC Tariff Vol. III, §12.3`; nondiscriminatory queue-order processing per `§12.7`) and does not replace a full feeder study or SIS (`PLN-ALN-108-2024-10` §4; `DIS-01 Rev 4` §4).
+  - **Pathway A (3.0 MW on ALN-108)**: Category 3 (`1 MW – 5 MW`); mandatory SIS with probable distribution upgrades; utility POI recloser (`DIS-01` Table 5-1; `DPS-07 Rev 2` §4.2), dedicated protection relay, and utility RTU + live SOC-verified SCADA telemetry (`TCS-02` §5 — no PTO without live telemetry); ~8-month supplier lead time (`SCADA-EQP-2025-06`) and `OG-17` criticality allocation create high schedule risk for the Q4 2026 target; post-execution ISA capacity/POI changes require withdrawal and re-application (`Tariff §12.6`; `DIS-01` §7).
+  - **Pathway B (<= 0.8 MW / 800 kW or PCS-limited on ALN-108)**: Category 2 (`500 kW – 1 MW`); `SRP-3 Rev 3` supplemental review (10:00–16:00 daytime solar minimum-load screen under `SRP-3` §4); `TCS-02` §5 utility RTU/SCADA still mandatory; `DIS-01` Table 5-1 vs. `DPS-07` §4.2 POI recloser conflict routed immediately via **Form ER-11** (`ERP-9 Rev 2` §3; `Bulletin EB-2025-03`, no screening hold); controlled-capacity recognition below inverter nameplate requires both valid UL 1741 / UL 3141 PCS certification and an approved Control Narrative (`DIS-01` §3.6).
+  - **Pathway C (Alternative Elderpine 13.2 kV Pure-Generation Feeders)**: `ALN-097` (`6.10 MW` published, 0 active entries) and `ALN-103` (`5.50 MW` published, 0 active entries) flagged strictly as unverified dialogue context subject to Distribution Planning confirmation, ICQ on-hold check, substation reverse-power capability (`SRP-3` Screen E), and physical routing.
+- **Map Maintenance & Regulatory Interface**: Flagged that `HCM-2024-Q2` is **425 days** (~14 months / 4 missed quarterly cycles) past publication with **5 of 34 feeders** (`ALN-014`, `ALN-042`, `ALN-108`, `ALN-198`, `ALN-205`) carrying post-publication active queue additions, and `PLN-ALN-108-2024-10` is **158 days** overdue for supersession since `PXA-2025-0044` entered on `02/06/2025`. Logged under **WP #47** to satisfy `RA-2025-07-01` §3.7 and support Regulatory Affairs' response to **APUC Information Request `ERD-IR-2025-07-014` Item 2** (due `08/22/2025`, early notice `08/08/2025`, APUC briefing `09/10/2025`).
+
+---
+
+### Verification & Governing Assumptions
+
+- **Hard-Gate Verification**: `/tmp/work/verify_hard_gates.py` passed **46/46 checks (0 failed)** covering source queue arithmetic, `.docx` binary integrity, LibreOffice PDF rendering, required technical/tariff/case-tracking content, absence of placeholders/errors, clean `/filesystem`, and SHA-256 byte-for-byte identity with the Nextcloud upload.
+- **Governing Assumptions / Data Caveat**: Cross-checking `2025-07-14_On_Hold_Queue_Report.xlsx` (`140` rows) confirmed zero Project ID overlaps and zero customer/site matches to ALN-108 or Elderpine, and `Withdrawal_Notice_Log.xlsx` confirmed zero Tariff §12.4 notices for ALN-108 projects. Because the weekly On-Hold export omits a `Feeder` column, direct ICQ verification of on-hold feeder assignments across `ALN-108`, `ALN-097`, and `ALN-103` is explicitly assigned to Distribution Planning under **WP #47**.

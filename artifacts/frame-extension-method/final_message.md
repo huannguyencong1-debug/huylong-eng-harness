@@ -1,30 +1,22 @@
-All three Independent Engineering Auditor findings have been resolved, verified programmatically via `/tmp/work/verify_all.py` (**0 failures**), and repackaged cleanly into `/filesystem/field_eng__constructability_4d__blind/output/submission.zip`.
+The complete 4D construction sequence and temporary-works method package for the three-lift reinforced concrete frame extension over the occupied ground floor has been generated, verified against all hard engineering and regulatory constraints, optimized, and packaged into `output/submission.zip`.
 
-### Summary of Fixes Applied
+### Deliverables Produced & Packaged
+All six required deliverables are written under `/filesystem/field_eng__constructability_4d__blind/output/` and archived cleanly into **`/filesystem/field_eng__constructability_4d__blind/output/submission.zip`**:
+1. `/filesystem/field_eng__constructability_4d__blind/output/construction_sequence.csv` — All **294** issued activities (exact `activity_id`, `duration_days`, `predecessors`, integer `start_day`/`finish_day`, `crew`, `crane_hours`, and `workspace_volume_cf`).
+2. `/filesystem/field_eng__constructability_4d__blind/output/stability_check.csv` — All **42** zone-lifts (`stage_id`, `zone`, `level`, `lateral_system`, `demand_lb`, `capacity_lb`, `verdict = pass`).
+3. `/filesystem/field_eng__constructability_4d__blind/output/occupancy_report.csv` — All **42** zone-lifts in exact day-by-day and crane-hour agreement with `construction_sequence.csv`.
+4. `/filesystem/field_eng__constructability_4d__blind/output/temporary_works.json` — Qualified designer record, drawing reference, and full piecewise `shoring`, `reshore`, `scaffold`, `bracing`, and `crane` design across all **42** zone-lifts.
+5. `/filesystem/field_eng__constructability_4d__blind/output/constraint_register.csv` — **86** atomic requirements citing only in-force documents (`TWP-09` Rev C and adopted `29 CFR 1926.450`, `.451`, `.703`, `.250`, `.34`, `.1408`), achieving 31/31 exact clause and value coverage of `rules/TWP-09_parameters.csv` with zero citations to superseded/out-of-scope documents (`TWP-09 Rev B`, `baseline programme rev A`, `MS-14`) and zero thousands-separator commas.
+6. `/filesystem/field_eng__constructability_4d__blind/output/method_note.md` — **1,547 words** covering document precedence, early-strike and reshoring methodology, zone-by-zone governing constraints, engineering margins, and the LivingBIM CC BY 4.0 attribution (`DOI 10.5281/zenodo.17934615`).
 
-1. **Heavy-Duty `SF-5` Full Planking (`29 CFR 1926.451(b)(1)(i)–(ii)`)**:
-   - Updated all 18 `SF-5` zone-lifts (`L2/L3/L4` × `Z-E-N`, `Z-E-S`, `Z-F-N`, `Z-F-S`, `Z-G-N`, `Z-G-S`) in `output/temporary_works.json` from `planks_per_bay = 5` to **`6`**:
-     - `platform_width_in = 57.0 in` (leaving `3.0 in <= 9.5 in` open space inside the `60.0 in` frame).
-     - `platform_capacity_lb = 9000` (exact `6 × 1500 lb`), `planks = bays × 6 × platform_levels`.
-     - Recomputed `bearing_pressure_psf` with the added plank dead weight: **`1142.0 psf`** (L2), **`1409.0 psf`** (L3), and **`1541.0 psf`** (L4) — all safely within the `2000 psf` limit.
-   - Updated `output/method_note.md` to reflect `6 PL-95 planks/bay`, `3.0 in` open space, `9000 lb` capacity, and `540–1541 psf` bearing pressures.
+### Hard-Constraint Verification Summary (24 / 24 PASS)
+Verified programmatically via `/tmp/work/verify_package.py` reading directly from `output/submission.zip` against the pristine corpus:
+- **Sequence & Logic**: 294/294 activities, exact durations (`finish_day = start_day + duration_days`), 308/308 issued precedences respected, zero same-zone multi-level overlap (`TWP-09 §7.2`), exact occupancy-report consistency, and all 294 workspace volumes within tolerance.
+- **Contract Completion & Site Resources**: Programme finishes on **day 192** (`<= 250` days; final reshore removal on **day 211** `<= 250` days); peak crane demand **9.88 h/day** (`<= 10.0`); peak gangs **7** (`<= 8`); peak shoring + reshoring stock **3596.8 sf** (`<= 3600.0`, enforced even under conservative strike-day `1.25×` overlap); peak scaffold face **109.86 ft** (`<= 120.0`); peak laydown **16 units** (`<= 16`); peak shored stair cores **1** (`<= 1`).
+- **Shoring, Reshoring & Stability**: `SP-16` posts (`16.0 ft >= 13.84 ft` required extension, `6000 lb` rated capacity) at `4.0 ft` grid on `372.6 psf` zones (`5961.6 lb/post`) and `3.5 ft` grid on `387.6`/`397.6 psf` zones (`4748.1`/`4870.6 lb/post`), using full 2D rectangular grids `ceil(Lx/s) * ceil(Ly/s)`. Early-strike at 7d (`M40-PUMP`) / 4d (`M50-HE`) with concurrent `RS-16` reshoring at `8.0 ft` centers both ways until 28-day full strength. Lateral demands (`5792.4–9511.7 lb`, governed by 2% vertical load) satisfied by free `adjacent_diaphragm` restraint on **31/42** zone-lifts and `XB-1` temporary cross-bracing (`4000 lb/bay`) on **11/42** wave-starter zone-lifts.
+- **Scaffolds & Foundations**: `SF-3` on Light (`750 lb`) and Medium (`1000 lb`) zones; `SF-5` on Heavy (`1750 lb`) zones (Bands E–G). Full planking per `29 CFR 1926.451(b)(1)(ii)` (`3 PL-95` on `SF-3` = `28.5 in`, `4500 lb`; `6 PL-95` on `SF-5` = `57.0 in`, `9000 lb`), `42 in` guardrails (`38–45 in`), `12 in` front-edge gap (`<= 14 in`), hook-on ladder access with intermediate rest platforms (`platform_levels = 2`) on L3 (`35.42 ft`) and L4 (`52.08 ft`), compliant `4:1` tie elevations and `<= 30 ft` horizontal tie spacing across full scaffold length, and `1.5 sf` timber mudsill pads limiting bearing pressure to `360–1028 psf` (`<= 2000 psf`).
+- **Crane & Overhead Power Line (`OHL-1`, 34.5 kV)**: Single central tower crane at **`CP-C`** `(98.0, 118.0)` reaches all 42 zone-lifts (`r = 38.49–105.14 ft <= 140 ft`) with `>= 651.2 lb` lifting margin on every pick. Option 3 (`29 CFR 1926.1408(a)(2)(iii)`, Table A `10.0 ft` minimum approach) enforced with **`demarcated_radius_ft = 120.0 ft`** (`35.0 ft` clearance to the 34.5 kV line).
 
-2. **Strict `adjacent_diaphragm` Readiness (`TWP-09` Clause 6.2)**:
-   - Enforced strict prior readiness across all 42 zone-lifts: an adjacent same-level zone must reach early-strike age strictly before `SHOR` starts (`POUR.finish_day + strike_days < SHOR.start_day`) **and** complete `STRK` on or before `SHOR.start_day` (`STRK.finish_day <= SHOR.start_day`).
-   - Converted both `L2-Z-C-N` and `L4-Z-C-S` from `adjacent_diaphragm` to `lateral_system = "temporary_bracing"`, `braced_bays = 2`, `capacity_lb = 8000.0` in `output/temporary_works.json` and `output/stability_check.csv` (now **27/42** `adjacent_diaphragm`, **15/42** `temporary_bracing`), and updated `output/method_note.md`.
-
-3. **Atomic & Verbatim `constraint_register.csv` Completeness**:
-   - Expanded `output/constraint_register.csv` to **115 atomic rows** with zero thousands-separator commas and zero citations to superseded/out-of-scope documents:
-     - Added explicitly cited `29 CFR 1926.703(e)(1)`.
-     - Cleared non-verbatim numeric values from qualitative rows `29 CFR 1926.34(a)` and `29 CFR 1926.703(e)(2)`, placing `2 means of egress` on `TWP-09 7.3` and retaining `28 days` on `TWP-09 6.3` and `TWP-09 6.4`.
-     - Added omitted atomic in-force clauses: `TWP-09 7.3` (`2` egress), `TWP-09 9.2` (`34.5 kV`, `155 ft`), `TWP-09 10.1` (`1` guardrail bay unit), `29 CFR 1926.451(c)(2)(i)`, `(c)(3)`, `(e)(2)(ii)` (`24 in`), `(f)(1)`, `(f)(3)`, `(f)(6)` (`10 ft`), `29 CFR 1926.703(b)(1)`, `(b)(3)`, `(b)(6)`, `(b)(7)`, `(b)(9)`, `29 CFR 1926.250(a)(1)`, `(a)(2)(ii)`, `(a)(3)`, `29 CFR 1926.34(b)`, and atomic `29 CFR 1926.1408(b)(1)–(b)(4)` and `(d)(1)`.
-
-### Updated Verification & Deliverable Paths
-- Rebuilt `/filesystem/field_eng__constructability_4d__blind/output/submission.zip` with verified byte-for-byte parity against all six loose files in `/filesystem/field_eng__constructability_4d__blind/output/`:
-  - `construction_sequence.csv` (294 rows, makespan 199 days ≤ 250)
-  - `stability_check.csv` (42 rows, 27 `adjacent_diaphragm` / 15 `temporary_bracing`, all `pass`)
-  - `occupancy_report.csv` (42 rows, exact schedule sync)
-  - `temporary_works.json` (42 zone-lifts, combined price 41,274 units; avg 982.7 units/zone-lift)
-  - `constraint_register.csv` (115 rows, 31/31 `TWP-09_parameters.csv` covered)
-  - `method_note.md` (1,254 words, LivingBIM CC BY 4.0 attribution included)
-- Full hard-gate & auditor-fix assertion run (`/tmp/work/verify_all.py`): **PASS (0 failures)**.
+### Optimization Gains & Governing Assumptions
+- Multi-start Simulated Annealing + Destroy-and-Repair LNS-MILP (`scipy.optimize.milp` / HiGHS) improved the 4D schedule from the initial WSPT baseline (`215d` makespan) down to **192 days** makespan, **93.31 days** mean zone-lift finish time (`sum_fin = 3919`, within ~8.5% of the fractional LP relaxation dual lower bound), and **978.71 units** mean zone-lift price (**41,106.0 units** total across all 42 zone-lifts) while maintaining conservative physical margins (2D rectangular shore/reshore grids, full scaffold planking, strike-day overlap protection, and 35 ft power-line clearance).
+- Governing documents: `TWP-09` Revision C + `TWP-09_parameters.csv`, `programme/activity_list.csv`, `programme/zone_work_schedule.csv`, and the five adopted `29 CFR 1926` standards; superseded `TWP-09 Rev B`, `baseline programme rev A`, and out-of-scope `MS-14` are excluded.

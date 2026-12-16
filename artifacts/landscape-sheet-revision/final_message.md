@@ -1,45 +1,41 @@
-### Deliverables Completed
+The formal client memorandum to Garrett Nokes (Callaway Land Partners) for Max Braddock's signature, dated **October 31, 2026 (`10/31/2026`)**, has been generated, verified against all project source files, and saved under `output/`.
 
-One formal client memorandum to **Callaway Land Partners** (Attn: Garrett Nokes, VP Land Development; dated **October 31, 2026**; prepared for signature by **Max Braddock, Project Manager**, with Principal-in-Charge concurrence by **Jonathan R. Kessler, PE**, NV PE #14203, Sundial Engineering & Survey, NV COA #C-3874) has been generated in both editable Word and print-ready PDF formats under `output/`:
-
-* `output/DSR_Ph3_Landscape_Resubmittal_Memo_10312026.docx` (native Word `.docx`, 9 tables including all 5 engineering audit/action tables, letterhead, callout box, and signature block)
-* `output/DSR_Ph3_Landscape_Resubmittal_Memo_10312026.pdf` (clean PDF rendered via LibreOffice Writer and verified page-by-page)
-
-All programmatic hard-gate and deliverable integrity checks passed (**45/45 PASS, 0 FAIL** via `/tmp/work/compute_and_verify.py` and `/tmp/work/assert_deliverables.py`).
+### Deliverables Produced
+1. **`output/DSR_Ph3_L4_Resubmittal_Feasibility_Memo_20261031.docx`** — Executive engineering memorandum formatted for Max Braddock's signature (Sundial Engineering & Survey letterhead, TO/FROM/DATE/CC/PROJECT/SUBJECT header block, Page 1 Executive Verdict callout box, Tables 1–5, sequenced action plan, and signature block dated October 31, 2026).
+2. **`output/DSR_Ph3_L4_Resubmittal_Feasibility_Memo_20261031.pdf`** — 9-page LibreOffice PDF rendering of the memorandum with balanced pagination (Page 1 carries the full Executive Verdict; Page 9 carries the dual-track schedule strategy and signature block with zero orphan pages).
 
 ---
 
-### Executive Answer & Key Engineering Findings
+### Bottom-Line Verdict & Key Verified Engineering Findings
 
-1. **Direct Answer — Can Sundial Commit to 11/30/2026 on an L-4 Redline Alone? NO.**
-   * Treating Comment L-4 (and L-2) as a "clerical redline" against Sheets L-1–L-4 will not yield an approvable package, and a **11/30/2026** resubmittal cannot mathematically achieve the **12/18/2026** target recordation or safely clear the true **12/23/2026** statutory NRS 278.360 deadline.
-
-2. **Comment L-4 Street Frontage Tree Audit (Locked Piecewise — Table 1)**:
-   * Under Clark County Code Title 30 `sec. 30.64.030(k)` (1 medium-canopy tree per 20 lf), total dedicated HOA street frontage of **4,160 lf** requires **208 trees** vs. **58 shown** (**+150 trees**, raising total project trees from 74 to 224):
-     * **Windmill Ln.** (south boundary / north ROW strip): `2,560 lf` → `128 req` vs. `34 shown` (**+94**, current `75.3 ft/tree`)
-     * **Interior Collector** (both sides): `1,180 lf` → `59 req` vs. `16 shown` (**+43**, current `73.8 ft/tree`)
-     * **Rainbow Blvd.** (entry frontage, east side): `420 lf` → `21 req` vs. `8 shown` (**+13**, current `52.5 ft/tree`)
-   * Existing spacing varies by `1.434× > 1.10`, requiring segment-by-segment redesign plus a **30% 15-year Shade Coverage Exhibit** (`CP-PW-GM-2025-04`), sight-visibility checks (Cond. 6 / `sec. 30.52.025`), utility-easement checks (L-1 Note 12), Detail 6 24-in root barriers, L-1 PLA seal, L-5 curb setbacks, L-6 plant-schedule reconciliation, and cleanup of internal naming discrepancies (`Parcel A` vs. civil `Parcel D`; Windmill Ln. `"north frontage"` vs. `"south frontage"`).
-
-3. **L-2 / L-3 Functional Turf Classification, Counsel Rebuttal & SNWA Water Budget (Table 2)**:
-   * Vogel & Marsh LLP's 10/20/2026 R-2 zoning exemption position is directly contradicted by SNWA Compliance Bulletin `WRC-2024-07` Sections 1–2 (*lot-based, not project-based* — HOA common-area park parcels are expressly subject to AB 356), TM Condition 20 (no vesting), Title 30 `sec. 30.64.030(j)` / `30.64.050` (non-waivable), and LVVWD Will-Serve Condition 6. Following Callaway's July 2026 VE cut of playground equipment, Parcel A has **0 sf** of qualifying functional turf.
-   * **Annual Irrigation Demand Comparison (SNWA rates: 5.5 ft/yr turf, 1.0 ft/yr drip, 2,000 gal/tree/yr)**:
-     * *Baseline (08/21/2026)*: **3.28 ac-ft/yr** (3.287 exact) — Noncompliant (L-2/L-4).
-     * *Scenario A (L-4 trees only, keeping 18,400 sf passive turf)*: **4.20 ac-ft/yr** (4.208 exact, **+28.0%**) — **Noncompliant** (fails L-2/L-3 & AB 356).
-     * *Scenario B (L-4 + full conversion of 18,400 sf turf to drip)*: **2.30 ac-ft/yr** (2.307 exact, **-29.8%**) — Compliant, but highest Condition 14 TAB hearing & homeowner pushback risk.
-     * *Scenario C (Recommended — L-4 + Phase 1/2 parity: 4,200 sf functional playground turf with installed slides/swings/climbing structures + 14,200 sf drip [C1] or 11,800 sf drip + 2,400 sf wood fiber [C2])*: **2.74 ac-ft/yr** (`-16.6%`) / **2.68 ac-ft/yr** (`-18.3%`) — **Compliant**, preserves 2022-approved park character to minimize Condition 14 TAB risk, and defuses HOA/homeowner opposition ahead of the 11/18/2026 Enterprise TAB meeting.
-
-4. **Engineer's Estimate, Performance Bond & Cost Impacts (Table 3)**:
-   * Adding +150 24" box trees (`+$72,750` @ `$485/EA`, Item 7.09) + 150 point-source drip emitter assemblies (`+$1,875` @ `$12.50/EA`, Item 7.42) adds **+$74,625** minimum to Section 6 (`$389,340` → `$463,965`), raising the Performance Bond from **$5,357,000** to **$5,432,000** (**+$75,000** rounded up to the next `$1,000` per Sched. Sec. 12.02, excluding unitemized Detail 6 root barriers). Converting nonfunctional turf now avoids an estimated **$52,440** post-build HOA retrofit liability (`$2.85/sf` per Sagebrook's 10/17/2026 letter).
-
-5. **Statutory Clock, Review Turnaround & Non-Landscape Critical-Path Blockers (Tables 4 & 5)**:
-   * **True NRS 278.360 Deadline = 12/23/2026** (2 years from the 12/23/2024 recordation of Phases 1 & 2, `NFM-24-0118`, Book 175, Page 60 — correcting both Hallenbeck's 03/14/2026 and Petrosyan's 03/14/2028 emails).
-   * **20-Business-Day Turnaround Math**: Submitting on **11/30/2026** completes 2nd-round CCPW review on **12/29/2026** (excluding 12/25/2026) — past both 12/18 and 12/23. Technical approval by 12/11 (for 12/18 recordation) requires resubmittal by **11/10/2026** (or **11/16/2026** at the absolute latest to reach 12/23).
-   * **Enterprise TAB Cutoff**: The 21-day cutoff for the **11/18/2026** TAB meeting was **10/28/2026** (already missed); the next meeting is **12/16/2026** (cutoff **11/25/2026**), too late for Planning Commission action before 12/23/2026.
-   * **Five Independent Non-Landscape Tracker Blockers**: (1) **Expired** CCWRD Sewer Capacity Confirmation (`CCWRD-SCC-2025-1187`, expired **09/30/2026** — U-2 / Cond. 22); (2) **Temporary** CCFD Ph 2 Secondary Access (`FPB-2023-0417`) relinquished at Ph 3 buildout (F-1/F-2/F-4 / Cond. 11); (3) **Omitted 20-ft recorded private dry utility easement** along the north boundary (Inst. `20241223-0004421`, Title Report `SBT-2026-04188` Special Exception 4(b) — U-1/U-5/M-2/M-4/A-1); (4) **Terminated** NDEP NVR100000 coverage (`NDEP-NOT-2025-0442` on 03/24/2025 — G-8 / Cond. 10); and (5) open drainage/storm drain items (G-3–G-6) and Callaway authorized signatory confirmation (M-5).
+- **Can Sundial commit to the 11/30/2026 resubmittal on this revision?** **NO.** Nor can an 11/30/2026 resubmittal hold either Callaway's **12/18/2026** target recordation or the true **NRS 278.360** statutory presentation deadline of **12/23/2026**.
+- **Gate 1 — Comment L-4 Segment-by-Segment Tree Audit (Table 1)**:
+  - Spatial-variation check across the three frontage segments confirms piecewise tabulation is required (`52.5` to `75.3 lf/tree`, `max/min = 1.43 > 1.10`):
+    - **Windmill Ln.** (`2,560 lf`): `34` shown (`75.3 lf/tree`) vs. **`128` required** @ 1/20 lf (`+94` deficit).
+    - **Interior Collector, both sides** (`1,180 lf`): `16` shown (`73.8 lf/tree`) vs. **`59` required** @ 1/20 lf (`+43` deficit).
+    - **Rainbow Blvd., entry frontage** (`420 lf`): `8` shown (`52.5 lf/tree`) vs. **`21` required** @ 1/20 lf (`+13` deficit).
+    - **Total Street Frontage (`4,160 lf`)**: `58` shown vs. **`208` required** (**`+150` street trees**, `+258.6%`; total project trees rise from `74` to `224` including 6 `PIE` on L-4 and 10 `ULP` on L-3).
+  - Adding 150 street trees contradicts L-1 Note 7 / L-2 Notes (which already claim 20' O.C.), triggers up to `1,500 lf` of unpriced Detail 6 root barriers, collides with utility easements (L-1 Note 12 / Tabulation Note 2) and sight visibility triangles (Condition 6 / `sec. 30.52.025`), and requires a missing **30% 15-year Shade Coverage Exhibit** (`CP-PW-GM-2025-04`). Large-canopy substitution (`1/30 lf` = `140` street trees piecewise, `+82` deficit) or Title 30 `sec. 30.64.050` Alternative Standards remain optional tools for trees only—not turf.
+- **Gate 2 — Irrigation Demand & Water Budget Impact (Table 2)**:
+  - **Baseline (`08/21/2026`)**: `18,400 sf` turf (`2.32 ac-ft/yr`) + `22,200 sf` drip (`0.51 ac-ft/yr`) + `74` trees (`0.45 ac-ft/yr`) = **`3.28 ac-ft/yr`** (`3.287` exact).
+  - **L-4 Only (`+150` trees, keeping `18,400 sf` passive turf — fails L-2/AB 356)**: adds **`+300,000 gal/yr` (`+0.92 ac-ft/yr`)**, jumping total demand `+28.0%` to **`4.20 ac-ft/yr`** sheet / **`4.21 ac-ft/yr`** exact (`4.208`).
+  - **L-4 + Full Parcel A Turf Conversion (`0 sf` turf -> `40,600 sf` drip + `224` trees)**: drops demand `-29.8%` to **`2.30 / 2.31 ac-ft/yr`** (`2.307` exact).
+  - **L-4 + Phase 1/2 Playground Parity (`4,200 sf` functional play turf + `36,400 sf` drip + `224` trees)**: drops demand `-16.6%` to **`2.74 ac-ft/yr`** (`2.741` exact).
+- **Gate 3 — Engineer's Estimate & Performance Bond Impact (Table 3)**:
+  - Current 10/10/2026 bond basis: **`$5,357,000`** (`$4,856,565.75` Construction Subtotal including `$389,340` Sec. 6 + `$500,000` agreed Sec. 9 lump sums, rounded up per Sec. 12.02).
+  - Direct L-4 minimum additions: `+150` 24"-box trees @ `$485/EA` (Item 7.09 = `+$72,750`) + `+150` drip emitters @ `$12.50/EA` (Item 7.42 = `+$1,875`) = **`+$74,625`** minimum, raising the minimum rounded bond basis to **`$5,432,000`** (`+$75,000`) before Detail 6 root barriers, irrigation upsizing, and Parcel A park changes (Item 7.16 sod credit `$39,560` @ `$2.15/sf` vs. HOA conversion quotes `$2.85/sf` = `$52,440` full / `$40,470` partial, or playground equipment). Also flags the unreleased `$3,200,000` Phase 2 bond (`SU-2222-2023-Ph2`) and the `01/01/2027` Unit Cost Schedule 30-day grace cutoff (`01/31/2027`).
+- **Gate 4 — Interdependent Landscape, Legal, TAB & NRS 278.360 Clock Blockers (Table 4 & Section 4)**:
+  - **Vogel & Marsh's 10/20/2026 AB 356 Exemption Refuted**: SNWA Compliance Bulletin **`WRC-2024-07` Section 2** explicitly establishes that the SFR carve-out is **lot-based, not project-based**, leaving HOA common-area parks fully subject to the **12/31/2026** prohibition regardless of R-2 zoning. After Callaway's July 2026 VE cut removed all play equipment, `0 sf` of Parcel A's `18,400 sf` passive cool-season lawn qualifies under Section 3.1 (Playground Turf) or Section 3.2 (Athletic Field Turf), and Title 30 `sec. 30.64.030(j)` cannot be waived. Bea Cortland, PLA cannot seal L-1–L-4 (`L-1`) carrying a false compliance note (`L-3`).
+  - **Condition 14, Enterprise TAB & HOA Risk**: The **10/28/2026** submittal cutoff for the **11/18/2026** Enterprise TAB meeting has already passed (next meeting **12/16/2026**, cutoff **11/25/2026**, with Planning Commission following in Jan 2027), and Phase 1/2 homeowners are already mobilized to speak at the 11/18/2026 TAB meeting per Ruthann Meeker's 10/17/2026 letter.
+  - **Calendar & NRS 278.360 Proof**: From **11/30/2026**, CC-PW's **20-business-day** second-round review finishes **Tuesday, 12/29/2026** (excluding Christmas 12/25)—`6` business days past `12/18/2026` (`14` bus. days available) and `3` business days past the true **`12/23/2026`** statutory deadline (`17` bus. days available; 2 years from `12/23/2024` recordation of `NFM-24-0118`, Book 175, Page 60, Inst. `20241223-0004421`). Corrects both Curtis Hallenbeck's erroneous `03/14/2026` email and Neil Petrosyan's erroneous `03/14/2028` email, citing Odette Marchetti's `12/30/2024` jurisdictional ruling that extensions under NRS 278.360 may only be filed *after* expiration.
+- **Gate 5 — Six Non-Landscape Critical-Path Blockers on the 10/31/2026 Tracker (Table 5)**:
+  - `0` of `30` binding General Comments closed (`17` In Progress, `10` Open, `3` Pending Client). Independent blockers: expired CCWRD sewer confirmation (`CCWRD-SCC-2025-1187`, expired `09/30/2026`; LVVWD `LVVWD-WS-2026-3341` valid to `07/22/2028`), Sheet C-8 Storm Drain Line A (`10 ft` offset) inside the recorded **20-ft private dry utility easement** (`NFM-24-0118`, Book 175, Page 60; NV Energy, Southwest Gas, CenturyLink, Cox — traced to carrying forward the 2022 TM CAD base per QA/QC Tab 4), missing CCFD permanent second point of access (`F-1` / `FPB-2023-0417`), `6.40` vs. `8.1 ac-ft` detention discrepancy (`G-3`), terminated Phase 1–2 NDEP NVR100000 NOI (`G-8` / `NDEP-NOT-2025-0442`), and Preliminary Title Report `SBT-2026-04188` expiring `01/01/2027` (`M-4`) plus signatory confirmation (`M-5`).
 
 ---
+
+### Verification Summary
+- Hard-gate assertion script (`/tmp/work/verify_deliverables.py`) passed **14/14 checks** (`PASS`), confirming both binary files open cleanly, contain zero placeholder/markdown/formula errors, include all 5 named tables, match all computed quantitative figures and dates verbatim, and exhibit balanced pagination.
 
 ### Governing Assumptions
-* Business-day calendar counts observe 2026 Clark County holidays (Veterans Day 11/11, Thanksgiving 11/26, Nevada Family Day 11/27, Christmas Day 12/25).
-* Cost and bonding deltas use the Clark County Uniform Unit Cost Schedule (effective 01/01/2026) and the agreed lump-sum Section 9 allowances (`$500,000`) from the sealed 10/10/2026 Engineer's Estimate; Detail 6 root barriers, playground equipment, and any civil realignment adjustments are flagged as additional items to be finalized once Path 1 and Storm Drain Line A realignment are confirmed.
+- Business-day counts apply Nevada / Clark County observed holidays (`11/11/2026` Veterans Day, `11/26/2026` Thanksgiving, `11/27/2026` Family Day, `12/25/2026` Christmas Day).
+- Unit pricing reflects the Clark County Uniform Unit Cost Schedule effective `01/01/2026` (plus Addendum No. 1 effective `03/01/2026`) and Sagebrook Community Management's `10/17/2026` `$2.85/sf` market benchmark for turf conversion; root barriers and playground equipment require supplemental subcontractor quotes (`Sec. 12.04`) once Callaway selects the Parcel A park program.

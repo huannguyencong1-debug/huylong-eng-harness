@@ -1,18 +1,35 @@
-All three Round 1 Independent Audit findings have been resolved, re-verified programmatically with zero failures, and re-packaged cleanly into `/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip` (`37,729 bytes`, 6 root files):
+All four audit findings (one `[CRITICAL-SAFETY]` and three `[CONSISTENCY]` items) have been corrected, the entire campus foundation programme has been re-optimized and re-verified, and `/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip` (`45,012` bytes, exact 6 root files) has been regenerated on disk.
 
-### Summary of Audit Corrections Implemented
+---
 
-1. **Single-Stratum Bearing Capacity & `>= 1%` Analytical Margin (`[CRITICAL-SAFETY]`)**:
-   - Updated `avg_eff_gamma_wedge` in `/tmp/work/explore_physics.py` to strictly evaluate the bearing stratum's own groundwater-corrected effective unit weight (`γ_I = 118 pcf` above GWT, `γ'_I = 55.6 pcf` below GWT per `UFC 3-220-20` Fig. 5-6 and `EM 1110-1-1905` Eq. 1-6) with zero credit for heavier underlying Stratum II.
-   - Re-ran the global campus optimizer with a `>= 1%` analytical margin (`q_net <= 0.99 * q_allow_net` against `min(Terzaghi, Meyerhof, Brinch Hansen)`). Every one of the 36 foundations (including upsized `CR-P2-F3` `201×201×42`, `CR-P2-F4` `168×168×33`, `CR-P2-W1` `165×312×30`, `CR-P6-F3` `198×198×42`, `CR-P6-W1` `162×312×30`, and `CR-P1-F5` `123×123×24`) now passes both single-stratum `min3` and single-stratum Brinch Hansen bearing capacity with `>= 1.1%` margin (max utilization `98.9%`), `s_tot <= 0.989 in < 1.00 in`, and exact angular distortion `<= 0.00187 < 1/500 = 0.002` under both full and pure `q_net` definitions.
+### Summary of Corrections Made
 
-2. **Corrected Citations & Atomic HARD Rows in `constraint_register.xlsx` (`[MISSING-DELIVERABLE]`)**:
-   - Replaced the invalid `EM 1110-2-2104` `Section 3-3` row with the verified decimal clauses: `Chapter 5 / Section 5.1 & 5.2` (shear, `phi_v = 0.75`) and `Chapter 4 / Section 4.1 / Section 3.4.1 / Section 3.5` (flexure, `phi_f = 0.90`, `fy = 60000 psi`), and explicitly cited `Section 3.3 / Table 3-1` in `REJ-08` as `"Set aside"`.
-   - Updated `REJ-07` (`NOAA_NCEI_AFI_return_periods_1951-1980.xls`) clause to `AFI-pubreturn2 / Station 444909`.
-   - Decomposed all collapsed HARD rows into atomic rows (82 rows total: 74 live governing rows first + 8 `"Set aside"` rows at the end, well inside the 96-row scoring cap, zero thousands-separator commas, zero missing documents): separate `3 in` / `12 in` / `180 in` rows (`BoD Rev. 3` Sec. 4); separate sliding (`Sec. 4-6 / 4-10 / 4-11`) and overturning (`Sec. 4-8 / 4-9 / Table 4-1 / Fig. 4-4`) rows (`EM 1110-2-2502`); dedicated `UPLIFT_W` row (`load_combination_memo`); separate `F1`, `F3`, `C1`, `S1`, `S2`, `W1` rows (`UFGS 03 30 00`); `Chapter 5` prefixes on `FHWA_GEC13` with separate `ns = 10.0` and `Ra >= 0.33` rows; separate `30 in` / `1.0 ft` / `8 ft` / `25 ft` / `18000 psf` rows (`KGS-26-0917` Sec. 2); and individual pad `kg` rows (`165`, `140`, `195`, `155` pci) under `KGS-26-0917` Sec. 3.
+1. **`[CRITICAL-SAFETY]` Verbatim `UFC 3-220-20` Equation (5-14) Implemented & Re-Optimized**:
+   - Corrected the net allowable bearing pressure equation in `/tmp/work/engine.py`, `design_basis.md` §2.1, `foundation_feasibility_matrix.md`, and `constraint_register.xlsx` (`REQ-010`) to verbatim **`UFC 3-220-20` Section 5-2.4 Eq. (5-14)**:
+     $$q_{\text{all,net}} = \frac{q_{\text{ult}}}{F_{BC}} - \sigma'_{zD}$$
+   - Re-ran the exact 6-stage pad DP and 64-subset campus combinatorial optimizer (`/tmp/work/solve_locked.py`) across all 6 pads (`CR-P1`–`CR-P6`). All 36 foundations strictly satisfy `q_net_ksf <= q_allow_net_ksf <= 1.00×` of verbatim `UFC 3-220-20` Table 5-8 Brinch Hansen Eq. (5-14), while remaining well above the `0.50×` sanity floor (`>= 0.79×` of Vesic `(q_ult - sigma'_zD)/FS`).
+2. **`[CONSISTENCY]` Strict Bar-Area Reinforcement Ratio Compliance on All 36 Footings**:
+   - Updated bar selection in `/tmp/work/refine_design.py` so `reinforcement_ratio` is floored to 5 decimal places and strictly satisfies `A_bar / (bar_spacing_in * thickness_in) >= reinforcement_ratio >= max(0.0018, rho_flex_gross_req)` on every one of the 36 foundations across `foundation_geometry.json`, `foundation_schedule.xlsx`, and cost repricing.
+3. **`[CONSISTENCY]` Exact Cent Reconciliation (`$0.00` Discrepancy)**:
+   - Computed `campus_total_cost_usd` / `total_cost_usd` directly from the 2-decimal rounded selected pad costs plus `$80,000.00` mobilisation (`$363,204.88 + $80,000.00 = $443,204.88` exactly across `foundation_geometry.json`, `design_basis.md`, and `foundation_feasibility_matrix.md`).
+4. **`[CONSISTENCY]` Verbatim `UFC 3-220-20` Heading Citation (`REQ-010` & `design_basis.md`)**:
+   - Updated `constraint_register.xlsx` Row 10 (`REQ-010`) and `design_basis.md` §1.1 to cite verbatim `Chapter 5 (Gross and Net Bearing Pressure) Eq 5-3, Section 5-2.4 Eq 5-14, Section 5-3.1.2 Eq 5-15` (removing the unnumbered `"5-2.2"` string) and verbatim `q_all_net = q_ult / FS - sigma'_zD` with zero thousands-separator commas.
 
-3. **Upward-Rounded `reinforcement_ratio` & Exact Cross-File Re-Synchronization (`[CONSISTENCY]`)**:
-   - Rounded `reinforcement_ratio` strictly upward (`ceil` at 6 decimals) inside `design_structural()` so `reported_rho >= exact_rho_req` on all 36 foundations (`$0.00` repricing drift).
-   - Rebuilt and verified exact penny-level agreement across all 6 root files in `/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip`:
-     - **Updated Optimal Campus Total Cost**: **`$425,960.24`** (`2` rigs = `$80,000.00`; improved pads: `CR-P1` `$80,491.25`, `CR-P2` `$86,743.67`, `CR-P4` `$45,387.18`, `CR-P6` `$84,071.00`; spread pads: `CR-P3` `$31,541.17`, `CR-P5` `$17,725.98`).
-     - Re-ran `/tmp/work/assert_all.py`: **ALL HARD-GATE & CONSISTENCY CHECKS PASSED (0 FAILURES)**.
+---
+
+### Updated Final Campus Programme Summary
+
+- **Deliverable**: `/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip` (`45,012` bytes; 6 root files: `foundation_geometry.json`, `ground_improvement_plan.json`, `foundation_schedule.xlsx`, `foundation_feasibility_matrix.md`, `constraint_register.xlsx`, `design_basis.md`).
+- **Optimal Campus Total Cost**: **`$443,204.88`** (vs. all-spread baseline **`$790,526.58`**, net savings **`$347,321.70` / `-43.9%`**).
+- **Rigs Mobilised**: **`2` rigs (`$80,000.00`)** serving **`4` improved pads** (`RIG-1`: `CR-P1`, `CR-P2`; `RIG-2`: `CR-P4`, `CR-P6`), with `CR-P3` and `CR-P5` on pure `SPREAD` footings.
+
+| Pad | Decision | `D_f` (in) | Dewatering (days) | Spread-Only Cost | Improved Cost (excl. Mob) | Governing Constraint | Max `s` (in) | Max Angular Distortion |
+|---|---|---:|---:|---:|---:|---|---:|---:|
+| `CR-P1` | `IMPROVED_SPREAD` | `48` | `0` | `$234,818.20` | `$84,674.15` | `BEARING` | `0.757` | `0.00184` |
+| `CR-P2` | `IMPROVED_SPREAD` | `48` | `0` | `$249,896.37` | `$91,697.77` | `BEARING` | `0.849` | `0.00151` |
+| `CR-P3` | `SPREAD` | `45` | `0` | `$33,334.36` | `$57,767.09` | `BEARING` | `0.949` | `0.00151` |
+| `CR-P4` | `IMPROVED_SPREAD` | `48` | `0` | `$57,838.85` | `$47,617.56` | `BEARING` | `0.664` | `0.00056` |
+| `CR-P5` | `SPREAD` | `45` | `0` | `$17,974.68` | `$36,345.75` | `BEARING` | `0.709` | `0.00047` |
+| `CR-P6` | `IMPROVED_SPREAD` | `48` | `0` | `$196,664.12` | `$87,906.36` | `BEARING` | `0.831` | `0.00157` |
+
+- **Verification**: Re-ran `/tmp/work/assert_submission.py` against the freshly built `output/submission.zip` — **all 47 hard-gate, schema, physics, cross-file, exact-cent, rebar-ratio, and constraint-register assertions PASSED 100%**.

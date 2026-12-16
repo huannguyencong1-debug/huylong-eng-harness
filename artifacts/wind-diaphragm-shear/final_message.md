@@ -1,27 +1,29 @@
-All four Round 1 Independent Audit findings have been resolved, re-verified programmatically, and repackaged into **`/filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip`** (`65,003` bytes, exact 5 required files at archive root).
+All **3 Round 1 audit defects** have been resolved, re-optimized, cross-checked, and repackaged into **`/filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip`** (`78,026` bytes).
 
-### Summary of Audit Fixes Implemented & Verified
+### Summary of Fixes Applied
 
-1. **`[CRITICAL-SAFETY]` Verbatim Piecewise Panel Loads & `Z22 EAy = 17,400 kip/ft` (`DIAPH-MT 1.0` Redesign):**
-   - Integrated **verbatim piecewise panel-by-panel roof-level wind loads** directly into the `DIAPH-MT 1.0` consistent nodal load vector (preserving the `1.87×` north screen-wall jump at `N108–N111` while keeping §6.4 wall-line averages strictly for reporting in `ShearWalls.line_load_plf`), and applied doubled-joist framing stiffness `EAy = (2.4 / 4.0) * 29000 = 17,400 kip/ft` in `Z22` per `SJ-201` Note 2 (`13,920 kip/ft` elsewhere).
-   - Redesigned deck zones (4 distinct `CDS-B36` types $\le 4$ cap: `D22-36/4-2` in `Z31`; `D22-36/4-4` in `Z13, Z22`; `D22-36/7-2` in `Z23, Z43`; `D22-36/7-4` in `Z11, Z12, Z21, Z32, Z33, Z41, Z42`) so **every hard safety gate passes under BOTH verbatim piecewise (`P_17400_E2p`) and uniform-average sensitivity (`U_13920_E2p`) checks**:
-     - **Piecewise (`P_17400_E2p`, primary submitted run):** max deck utilization = **`0.8975`** (`10.2%` margin), max diaphragm deflection = **`0.2853 in` (X)** and **`0.5225 in` (Y)** (`5.0%` margin below `0.55 in`), max pier drift = **`0.0401 in`** ($\le 0.84\text{ in}$), max `B1` base shear utilization = **`0.9600`** (`E201` = `13.44 kips <= 14.00 kips`, `4.0%` margin), max chord utilization = **`0.5161`**, `L2–L3` convergence in `W01` line `W` = **`0.200%`** ($\le 5.0\%$).
-     - **Uniform sensitivity (`U_13920_E2p`):** max deck utilization = **`0.8564`**, max diaphragm deflection = **`0.4842 in`**, max `B1` utilization = **`0.9122`**, all unanchored panels pass overturning.
-   - Regenerated `lateral_schedule.xlsx` (all 9 worksheets), `diaphragm_plan.dxf`, `calculations.pdf`, and `design_basis.md` consistently from the piecewise solver run (governing scenarios: `S: W07`, `E: W10`, `N1: W07`, `W: W01`, `N2: W03`, `E2: W01`).
+1. **Fix 1 — Verbatim Piecewise Per-Panel Loading & Dual-Safe Re-Optimization (`[CRITICAL-SAFETY]`):**
+   - Kept `ShearWalls.line_load_plf` strictly as the Clause 6.4 wall-line reporting average (`sum(R_roof) / L_line`), while driving `DIAPH-MT 1.0` (`L1`, `L2`, `L3`) with **exact analytical integration of verbatim piecewise per-panel roof-level line loads** (`w_panel = R_roof_panel / L_panel`) against perimeter linear hat functions, plus `Z22` `EAy = 17,400 kip/ft` (`SJ-201` Note 2 doubled 4'-0" o.c. joists).
+   - Re-optimized the 12 deck zones (`4` distinct CDS-B36 types `<= 4`: `D22-36/4-2`, `D22-36/4-4`, `D22-36/7-4`, `D20-36/9-4`) and 12 chord/collector lines (`C-E2 = PL12x1`, `K-N2 = PL5x1/2`, all others `PL3x3/8`) so **every hard gate passes with comfortable headroom under BOTH verbatim piecewise loading AND the Clause 6.4 uniform baseline**:
+     - **Diaphragm Deflection (`<= 0.55 in`):** **`0.5157 in`** (`W01` at `L2`, `6.2%` headroom), **`0.5193 in`** at `L3`, and **`0.4675 in`** under uniform loading.
+     - **Deck Unit Shear (`DCR <= 1.00`):** **`0.824`** (`Z33`: `694.1 / 842.6 plf` ASD in `W08`, `17.6%` headroom; `0.778` uniform).
+     - **Chord & Collector Forces (`DCR <= 1.00`):** **`0.583`** (`C-N2`: `11.84 / 20.3 kips` compression).
+     - **Panel `B1` Base Shear (`DCR <= 1.00`):** **`0.936`** (`E201`: `13.10 / 14.00 kips` at `L2`, `6.4%` headroom; **`12.96 kips`** at `L3`; **`0.881`** uniform).
+     - **Panel Stability & `T1` Tie-Downs:** **`20` panels** provided with `T1` tie-downs; all remaining 43 panels satisfy `M_ot / M_res <= 0.9685` (piecewise) and `<= 0.9690` (uniform).
+     - **Deck-to-Panel `E1` Embeds:** **`199` embeds** across 63 panels (`N >= max(2, ceil(L/8) + 1, ceil(V_panel / 4.20))`).
+     - **Mesh Convergence (`L2 → L3`, `<= 5%`):** `W01` wall `W` reaction `49.337 kips` (`L2`) → `49.405 kips` (`L3`), relative change **`0.137%`**.
+     - **Total Installed Cost (`<= $310,000`):** **`$252,429.44`** (`$57,570.56` / `18.6%` below budget cap).
+   - Regenerated `lateral_schedule.xlsx`, `diaphragm_plan.dxf`, `calculations.pdf`, and `design_basis.md` (including updated Table 2 governing scenario `N2: W08`) from a single JSON source of truth (`/tmp/work/final_results.json`).
 
-2. **`[MISSING-DELIVERABLE]` `constraint_register.xlsx` Precision & Coverage Overhaul:**
-   - Rebuilt `Register` (`145` rows $\le 150$) eliminating all collapsed count-only rows and derived/absent values (`Spec 01 33 00` §1.5–1.8 now name required tables/layers/columns explicitly; `S-201` Notes 4–8 reflect verbatim text; `EOR-NDDC-A2-S01` §8.3 records verbatim denominator `400` from `h/400`; §4.4 records positive `0.0000362` with zero fused minus sign; `UFC 3-301-01 Table 2-1` records physical denominators `600`, `360`, `240`, `120`).
-   - Added all missing authoritative clauses (`EOR-NDDC-A2-S01` §1, §4.3, §6.1, §11.2; `WT-2026-07` §6.2; `A-101 Rev C`; `A-301 Rev C`; `NDDC-A2_Federated_Model_2026.ifc` `31 ft` typical parapet & `S14-O1` `194.5`/`202.5 ft` + `field-cut after erection`; `SJ-201` Notes 1 & 3; `CDS-B36` Notes 1 & 3 + all 4 used deck codes; `KRS-CH` Notes 1 & 3; `KRS-CN` §5; `Spec 01 33 00` §1.4).
-   - Programmatically verified across all 145 rows: **0** superseded documents, **0** thousands-separator commas, **0** fused minus signs, and **every single row strictly $\le 8$ `\d+` digit tokens across all 6 columns**.
+2. **Fix 2 — `constraint_register.xlsx` Completeness & Verbatim-Value Precision (`[MISSING-DELIVERABLE]`):**
+   - Added missing parent-section prohibition row **`EOR-NDDC-A2-S01`, clause `9`** (`tributary flexible or rigid distribution prohibited; semi-rigid model required`).
+   - Replaced all unsupported/derived numeric `value` entries with verbatim source values (`NDDC-AHJ-014` §2 → `"site-specific study"`, `EOR-NDDC-A2-S01` §4.3 → `"TS-2026-02"`, `A-101` `Note 1` → `"as-built extents"`, `SJ-201` `Framing, Note 4` → verbatim `2.4, 5` and `4.0, 40`).
+   - Completed all multi-obligation rows: IFC `Pset_PrecastPanel` typical parapet `9448.8 mm` (`31.0 ft`) alongside screen wall `10972.8 mm` (`36.0 ft`); `S01` §4.2 atomic `Kz(z)` constants (`2.01, 900`, `2, 9.5`, `15, 0.85`); `S01` §9.2 explicit `Ghat = 12` row; `S01` §11.3 companion absolute tolerance floor (`25, 2, 0.05` `plf, kips, in`); and `Spec 01 33 00` §1.6 rows for **Table 2 (`| line | governing scenario |`)** and **prose document-conflict resolution**.
+   - Verified **114 atomic rows** (`<= 150`), `<= 3` clauses/row, `<= 8` numeric tokens/row across all 6 columns, zero superseded citations, zero thousands-separator commas, and 100% verbatim clause existence.
 
-3. **`[CONSISTENCY]` Exact-Cent Cost Reconciliation & `[OPTIMIZATION]` Cost Reduction:**
-   - Downsized `C-N1` from `PL5x1/2` to `PL3x3/8` (saving `$2,395.71`) and reduced `T1` tie-downs from `14` to **`13` panels** (`E201–E204, N112, N201, N202, N204, S01, W01, W02, W03, W15`, covering 100% of panels exceeding $M_{\text{res}}$ under either piecewise or uniform loading).
-   - Reconciled all schedules, PDF, and Markdown totals to the exact cent (`$0.00` discrepancy):
-     - Deck (`39,600 sf`): `$147,514.00`
-     - Chords & Collectors (`12` lines: `PL3x3/8` on 11 lines, `PL12x1` on `C-E2`): `$18,404.73` (`O-W` and `O-E` exact `$327.465` summing to `$18,404.73`)
-     - E1 Embeds (`198` embeds, strict $L/(N-1) \le 8.0\text{ ft}$ o.c.): `$36,630.00`
-     - T1 Tie-Downs (`13` panels): `$31,850.00`
-     - **Total Installed Package Cost:** **`$234,398.73`** (well below the `$310,000` cap, and `$85.71` lower than Round 0 despite eliminating both piecewise safety violations).
+3. **Fix 3 — Cross-Document Numerical Reconciliation (`[CONSISTENCY]`):**
+   - Eliminated all hardcoded summary numbers in `calculations.pdf` (including the Page 4 vector drawing box) and `design_basis.md`: peak pier drift reports **`0.0391 in`** consistently across every sheet, table, callout, and narrative.
+   - Reconciled `lateral_schedule.xlsx` `ChordSchedule` (`=C{r}*{weight_plf}*2.85`, exact unrounded formula formatted `$#,##0.00`) with `Cost` sheet chord steel rows to the exact cent (**`$20,800.44 == $20,800.44`**; `DeckZones == Cost deck rows` **`$145,814.00 == $145,814.00`**; Grand Total **`$252,429.44`**).
 
-### Final Assertion Status
-All hard-gate assertions (`ARCHIVE`, `PIECEWISE_17400`, `UNIFORM_13920`, `RECONCILIATION & CONVERGENCE`, `DXF`, `REGISTER`, `PDF & DESIGN_BASIS`) printed **`PASS`**.
+### Verification Status
+Re-ran `/tmp/work/package_and_assert.py` against `/filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip` extracted to a clean temp directory: **all hard-gate, formatting, cross-document consistency, and Round 1 audit assertions passed (`[PASS]`).**
