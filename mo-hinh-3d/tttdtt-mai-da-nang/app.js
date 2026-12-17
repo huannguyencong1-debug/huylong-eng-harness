@@ -53,8 +53,9 @@ MODEL.meshes.forEach(m=>{
   const pos=[]; m.f.forEach(f=>f.forEach(i=>{const v=m.v[i]; pos.push(v[0],v[2],-v[1]);}));
   const g=new THREE.BufferGeometry(); g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3)); g.computeVertexNormals();
   const isRoof = /^mai_[a-z]+$/.test(m.g);
-  const mat=new THREE.MeshLambertMaterial({color:m.c, side:THREE.DoubleSide, transparent:isRoof, opacity:1,
-    });
+  const tr = m.o!==undefined && m.o<1;
+  const mat=new THREE.MeshLambertMaterial({color:m.c, side:THREE.DoubleSide, transparent:isRoof||tr, opacity:tr?m.o:1,
+    depthWrite:!tr });
   if(isRoof) roofMats.push(mat);
   const mesh=new THREE.Mesh(g,mat); addTo(m.g, mesh);
 });
@@ -174,6 +175,7 @@ const TOG = {
   vach7: g=>g==='vach7', vach5: g=>g==='vach5',
   boicanh: g=>g==='boicanh',
   decal: g=>g==='decal'||g==='khung_qc',
+  luoi: g=>/^luoi/.test(g),
 };
 document.querySelectorAll('#toggles button').forEach(b=>b.onclick=()=>{
   const k=b.dataset.t; const on=!b.classList.contains('on'); b.classList.toggle('on', on);
